@@ -6,6 +6,7 @@ cdm currently builds and packages for Linux. Windows and macOS are not yet suppo
 
 - A C11 compiler (GCC or Clang), CMake 3.20+, Python 3, and pkg-config.
 - Development files for libcurl 7.60+, SQLite 3.24+, libnotify, SDL2, libepoxy, OpenGL, GLib/GIO, OpenSSL Crypto, and libxml2 2.9+.
+- Optional: libsecret 0.18+ to store the proxy password in the desktop keyring. Without it, cdm uses `CDM_PROXY_PASSWORD` or the plaintext `0600` config fallback.
 - Criterion when configuring with `-DBUILD_TESTING=ON`.
 - Git to clone the repository.
 

@@ -17,15 +17,20 @@ def main(cdm):
         root = Path(temporary)
         runtime = root / "runtime"
         runtime.mkdir(mode=0o700)
-        config_dir = root / ".local/share/cdm"
+        config_dir = root / ".config/cdm"
         config_dir.mkdir(parents=True)
+        data_dir = root / ".local/share/cdm"
+        data_dir.mkdir(parents=True)
         (config_dir / "config.toml").write_text(
             '[downloads]\nmax_concurrent = 4\n[proxy]\nmode = 1\n'
             'url = "http://127.0.0.1:9"\nusername = "synthetic-user"\n'
             'password = "synthetic-password"\n[security]\n'
             'scanner_command = "/bin/true"\nscanner_args = "--quiet"\n')
         env = dict(os.environ, HOME=temporary, XDG_RUNTIME_DIR=str(runtime),
-                   DOWNLOADMGR_ROOT=temporary)
+                   DOWNLOADMGR_ROOT=temporary, CDM_DISABLE_KEYRING="1")
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                     "XDG_STATE_HOME", "CDM_CONFIG_HOME", "CDM_DATA_HOME"):
+            env.pop(name, None)
         master, slave = pty.openpty()
         daemon = subprocess.Popen([cdm, "daemon"], stdin=slave,
                                   stdout=subprocess.DEVNULL,
@@ -37,7 +42,7 @@ def main(cdm):
                 assert daemon.poll() is None
                 time.sleep(0.05)
             assert (runtime / "cdm.sock").exists()
-            with sqlite3.connect(config_dir / "downloads.db") as db:
+            with sqlite3.connect(data_dir / "downloads.db") as db:
                 db.executemany(
                     "INSERT INTO downloads(id,url,dest_path,status,total_size,cookie,auth_password) "
                     "VALUES(?,?,?,?,?,?,?)",
@@ -77,7 +82,7 @@ def main(cdm):
                                     env=env, capture_output=True, text=True, timeout=15)
             assert result.returncode == 0, result
             assert json.loads(settings_only.read_text())["downloads"] == []
-            with sqlite3.connect(config_dir / "downloads.db") as db:
+            with sqlite3.connect(data_dir / "downloads.db") as db:
                 db.execute("DELETE FROM downloads WHERE id != 1")
             secret = root / "secret.json"
             result = subprocess.run([cdm, "cli", "export", "--out", str(secret),
@@ -110,7 +115,7 @@ def main(cdm):
                                        "--replace", "--yes"], env=env,
                                       capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0, rejected
-            assert not list(config_dir.glob("downloads.db.backup.*"))
+            assert not list(data_dir.glob("downloads.db.backup.*"))
             invalid_theme = json.loads(safe.read_text())
             invalid_theme["settings"]["ui"]["theme"] = "solarized"
             invalid_file.write_text(json.dumps(invalid_theme))
@@ -118,7 +123,7 @@ def main(cdm):
                                        "--replace", "--yes"], env=env,
                                       capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0, rejected
-            assert not list(config_dir.glob("downloads.db.backup.*"))
+            assert not list(data_dir.glob("downloads.db.backup.*"))
             invalid_media = json.loads(safe.read_text())
             invalid_media["downloads"][0]["media_kind"] = 99
             invalid_file.write_text(json.dumps(invalid_media))
@@ -126,8 +131,8 @@ def main(cdm):
                                        "--replace", "--yes"], env=env,
                                       capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0, rejected
-            assert not list(config_dir.glob("downloads.db.backup.*"))
-            with sqlite3.connect(config_dir / "downloads.db") as db:
+            assert not list(data_dir.glob("downloads.db.backup.*"))
+            with sqlite3.connect(data_dir / "downloads.db") as db:
                 assert db.execute("SELECT count(*) FROM downloads").fetchone()[0] == 1
             invalid_path = json.loads(safe.read_text())
             invalid_path["downloads"][0]["dest_path"] = "/outside/item"
@@ -136,7 +141,7 @@ def main(cdm):
                                        "--replace", "--yes"], env=env,
                                       capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0, rejected
-            assert not list(config_dir.glob("downloads.db.backup.*"))
+            assert not list(data_dir.glob("downloads.db.backup.*"))
             invalid_status = json.loads(safe.read_text())
             invalid_status["downloads"][0]["status"] = "RUNNING"
             invalid_file.write_text(json.dumps(invalid_status))
@@ -144,7 +149,7 @@ def main(cdm):
                                        "--replace", "--yes"], env=env,
                                       capture_output=True, text=True, timeout=15)
             assert rejected.returncode != 0, rejected
-            assert not list(config_dir.glob("downloads.db.backup.*"))
+            assert not list(data_dir.glob("downloads.db.backup.*"))
             confirmed = subprocess.run([cdm, "cli", "import", "--in", str(safe),
                                         "--replace"], env=env, capture_output=True,
                                        text=True, timeout=15)
@@ -153,7 +158,7 @@ def main(cdm):
                                      "--merge"], env=env, capture_output=True,
                                     text=True, timeout=15)
             assert merged.returncode == 0, merged
-            with sqlite3.connect(config_dir / "downloads.db") as db:
+            with sqlite3.connect(data_dir / "downloads.db") as db:
                 assert db.execute("SELECT count(*) FROM downloads").fetchone()[0] == 501
                 assert db.execute("SELECT status FROM downloads WHERE id=500").fetchone()[0] == "PAUSED"
                 assert db.execute("SELECT media_kind, requires_browser_context FROM downloads WHERE id=500").fetchone() == (1, 1)
@@ -174,11 +179,11 @@ def main(cdm):
                                        "--replace", "--yes"], env=env,
                                       capture_output=True, text=True, timeout=15)
             assert replaced.returncode == 0, replaced
-            backups = list(config_dir.glob("downloads.db.backup.*"))
+            backups = list(data_dir.glob("downloads.db.backup.*"))
             assert len(backups) == 1
             with sqlite3.connect(backups[0]) as db:
                 assert db.execute("SELECT count(*) FROM downloads").fetchone()[0] == 502
-            with sqlite3.connect(config_dir / "downloads.db") as db:
+            with sqlite3.connect(data_dir / "downloads.db") as db:
                 assert db.execute("SELECT count(*) FROM downloads").fetchone()[0] == 501
             assert "max_concurrent = 5" in (config_dir / "config.toml").read_text()
             assert 'theme = "dark"' in (config_dir / "config.toml").read_text()

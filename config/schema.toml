@@ -1,0 +1,292 @@
+# Canonical cdm configuration schema.
+#
+# This file is the single source of truth for setting defaults, value ranges,
+# generated C defaults (src/utils/config_schema.h), generated Rust defaults
+# (cdm-gui/src/config_schema.rs), the reference table (docs/config.md), and the
+# shared golden fixtures. Edit this file, then run:
+#
+#   python3 scripts/generate-config-schema.py
+#
+# `apply` classifies when a change takes effect:
+#   hot       - applied to the running daemon immediately
+#   new       - snapshotted when the next download starts
+#   restart   - needs a process restart
+#
+# `secret = true` marks values that must be redacted from output.
+# `computed = true` means the real default is derived at runtime (for example
+# from $HOME) and the value below is only a placeholder.
+
+schema_version = 1
+config_version = 1
+
+[[field]]
+key = "downloads.max_concurrent"
+type = "integer"
+default = 3
+min = 1
+max = 64
+section = "General"
+label = "Maximum concurrent downloads"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "downloads.default_directory"
+type = "string"
+default = ""
+computed = true
+max_length = 1023
+section = "General"
+label = "Default download directory"
+apply = "new"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "downloads.max_connections_per_download"
+type = "integer"
+default = 8
+min = 1
+max = 16
+section = "Connections"
+label = "Connections per download"
+apply = "new"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "downloads.user_agent"
+type = "string"
+default = "cdm/0.1"
+max_length = 255
+section = "Connections"
+label = "HTTP user agent"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "retry.max_attempts"
+type = "integer"
+default = 5
+min = 0
+max = 100
+section = "Retries"
+label = "Maximum retry attempts"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "retry.base_delay_sec"
+type = "integer"
+default = 2
+min = 1
+max = 3600
+section = "Retries"
+label = "Retry base delay (seconds)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "retry.max_delay_sec"
+type = "integer"
+default = 60
+min = 1
+max = 86400
+min_from = "retry.base_delay_sec"
+section = "Retries"
+label = "Retry maximum delay (seconds)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "throttle.max_speed_bytes_per_sec"
+type = "integer"
+default = 0
+min = 0
+max = 1000000000
+section = "Bandwidth"
+label = "Global speed limit (bytes/sec, 0 = unlimited)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "timeouts.connect_sec"
+type = "integer"
+default = 10
+min = 1
+max = 600
+section = "Connections"
+label = "Connect timeout (seconds)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "timeouts.transfer_sec"
+type = "integer"
+default = 30
+min = 1
+max = 3600
+section = "Connections"
+label = "Transfer timeout (seconds)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "post_actions.allow_shutdown"
+type = "boolean"
+default = false
+section = "Post actions"
+label = "Allow shutdown after downloads"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "post_actions.allow_sleep"
+type = "boolean"
+default = false
+section = "Post actions"
+label = "Allow sleep after downloads"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "post_actions.allow_command"
+type = "boolean"
+default = false
+section = "Post actions"
+label = "Allow arbitrary post-download commands"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "ui.clipboard_monitor"
+type = "boolean"
+default = false
+section = "General"
+label = "Monitor the clipboard for downloadable URLs"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "ui.theme"
+type = "string"
+default = "system"
+max_length = 7
+choices = ["system", "light", "dark"]
+section = "General"
+label = "Theme"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "ui.locale"
+type = "string"
+default = "en"
+max_length = 7
+choices = ["en", "es"]
+section = "General"
+label = "Interface language"
+apply = "restart"
+restart_required = true
+secret = false
+since = 1
+
+[[field]]
+key = "proxy.mode"
+type = "integer"
+default = 0
+choices = [0, 1, 2]
+section = "Proxy"
+label = "Proxy mode (0 none, 1 HTTP, 2 SOCKS5)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "proxy.url"
+type = "string"
+default = ""
+max_length = 511
+section = "Proxy"
+label = "Proxy URL"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "proxy.username"
+type = "string"
+default = ""
+max_length = 127
+section = "Proxy"
+label = "Proxy username"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "proxy.password"
+type = "string"
+default = ""
+max_length = 255
+section = "Proxy"
+label = "Proxy password"
+apply = "hot"
+restart_required = false
+secret = true
+since = 1
+
+[[field]]
+key = "security.scanner_command"
+type = "string"
+default = ""
+max_length = 1023
+section = "Security"
+label = "Scanner command"
+apply = "hot"
+restart_required = false
+secret = false
+since = 1
+
+[[field]]
+key = "security.scanner_args"
+type = "string"
+default = ""
+max_length = 2047
+section = "Security"
+label = "Scanner arguments"
+apply = "hot"
+restart_required = false
+secret = true
+since = 1

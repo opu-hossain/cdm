@@ -58,7 +58,10 @@ def main(cdm: str) -> None:
         runtime = root / "runtime"
         runtime.mkdir(mode=0o700)
         env = dict(os.environ, HOME=temporary, XDG_RUNTIME_DIR=str(runtime),
-                   DOWNLOADMGR_ROOT=temporary)
+                   DOWNLOADMGR_ROOT=temporary, CDM_DISABLE_KEYRING="1")
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                     "XDG_STATE_HOME", "CDM_CONFIG_HOME", "CDM_DATA_HOME"):
+            env.pop(name, None)
         master, slave = pty.openpty()
         daemon = subprocess.Popen([cdm, "daemon"], stdin=slave,
                                   stdout=subprocess.DEVNULL,
@@ -68,7 +71,7 @@ def main(cdm: str) -> None:
             socket_path = runtime / "cdm.sock"
             wait_for_socket(socket_path, daemon)
 
-            config_path = root / ".local/share/cdm/config.toml"
+            config_path = root / ".config/cdm/config.toml"
             path = run(cdm, env, "config", "path")
             assert path.returncode == 0, path
             assert path.stdout.strip() == str(config_path), path.stdout
@@ -108,6 +111,8 @@ def main(cdm: str) -> None:
             assert stored.stdout.strip() == "false", stored.stdout
             assert run(cdm, env, "config", "set", "proxy.password",
                        "s3cret").returncode == 0
+            assert run(cdm, env, "config", "set", "security.scanner_args",
+                       "--scan").returncode == 0
             stored = run(cdm, env, "config", "get", "proxy.has_password")
             assert stored.stdout.strip() == "true", stored.stdout
             redacted = run(cdm, env, "config", "get", "proxy.password")
@@ -116,6 +121,50 @@ def main(cdm: str) -> None:
             assert everything.returncode == 0, everything.stderr
             assert "s3cret" not in everything.stdout
             assert "s3cret" in config_path.read_text()
+
+            settings_file = root / "cdm-settings.json"
+            exported = run(cdm, env, "config", "export", str(settings_file))
+            assert exported.returncode == 0, exported.stderr
+            document = json.loads(settings_file.read_text())
+            assert document["version"] == 1
+            assert "downloads" not in document
+            assert document["settings"]["downloads"]["max_concurrent"] == 6
+            assert "password" not in document["settings"]["proxy"]
+            assert document["settings"]["proxy"]["has_password"] is True
+            assert "scanner_args" not in document["settings"]["security"]
+            assert settings_file.stat().st_mode & 0o777 == 0o600
+            assert "s3cret" not in settings_file.read_text()
+            assert "--scan" not in settings_file.read_text()
+
+            assert run(cdm, env, "config", "set",
+                       "downloads.max_concurrent", "4").returncode == 0
+            imported = run(cdm, env, "config", "import", str(settings_file))
+            assert imported.returncode == 0, imported.stderr
+            restored = run(cdm, env, "config", "get",
+                           "downloads.max_concurrent")
+            assert restored.stdout.strip() == "6", restored.stdout
+            assert run(cdm, env, "config", "get",
+                       "proxy.has_password").stdout.strip() == "true"
+            assert run(cdm, env, "config", "get",
+                       "security.scanner_args").stdout.strip() == "--scan"
+
+            invalid_file = root / "invalid-settings.json"
+            invalid_file.write_text(json.dumps({
+                "version": 1,
+                "settings": {"downloads": {"max_concurrent": 999}},
+            }))
+            rejected = run(cdm, env, "config", "import", str(invalid_file))
+            assert rejected.returncode != 0, rejected.stdout
+            assert run(cdm, env, "config", "get",
+                       "downloads.max_concurrent").stdout.strip() == "6"
+
+            unknown_file = root / "unknown-settings.json"
+            unknown_file.write_text(json.dumps({
+                "version": 1,
+                "settings": {"downloads": {"not_a_setting": 1}},
+            }))
+            unknown = run(cdm, env, "config", "import", str(unknown_file))
+            assert unknown.returncode != 0, unknown.stdout
 
             unknown = run(cdm, env, "config", "get", "downloads.nope")
             assert unknown.returncode != 0

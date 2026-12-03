@@ -9,6 +9,7 @@
 #include "../platform/bandwidth.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/paths.h"
 #include "../platform/thread.h"
 #include "../platform/spawn.h"
 #include "../platform/tray.h"
@@ -95,23 +96,23 @@ static void request_shutdown(int sig) {
 static void ensure_data_dir(const char *dir) { file_ensure_directory(dir); }
 
 /**
- * Return the daemon's data directory (~/.local/share/cdm),
- * creating it on first call.
+ * Return the daemon's data directory (normally ~/.local/share/cdm, or the
+ * XDG/portable/CDM_DATA_HOME equivalent), creating it on first call.
  */
 static const char *get_data_dir(void) {
   static char path[1024] = {0};
   if (path[0] == '\0') {
+    cdm_path_dir(CDM_PATH_DATA, path, sizeof(path));
     const char *home = getenv("HOME");
-    if (!home)
-      home = "/tmp";
-    char old_path[1024];
-    snprintf(path, sizeof(path), "%s/.local/share/cdm", home);
-    snprintf(old_path, sizeof(old_path), "%s/.local/share/downloadmgr", home);
-    if (access(old_path, F_OK) == 0 && access(path, F_OK) != 0) {
-      char parent[1024];
-      snprintf(parent, sizeof(parent), "%s/.local/share", home);
-      if (file_ensure_directory(parent) == 0 && rename(old_path, path) == 0)
-        g_data_dir_migrated = true;
+    if (home && path[0]) {
+      char old_path[1024];
+      snprintf(old_path, sizeof(old_path), "%s/.local/share/downloadmgr", home);
+      if (access(old_path, F_OK) == 0 && access(path, F_OK) != 0) {
+        char parent[1024];
+        snprintf(parent, sizeof(parent), "%s/.local/share", home);
+        if (file_ensure_directory(parent) == 0 && rename(old_path, path) == 0)
+          g_data_dir_migrated = true;
+      }
     }
     ensure_data_dir(path);
   }
@@ -185,14 +186,15 @@ int run_daemon(void) {
     return 1;
   }
 
-  /* Daemonise if stdin is not a terminal (i.e. launched from a
-     service manager or background shell). */
-  if (!isatty(STDIN_FILENO))
+  /* Daemonise if stdin is not a terminal. Service managers that supervise a
+     foreground process set CDM_FOREGROUND=1 and keep the PID they launched. */
+  if (!isatty(STDIN_FILENO) && !getenv("CDM_FOREGROUND"))
     daemonize();
 
   /* Initialise logging – log file lives inside the data directory. */
+  (void)get_data_dir();
   char log_path[1024];
-  snprintf(log_path, sizeof(log_path), "%s/daemon.log", get_data_dir());
+  cdm_path_data_file("daemon.log", log_path, sizeof(log_path));
 
 #ifdef DM_DEBUG
   LogLevel level = LOG_DEBUG;
@@ -224,7 +226,7 @@ int run_daemon(void) {
 
   /* Open (or create) the database. */
   char db_path[1024];
-  snprintf(db_path, sizeof(db_path), "%s/downloads.db", get_data_dir());
+  cdm_path_data_file("downloads.db", db_path, sizeof(db_path));
   if (db_init(db_path) != 0) {
     LOG_ERROR("Failed to initialize database at %s", db_path);
     close(lock_fd);

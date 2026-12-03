@@ -488,21 +488,21 @@ mod tests {
 
     #[gpui::test]
     fn more_button_opens_the_menu_and_copy_url_uses_the_clipboard(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        draw(&mut cx);
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        draw(cx);
         let url = view.read_with(cx, |view, _| {
             view.model.downloads.row(2).expect("mock row").url.clone()
         });
 
-        click(&mut cx, "more-2");
-        draw(&mut cx);
+        click(cx, "more-2");
+        draw(cx);
         assert!(
             cx.debug_bounds("row-menu").is_some(),
             "the menu should open from the row button"
         );
 
-        click(&mut cx, "row-menu-copy-url");
-        draw(&mut cx);
+        click(cx, "row-menu-copy-url");
+        draw(cx);
         assert!(
             cx.debug_bounds("row-menu").is_none(),
             "choosing an item should close the menu"
@@ -519,41 +519,41 @@ mod tests {
     fn escape_closes_details_and_delete_dialogs(cx: &mut TestAppContext) {
         use crate::model::Dialog;
 
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        draw(&mut cx);
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        draw(cx);
 
         let more = cx.debug_bounds("more-2").expect("more button is rendered");
         cx.simulate_click(more.center(), Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         let details = cx
             .debug_bounds("row-menu-details")
             .expect("details action is rendered");
         cx.simulate_click(details.center(), Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::Details)
         }));
 
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
+        draw(cx);
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::Details)
         }));
 
         let more = cx.debug_bounds("more-1").expect("more button is rendered");
         cx.simulate_click(more.center(), Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         let delete = cx
             .debug_bounds("row-menu-delete-file")
             .expect("delete action is rendered");
         cx.simulate_click(delete.center(), Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
 
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
+        draw(cx);
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
@@ -561,19 +561,19 @@ mod tests {
 
     #[gpui::test]
     fn right_click_opens_the_menu_and_the_backdrop_closes_it(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        draw(&mut cx);
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        draw(cx);
         let row_bounds = cx.debug_bounds("download-2").expect("row is rendered");
         cx.simulate_mouse_down(row_bounds.center(), MouseButton::Right, Modifiers::none());
         cx.simulate_mouse_up(row_bounds.center(), MouseButton::Right, Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("row-menu").is_some());
         view.read_with(cx, |view, _| {
             assert_eq!(view.model.downloads.selected_id(), Some(2));
         });
 
         cx.simulate_click(gpui::point(px(2.), px(2.)), Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("row-menu").is_none());
     }
 

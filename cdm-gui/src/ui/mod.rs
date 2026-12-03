@@ -16,20 +16,44 @@ mod toolbar;
 pub use root::RootView;
 
 use crate::theme::{Color, ThemeId, ThemePalette, palette};
-use gpui::{App, AppContext, Bounds, Rgba, WindowBounds, WindowOptions, px, rgba, size};
+use gpui::{
+    App, AppContext, Bounds, Rgba, WindowAppearance, WindowBounds, WindowOptions, px, rgba, size,
+};
 use std::borrow::Cow;
+use std::cell::Cell;
 
 /// Family name resolved from `assets/fonts/LiberationSans-*.ttf`.
 pub(crate) const FONT_FAMILY: &str = "Liberation Sans";
+
+thread_local! {
+    /// Palette resolved for this UI thread by [`RootView::render`]. The views
+    /// are rendered on the UI thread, so a thread-local keeps parallel tests
+    /// from leaking a theme into each other.
+    static ACTIVE_THEME: Cell<ThemeId> = const { Cell::new(ThemeId::Dark) };
+}
 
 /// Converts the pure theme color into a GPUI color.
 pub(crate) fn color(value: Color) -> Rgba {
     rgba(u32::from_be_bytes([value.r, value.g, value.b, value.a]))
 }
 
-/// The app currently renders the dark palette from the C UI.
+/// Selects the palette used by the next render.
+pub(crate) fn set_active_theme(theme: ThemeId) {
+    ACTIVE_THEME.with(|active| active.set(theme));
+}
+
+/// The palette chosen by the most recent render. `RootView::render` resolves
+/// `ui.theme` (including the system preference) before drawing the window.
 pub(crate) fn colors() -> &'static ThemePalette {
-    palette(ThemeId::Dark)
+    palette(ACTIVE_THEME.with(Cell::get))
+}
+
+/// Whether an OS window appearance should use the dark palette.
+pub(crate) fn appearance_is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
 }
 
 /// Starts the GPUI application and opens the main window.
@@ -47,7 +71,13 @@ pub fn run() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(RootView::new),
+            |window, cx| {
+                cx.new(|cx| {
+                    cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                        .detach();
+                    RootView::new(cx)
+                })
+            },
         )
         .expect("failed to open the CDM window");
         cx.activate(true);
@@ -63,5 +93,26 @@ fn load_fonts(cx: &App) {
     ];
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         eprintln!("failed to load Liberation Sans: {error:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_appearance_maps_to_dark_mode() {
+        assert!(!appearance_is_dark(WindowAppearance::Light));
+        assert!(!appearance_is_dark(WindowAppearance::VibrantLight));
+        assert!(appearance_is_dark(WindowAppearance::Dark));
+        assert!(appearance_is_dark(WindowAppearance::VibrantDark));
+    }
+
+    #[test]
+    fn active_theme_selects_the_matching_palette() {
+        set_active_theme(ThemeId::Light);
+        assert_eq!(colors(), &crate::theme::LIGHT);
+        set_active_theme(ThemeId::Dark);
+        assert_eq!(colors(), &crate::theme::DARK);
     }
 }

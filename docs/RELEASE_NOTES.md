@@ -2,6 +2,18 @@
 
 These notes describe the current source and packaging configuration. This draft does not state that a tag or downloadable package has been published.
 
+## Unreleased — settings phase 4 (polish)
+
+- The Rust client now applies `ui.theme` (System/Light/Dark) live, follows the OS dark-mode appearance, previews changes in the Settings dialog, and restores the saved theme on cancel. `ui.locale` stays hidden until the GPUI client has a translated catalog.
+- Generated `FieldMeta` metadata now drives settings labels, ranges, and apply hints from `config/schema.toml`.
+- Added `cdm config export FILE` and `cdm config import FILE` for versioned, settings-only JSON. Exports omit secrets; imports validate keys and apply through the daemon without touching download history, which keeps the combined archive flow separate.
+
+## Unreleased — settings phase 3 (secrets and platform)
+
+- The daemon now keeps the proxy password in the OS keyring when one is available and writes `password = "@keyring"` to `config.toml`. Linux uses libsecret when built with it; macOS and Windows adapters use Keychain and Credential Manager. Headless startup falls back to `CDM_PROXY_PASSWORD` and then to no password; `CDM_DISABLE_KEYRING=1` forces the plaintext `0600` fallback.
+- Added a `cdm.portable` marker beside the executable and `CDM_CONFIG_HOME`/`CDM_DATA_HOME`/`CDM_CACHE_HOME`/`CDM_STATE_HOME`/`CDM_RUNTIME_DIR` overrides shared by config, the daemon, logs, and IPC.
+- Linux keeps the packaged XDG autostart entry and adds an opt-in systemd user unit (`CDM_AUTOSTART_BACKEND=systemd`). macOS LaunchAgent and Windows per-user Run-key adapters are implemented behind the platform layer; Linux remains the tested runtime.
+
 ## Unreleased — phase 5 polish (implementation complete; release gates open)
 
 - Added versioned JSON export/import for settings and optional download history. Secrets are excluded from ordinary export; `--include-secrets` is explicit. Import validates records, backs up SQLite before replace, refuses replace while a download is active, and restores nonterminal imported jobs PAUSED. CLI and GUI expose the backup flow.

@@ -1,4 +1,5 @@
 mod config;
+mod config_schema;
 mod daemon;
 mod ipc;
 mod model;

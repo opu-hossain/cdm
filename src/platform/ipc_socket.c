@@ -65,7 +65,9 @@ static bool format_tmp_path(char *out, size_t size, const char *extension) {
 
 /* Socket and lock must make the same runtime/home/tmp choice. */
 static int get_ipc_base(char *out, size_t size, IpcBaseKind *kind) {
-  const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
+  const char *runtime_dir = getenv("CDM_RUNTIME_DIR");
+  if (!runtime_dir || runtime_dir[0] != '/')
+    runtime_dir = getenv("XDG_RUNTIME_DIR");
   const char *home = getenv("HOME");
   if (runtime_dir && runtime_dir[0] == '/' &&
       socket_path_fits(runtime_dir, "/cdm.sock")) {

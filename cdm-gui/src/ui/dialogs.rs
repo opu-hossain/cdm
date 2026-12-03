@@ -1501,19 +1501,19 @@ fn dialog_header(
         )
 }
 
-fn field_label(text: &'static str, palette: &ThemePalette) -> Div {
+fn field_label(text: &str, palette: &ThemePalette) -> Div {
     div()
         .text_size(px(12.))
         .font_weight(FontWeight::BOLD)
         .text_color(color(palette.text))
-        .child(text)
+        .child(text.to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn text_field(
     id: &'static str,
     target: TextTarget,
-    label: &'static str,
+    label: &str,
     value: &str,
     placeholder: &str,
     focus: &FocusHandle,
@@ -1757,10 +1757,10 @@ mod tests {
 
     #[gpui::test]
     fn add_dialog_types_after_clicking_the_toolbar_button(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        draw(&mut cx);
-        click(&mut cx, "action-add");
-        draw(&mut cx);
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        draw(cx);
+        click(cx, "action-add");
+        draw(cx);
 
         cx.simulate_input("https://example.com/a.zip");
 
@@ -1775,13 +1775,13 @@ mod tests {
 
     #[gpui::test]
     fn clicking_the_folder_field_marks_it_explicit(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
-        draw(&mut cx);
+        draw(cx);
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.add.folder_explicit
         }));
-        click(&mut cx, "add-folder");
+        click(cx, "add-folder");
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.add.folder_explicit
         }));
@@ -1789,11 +1789,11 @@ mod tests {
 
     #[gpui::test]
     fn close_button_dismisses_the_add_dialog(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
-        draw(&mut cx);
-        click(&mut cx, "add-close");
-        draw(&mut cx);
+        draw(cx);
+        click(cx, "add-close");
+        draw(cx);
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::AddDownload)
         }));
@@ -1801,15 +1801,15 @@ mod tests {
 
     #[gpui::test]
     fn escape_and_backdrop_close_the_add_dialog(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
-        draw(&mut cx);
+        draw(cx);
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::AddDownload)
         }));
 
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
+        draw(cx);
         assert!(
             !view.read_with(cx, |view, _| {
                 view.model.downloads.dialogs.is_open(Dialog::AddDownload)
@@ -1818,9 +1818,9 @@ mod tests {
         );
 
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
-        draw(&mut cx);
+        draw(cx);
         cx.simulate_click(gpui::point(px(2.), px(2.)), Modifiers::none());
-        draw(&mut cx);
+        draw(cx);
         assert!(
             !view.read_with(cx, |view, _| {
                 view.model.downloads.dialogs.is_open(Dialog::AddDownload)
@@ -1831,11 +1831,11 @@ mod tests {
 
     #[gpui::test]
     fn url_field_accepts_clipboard_paste(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         view.update_in(cx, |view, window, cx| {
             view.open_add_download(window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
             "https://example.com/pasted.zip\n".to_string(),
         ));
@@ -1852,11 +1852,11 @@ mod tests {
 
     #[gpui::test]
     fn add_dialog_rejects_non_http_url(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         view.update_in(cx, |view, window, cx| {
             view.open_add_download(window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
 
         cx.simulate_input("ftp://example.com/file.zip");
         assert_eq!(
@@ -1864,8 +1864,8 @@ mod tests {
             "ftp://example.com/file.zip"
         );
 
-        draw(&mut cx);
-        click(&mut cx, "add-download-submit");
+        draw(cx);
+        click(cx, "add-download-submit");
 
         view.read_with(cx, |view, _| {
             assert!(view.model.downloads.dialogs.is_open(Dialog::AddDownload));
@@ -1883,7 +1883,7 @@ mod tests {
 
     #[gpui::test]
     fn add_dialog_resets_after_successful_submit(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         let default_folder = view.read_with(cx, |view, _| view.model.default_folder.clone());
 
         view.update_in(cx, |view, window, cx| {
@@ -1894,7 +1894,7 @@ mod tests {
             view.model.downloads.dialogs.add.speed_limit_text = "1024".to_string();
             cx.notify();
         });
-        draw(&mut cx);
+        draw(cx);
 
         cx.simulate_input("https://example.com/files/report.pdf");
         assert_eq!(
@@ -1902,8 +1902,8 @@ mod tests {
             "https://example.com/files/report.pdf"
         );
 
-        draw(&mut cx);
-        click(&mut cx, "add-download-submit");
+        draw(cx);
+        click(cx, "add-download-submit");
 
         view.read_with(cx, |view, _| {
             assert!(!view.model.downloads.dialogs.is_open(Dialog::AddDownload));
@@ -1926,11 +1926,11 @@ mod tests {
 
     #[gpui::test]
     fn add_dialog_accepts_clipboard_paste(cx: &mut TestAppContext) {
-        let (view, mut cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
         view.update_in(cx, |view, window, cx| {
             view.open_add_download(window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
             "https://paste.example/file.zip\n".to_string(),
         ));

@@ -1,0 +1,40 @@
+{
+  "config_version": 1,
+  "downloads": {
+    "max_concurrent": 6,
+    "max_connections_per_download": 4,
+    "user_agent": "cdm-schema-test/1.0"
+  },
+  "retry": {
+    "max_attempts": 7,
+    "base_delay_sec": 3,
+    "max_delay_sec": 42
+  },
+  "throttle": {
+    "max_speed_bytes_per_sec": 1048576
+  },
+  "timeouts": {
+    "connect_sec": 15,
+    "transfer_sec": 120
+  },
+  "post_actions": {
+    "allow_shutdown": true,
+    "allow_sleep": false,
+    "allow_command": true
+  },
+  "ui": {
+    "clipboard_monitor": true,
+    "theme": "light",
+    "locale": "es"
+  },
+  "proxy": {
+    "mode": 1,
+    "url": "http://127.0.0.1:3128",
+    "username": "fixture-user",
+    "has_password": true
+  },
+  "security": {
+    "scanner_command": "/bin/true",
+    "scanner_args": "--scan"
+  }
+}

@@ -3,11 +3,15 @@ use std::time::{Duration, Instant};
 use crate::daemon::{DaemonClient, DaemonEvent, REFRESH_INTERVAL};
 use crate::ipc::LIST_PAGE_MAX;
 use crate::model::{AppModel, Category, DownloadRow, Status, default_download_folder};
+use crate::theme::ThemeId;
 use gpui::{Context, FocusHandle, PathPromptOptions, Render, Window, div, prelude::*, px};
 
 use super::editing::{EditState, TextTarget};
 use super::menu::{self, RowMenu};
-use super::{FONT_FAMILY, color, colors, dialogs, settings, sidebar, table, toolbar};
+use super::{
+    FONT_FAMILY, appearance_is_dark, color, colors, dialogs, set_active_theme, settings, sidebar,
+    table, toolbar,
+};
 
 /// Fast poll cadence for listener events; snapshots refresh less often.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -25,6 +29,9 @@ pub struct RootView {
     pub(crate) config_version: u64,
     pub(crate) settings_open: bool,
     pub(crate) settings_message: Option<String>,
+    /// Theme saved before the dialog opened, so Cancel restores the live look
+    /// instead of keeping an unsaved preview.
+    pub(crate) saved_theme: String,
     pub(crate) browser_confirm: Option<dialogs::BrowserConfirmState>,
     /// Caret/selection for the field that currently has keyboard focus.
     pub(crate) edit_state: EditState,
@@ -57,6 +64,7 @@ impl RootView {
             config_version = version;
         }
         model.default_folder = settings.default_directory.clone();
+        let saved_theme = settings.theme.clone();
         let view = Self {
             model,
             daemon,
@@ -67,6 +75,7 @@ impl RootView {
             config_version,
             settings_open: false,
             settings_message: None,
+            saved_theme,
             browser_confirm: None,
             edit_state: EditState::default(),
             menu: None,
@@ -290,9 +299,7 @@ impl RootView {
     /// Mirrors the C UI, which closes every modal on Escape.
     pub(crate) fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
         if self.settings_open {
-            self.settings_open = false;
-            self.settings_message = None;
-            cx.notify();
+            self.close_settings(cx);
             return;
         }
         if self.browser_confirm.is_some() {
@@ -418,6 +425,9 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_is_dark = appearance_is_dark(window.appearance());
+        let theme = ThemeId::from_text(&self.settings.theme).resolved(system_is_dark);
+        set_active_theme(theme);
         let palette = colors();
         div()
             .relative()

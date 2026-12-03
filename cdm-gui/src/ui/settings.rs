@@ -104,6 +104,7 @@ impl RootView {
                     Some("The daemon is not connected; showing last loaded settings.".to_string());
             }
         }
+        self.saved_theme = self.settings.theme.clone();
         let directory = self.settings.default_directory.clone();
         self.begin_text_edit(TextTarget::SettingsDirectory, &directory);
         window.focus(&self.dialog_focus.settings_directory, cx);
@@ -113,6 +114,9 @@ impl RootView {
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.settings_message = None;
+        // Theme is previewed live while the dialog is open; cancel restores
+        // the value that was saved before the dialog loaded.
+        self.settings.theme.clone_from(&self.saved_theme);
         cx.notify();
     }
 
@@ -142,6 +146,16 @@ impl RootView {
         cx.notify();
     }
 
+    pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        let choices = crate::config_schema::UI_THEME_CHOICES;
+        let current = choices
+            .iter()
+            .position(|choice| *choice == self.settings.theme)
+            .unwrap_or(0);
+        self.settings.theme = choices[(current + 1) % choices.len()].to_string();
+        cx.notify();
+    }
+
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         let config = match self.settings.to_request_config() {
             Ok(config) => config,
@@ -166,6 +180,7 @@ impl RootView {
                 Ok((version, settings)) => {
                     self.config_version = version;
                     self.settings = settings;
+                    self.saved_theme.clone_from(&self.settings.theme);
                     self.model.default_folder = self.settings.default_directory.clone();
                     // `draw_settings()` adopts the saved directory for the
                     // next Add and clears the explicit-folder flag.
@@ -198,6 +213,17 @@ pub(super) fn dialog(
         return None;
     }
     let palette = colors();
+    let max_concurrent_label = crate::config::field_label("downloads.max_concurrent");
+    let max_connections_label =
+        crate::config::field_label("downloads.max_connections_per_download");
+    let connect_timeout_label = crate::config::field_label("timeouts.connect_sec");
+    let transfer_timeout_label = crate::config::field_label("timeouts.transfer_sec");
+    let user_agent_label = crate::config::field_label("downloads.user_agent");
+    let retry_attempts_label = crate::config::field_label("retry.max_attempts");
+    let retry_base_label = crate::config::field_label("retry.base_delay_sec");
+    let retry_max_label = crate::config::field_label("retry.max_delay_sec");
+    let max_speed_label = crate::config::field_label("throttle.max_speed_bytes_per_sec");
+    let new_download_hint = crate::config::apply_hint("downloads.max_connections_per_download");
     let body = div()
         .id("settings-fields")
         .flex()
@@ -209,6 +235,19 @@ pub(super) fn dialog(
         .py(px(16.))
         .overflow_y_scroll()
         .child(section("General", palette))
+        .child(field_label("Theme", palette))
+        .child(settings_button(
+            "settings-theme",
+            theme_label(&settings.theme),
+            false,
+            palette,
+            cx,
+            |this, cx| this.cycle_theme(cx),
+        ))
+        .child(caption(
+            "System follows the desktop light or dark preference.",
+            palette,
+        ))
         .child(field_label("Monitor clipboard for URLs", palette))
         .child(settings_button(
             "settings-clipboard",
@@ -229,9 +268,13 @@ pub(super) fn dialog(
             window,
             cx,
         ))
+        .when_some(
+            crate::config::apply_hint("downloads.default_directory"),
+            |element, hint| element.child(caption(hint, palette)),
+        )
         .child(text_setting(
             "settings-max-concurrent",
-            "Maximum concurrent downloads (1-64)",
+            &max_concurrent_label,
             SettingsField::MaxConcurrent,
             &settings.max_concurrent,
             "3",
@@ -243,7 +286,7 @@ pub(super) fn dialog(
         .child(section("Connections", palette))
         .child(text_setting(
             "settings-max-connections",
-            "Connections per download (1-16)",
+            &max_connections_label,
             SettingsField::MaxConnections,
             &settings.max_connections,
             "8",
@@ -252,9 +295,12 @@ pub(super) fn dialog(
             window,
             cx,
         ))
+        .when_some(new_download_hint, |element, hint| {
+            element.child(caption(hint, palette))
+        })
         .child(text_setting(
             "settings-connect-timeout",
-            "Connect timeout (seconds)",
+            &connect_timeout_label,
             SettingsField::ConnectTimeout,
             &settings.connect_timeout,
             "10",
@@ -265,7 +311,7 @@ pub(super) fn dialog(
         ))
         .child(text_setting(
             "settings-transfer-timeout",
-            "Transfer timeout (seconds)",
+            &transfer_timeout_label,
             SettingsField::TransferTimeout,
             &settings.transfer_timeout,
             "30",
@@ -276,7 +322,7 @@ pub(super) fn dialog(
         ))
         .child(text_setting(
             "settings-user-agent",
-            "User agent",
+            &user_agent_label,
             SettingsField::UserAgent,
             &settings.user_agent,
             "cdm/0.1",
@@ -288,7 +334,7 @@ pub(super) fn dialog(
         .child(section("Retries", palette))
         .child(text_setting(
             "settings-retry-attempts",
-            "Maximum retry attempts (0-100)",
+            &retry_attempts_label,
             SettingsField::RetryAttempts,
             &settings.retry_attempts,
             "5",
@@ -299,7 +345,7 @@ pub(super) fn dialog(
         ))
         .child(text_setting(
             "settings-retry-base",
-            "Retry base delay (seconds)",
+            &retry_base_label,
             SettingsField::RetryBase,
             &settings.retry_base_delay,
             "2",
@@ -310,7 +356,7 @@ pub(super) fn dialog(
         ))
         .child(text_setting(
             "settings-retry-max",
-            "Retry maximum delay (seconds)",
+            &retry_max_label,
             SettingsField::RetryMax,
             &settings.retry_max_delay,
             "60",
@@ -322,7 +368,7 @@ pub(super) fn dialog(
         .child(section("Bandwidth", palette))
         .child(text_setting(
             "settings-max-speed",
-            "Global speed limit (bytes/sec)",
+            &max_speed_label,
             SettingsField::MaxSpeed,
             &settings.max_speed,
             "0",
@@ -474,7 +520,10 @@ fn directory_setting(
         .flex()
         .flex_col()
         .gap(px(5.))
-        .child(field_label("Default download directory", palette))
+        .child(field_label(
+            &crate::config::field_label("downloads.default_directory"),
+            palette,
+        ))
         .child(
             div()
                 .flex()
@@ -525,7 +574,7 @@ fn browse_button(cx: &mut Context<RootView>) -> Stateful<Div> {
 #[allow(clippy::too_many_arguments)]
 fn text_setting(
     id: &'static str,
-    label: &'static str,
+    label: &str,
     field: SettingsField,
     value: &str,
     placeholder: &str,
@@ -595,19 +644,27 @@ fn section(label: &'static str, palette: &ThemePalette) -> Div {
         .child(label.to_uppercase())
 }
 
-fn caption(label: &'static str, palette: &ThemePalette) -> Div {
+fn caption(label: &str, palette: &ThemePalette) -> Div {
     div()
         .text_size(px(11.))
         .text_color(color(palette.muted))
-        .child(label)
+        .child(label.to_owned())
 }
 
-fn field_label(label: &'static str, palette: &ThemePalette) -> Div {
+fn field_label(label: &str, palette: &ThemePalette) -> Div {
     div()
         .text_size(px(12.))
         .font_weight(FontWeight::BOLD)
         .text_color(color(palette.text))
-        .child(label)
+        .child(label.to_owned())
+}
+
+fn theme_label(theme: &str) -> &'static str {
+    match theme {
+        "light" => "Light",
+        "dark" => "Dark",
+        _ => "System",
+    }
 }
 
 fn proxy_mode_label(mode: u8) -> &'static str {
@@ -734,5 +791,45 @@ mod tests {
             view.read_with(cx, |view, _| view.settings.clipboard_monitor),
             !before
         );
+    }
+
+    #[gpui::test]
+    fn theme_button_cycles_and_cancel_restores(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx
+            .debug_bounds("action-settings")
+            .expect("settings button is rendered");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.settings.theme.clone()),
+            "system"
+        );
+        let theme = cx
+            .debug_bounds("settings-theme")
+            .expect("theme button is rendered");
+        cx.simulate_click(theme.center(), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.settings.theme.clone()),
+            "light"
+        );
+        cx.simulate_click(theme.center(), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.settings.theme.clone()),
+            "dark"
+        );
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let cancel = cx
+            .debug_bounds("settings-cancel")
+            .expect("cancel is rendered");
+        cx.simulate_click(cancel.center(), Modifiers::none());
+        let (open, theme) = view.read_with(cx, |view, _| {
+            (view.settings_open, view.settings.theme.clone())
+        });
+        assert!(!open);
+        assert_eq!(theme, "system");
     }
 }

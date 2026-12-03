@@ -1,9 +1,10 @@
 # Settings and configuration architecture
 
-Status: Phase 1 implemented, 2026-12-03. Sections 1–2 describe the state
-before that work; the Phase 1 notes in §9 record what changed. This document
-supersedes no other; it relates to `docs/ipc.md`, `docs/platform-port.md`, and
-`docs/RELEASE_CHECKLIST.md`.
+Status: Phase 1 implemented, 2026-12-03. Phase 2 implemented, 2026-12-03.
+Phase 3 implemented, 2026-12-03. Phase 4 implemented, 2026-12-03. Sections
+1–2 describe the state before that work; the Phase 1–4 notes in §13 record what
+changed. This document supersedes no other; it relates to
+`docs/ipc.md`, `docs/platform-port.md`, and `docs/RELEASE_CHECKLIST.md`.
 
 This document answers two questions:
 
@@ -205,6 +206,11 @@ Rules:
 - Treat all internal paths as UTF-8 and convert to wide strings at the Windows
   syscall boundary; do not let `char *` windows-1252 assumptions spread.
 
+Phase 3 implements this in `src/platform/paths.c`. `config.toml`, the
+daemon database and log, and the IPC socket all consult the same module, so
+`CDM_DATA_HOME` and the `cdm.portable` marker no longer leave the daemon
+writing into `$HOME` while the CLI reads a different file.
+
 ## 6. Config file format
 
 Add a version marker and keep the existing sections:
@@ -337,6 +343,12 @@ Target:
 - Even before keyring support lands, set `0600` on the config file and document
   that the password is plaintext.
 
+Status: the proxy password is keyring-backed on Linux (libsecret, when found at
+build time), macOS, and Windows. `CDM_DISABLE_KEYRING=1` forces the plaintext
+fallback for tests and headless recovery. Scanner arguments remain in the file
+and are redacted from ordinary output/export; moving them to the keyring is not
+part of Phase 3.
+
 ## 9. Apply semantics
 
 Classify every setting:
@@ -438,7 +450,7 @@ cdm config export/import FILE   # versioned, secrets redacted by default
 - Provide "Open config file" and "Reset to defaults" actions.
 - Only expose settings that actually work. Apply the theme palette and system
   detection before exposing theme; expose locale only when the Rust UI has
-  translations. Keep the current decision to hide them until then.
+  translations. The Rust client now exposes theme and keeps locale hidden.
 - Add keyboard traversal (Tab/Shift+Tab), Enter to save, Escape to cancel, and
   accessible labels.
 - Use native folder pickers through a platform adapter. On Linux, prefer the
@@ -476,17 +488,53 @@ atomically; `cdm-gui` and `cdm config` use `MSG_CONFIG_GET_V1` /
 
 ### Phase 2 — schema
 
+Status: implemented. `config/schema.toml` is the source of truth;
+`scripts/generate-config-schema.py` emits `src/utils/config_schema.h`,
+`cdm-gui/src/config_schema.rs`, `docs/config.md`, and the shared
+`tests/fixtures/config_golden.{toml,json}` pair. A C test parses the TOML
+fixture and compares the daemon JSON with the JSON fixture; a Rust test parses
+the same JSON fixture and round-trips the editable fields. `config_version` is
+written at the document root, missing markers are treated as legacy and
+migrated by the atomic writer, and a newer marker is refused with a diagnostic.
+
 - Add `config/schema.toml` and generate C/Rust defaults, ranges, and docs.
 - Add shared golden fixtures and a C↔Rust round-trip test.
 - Add `config_version` and a migration hook.
 
 ### Phase 3 — secrets and platform
 
+Status: implemented. `src/platform/secrets.{c,h}` uses libsecret on Linux
+(optional at build time), Keychain on macOS, and Credential Manager on
+Windows. The daemon writes `proxy.password = "@keyring"` when storage
+succeeds, resolves the real value on load, and falls back to
+`CDM_PROXY_PASSWORD` and then to no password. `CDM_DISABLE_KEYRING=1`
+forces the plaintext/`0600` path for tests and headless recovery.
+
+Linux keeps the packaged XDG desktop entry as the default autostart adapter
+and adds an opt-in systemd user unit via `CDM_AUTOSTART_BACKEND=systemd`;
+macOS writes a per-user LaunchAgent and Windows writes the per-user
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value. `cdm.portable`
+next to the executable routes config, data, cache, and state to a sibling
+`cdm-portable/` tree; `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`,
+`CDM_STATE_HOME`, and `CDM_RUNTIME_DIR` override the platform defaults and
+are shared by config, the daemon, logs, and IPC.
+
 - Add `src/platform/secrets.{c,h}` and keyring support with env fallback.
 - Add native autostart adapters (systemd user unit, LaunchAgent, Run key).
 - Add the portable-mode marker and `CDM_CONFIG_HOME`.
 
 ### Phase 4 — polish
+
+Status: implemented. The Rust client resolves `ui.theme` against the OS window
+appearance, previews theme changes in the Settings dialog, and restores the
+saved theme on cancel. `scripts/generate-config-schema.py` now also emits
+`FieldMeta`/`FIELDS` so the dialog labels, ranges, and apply hints come from
+`config/schema.toml`. `cdm config export FILE` writes a versioned,
+settings-only JSON file with secrets omitted, and `cdm config import FILE`
+validates the keys and applies the file through the daemon without touching
+download history. `ui.locale` stays hidden in the Rust client: the Spanish
+catalog covers the C CLI/browser strings, but the GPUI client has no translated
+catalog yet, so exposing the setting would promise behavior it cannot deliver.
 
 - Apply theme and system dark-mode detection; add locale only with real
   translations.

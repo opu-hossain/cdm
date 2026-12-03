@@ -64,6 +64,7 @@ pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
+    pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
 endif()
 pkg_check_modules(LIBXML2 REQUIRED IMPORTED_TARGET libxml-2.0>=2.9)
 option(DOWNLOADMGR_ENABLE_TRAY "Build the Linux tray backend when available" ON)
@@ -145,6 +146,8 @@ set(PLATFORM_SOURCES
     src/platform/file_io.c
     src/platform/ipc_socket.c
     src/platform/open_path.c
+    src/platform/paths.c
+    src/platform/secrets.c
     src/platform/sha256.c
     src/platform/spawn.c
     src/platform/thread.c
@@ -153,6 +156,7 @@ set(PLATFORM_SOURCES
 
 set(UTILS_SOURCES
     src/utils/config.c
+    src/utils/config_toml.c
     src/utils/format.c
     src/utils/i18n.c
     src/utils/log.c
@@ -219,8 +223,21 @@ if(DOWNLOADMGR_ENABLE_TRAY AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         PkgConfig::TRAY_GIO PkgConfig::TRAY_MENU)
 endif()
 
+if(LIBSECRET_FOUND)
+    target_compile_definitions(downloadmgr_core PRIVATE CDM_HAVE_LIBSECRET=1)
+    target_link_libraries(downloadmgr_core PUBLIC PkgConfig::LIBSECRET)
+endif()
+
+if(APPLE)
+    find_library(SECURITY_FRAMEWORK Security REQUIRED)
+    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    target_link_libraries(downloadmgr_core PUBLIC
+        "${SECURITY_FRAMEWORK}" "${COREFOUNDATION_FRAMEWORK}")
+endif()
+
 if(WIN32)
-    target_link_libraries(downloadmgr_core PUBLIC ws2_32 comdlg32 ole32 shell32)
+    target_link_libraries(downloadmgr_core PUBLIC
+        ws2_32 comdlg32 ole32 shell32 advapi32)
 elseif(UNIX)
     target_link_libraries(downloadmgr_core PUBLIC pthread)
 endif()

@@ -14,11 +14,13 @@
 
 #include <errno.h>
 #include <ctype.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Helpers */
@@ -555,12 +557,302 @@ static bool config_assign(cJSON *config, const char *path, const char *text,
   return false;
 }
 
+static bool config_write_json_file(const char *destination, cJSON *root) {
+  size_t length = strlen(destination);
+  if (length == 0 || length > 4000)
+    return false;
+  char temporary[4096];
+  int written = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX",
+                         destination);
+  if (written < 0 || (size_t)written >= sizeof(temporary))
+    return false;
+  int fd = mkstemp(temporary);
+  if (fd < 0)
+    return false;
+  bool ok = fchmod(fd, 0600) == 0;
+  FILE *file = ok ? fdopen(fd, "wb") : NULL;
+  if (!file) {
+    close(fd);
+    unlink(temporary);
+    return false;
+  }
+  char *text = cJSON_Print(root);
+  ok = text != NULL && fputs(text, file) != EOF && fputc('\n', file) != EOF &&
+       fflush(file) == 0 && fsync(fileno(file)) == 0;
+  if (text)
+    cJSON_free(text);
+  if (fclose(file) != 0)
+    ok = false;
+  if (ok)
+    ok = rename(temporary, destination) == 0;
+  if (!ok)
+    unlink(temporary);
+  return ok;
+}
+
+#define CONFIG_IMPORT_MAX (1024 * 1024)
+
+static void config_usage(void);
+
+static char *config_read_json_file(const char *source, char *error,
+                                   size_t error_size) {
+  int fd = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  struct stat info;
+  if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size <= 0 || info.st_size > CONFIG_IMPORT_MAX) {
+    if (fd >= 0)
+      close(fd);
+    snprintf(error, error_size, "Could not read settings file");
+    return NULL;
+  }
+  size_t length = (size_t)info.st_size;
+  char *buffer = malloc(length + 1);
+  if (!buffer) {
+    close(fd);
+    snprintf(error, error_size, "Out of memory");
+    return NULL;
+  }
+  size_t used = 0;
+  while (used < length) {
+    ssize_t got = read(fd, buffer + used, length - used);
+    if (got < 0 && errno == EINTR)
+      continue;
+    if (got <= 0) {
+      free(buffer);
+      close(fd);
+      snprintf(error, error_size, "Could not read settings file");
+      return NULL;
+    }
+    used += (size_t)got;
+  }
+  close(fd);
+  buffer[length] = '\0';
+  return buffer;
+}
+
+/** Reject unknown groups/keys before handing the patch to the daemon. */
+static bool config_keys_known(const cJSON *reference, const cJSON *candidate,
+                              const char *prefix, char *error,
+                              size_t error_size) {
+  if (!cJSON_IsObject(candidate)) {
+    snprintf(error, error_size, "Setting group '%s' must be an object",
+             prefix[0] ? prefix : "settings");
+    return false;
+  }
+  for (const cJSON *item = candidate->child; item; item = item->next) {
+    if (!item->string || !item->string[0]) {
+      snprintf(error, error_size, "Settings contain an unnamed value");
+      return false;
+    }
+    char path[256];
+    int written = prefix[0]
+                      ? snprintf(path, sizeof(path), "%s.%s", prefix,
+                                 item->string)
+                      : snprintf(path, sizeof(path), "%s", item->string);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+      snprintf(error, error_size, "Setting name is too long");
+      return false;
+    }
+    const cJSON *existing =
+        cJSON_GetObjectItemCaseSensitive(reference, item->string);
+    if (!existing) {
+      /* The password is intentionally absent from GET replies. */
+      if (strcmp(path, "proxy.password") == 0)
+        continue;
+      snprintf(error, error_size, "Unknown setting '%s'", path);
+      return false;
+    }
+    if (cJSON_IsObject(existing)) {
+      if (!config_keys_known(existing, item, path, error, error_size))
+        return false;
+    } else if (cJSON_IsObject(item) || cJSON_IsArray(item) ||
+               cJSON_IsNull(item)) {
+      snprintf(error, error_size, "Invalid value for '%s'", path);
+      return false;
+    }
+  }
+  return true;
+}
+
+static int config_export(int sock, int argc, char **argv) {
+  const char *destination = NULL;
+  for (int i = 3; i < argc; i++) {
+    if (strcmp(argv[i], "--out") == 0 && i + 1 < argc && !destination)
+      destination = argv[++i];
+    else if (argv[i][0] != '-' && !destination)
+      destination = argv[i];
+    else {
+      config_usage();
+      return 1;
+    }
+  }
+  if (!destination || !destination[0]) {
+    config_usage();
+    return 1;
+  }
+
+  cJSON *reply = config_fetch(sock);
+  cJSON *settings =
+      reply ? cJSON_GetObjectItemCaseSensitive(reply, "config") : NULL;
+  if (!cJSON_IsObject(settings)) {
+    fprintf(stderr, "Could not read settings from the daemon.\n");
+    cJSON_Delete(reply);
+    return 1;
+  }
+
+  cJSON *document = cJSON_CreateObject();
+  cJSON *copy = cJSON_Duplicate(settings, 1);
+  if (copy) {
+    /* Scanner arguments are marked secret in config/schema.toml. They stay
+     * in the daemon/GET view for local editing, but ordinary exports omit
+     * them; `cdm export --include-secrets` is the explicit archive path. */
+    cJSON *security = cJSON_GetObjectItemCaseSensitive(copy, "security");
+    if (security)
+      cJSON_DeleteItemFromObjectCaseSensitive(security, "scanner_args");
+  }
+  bool ok = document && cJSON_AddNumberToObject(document, "version", 1) &&
+            copy && cJSON_AddItemToObject(document, "settings", copy);
+  ok = ok && config_write_json_file(destination, document);
+  cJSON_Delete(document);
+  cJSON_Delete(reply);
+  if (!ok) {
+    fputs("Could not export settings (output path or write error).\n", stderr);
+    return 1;
+  }
+  printf("Exported settings to %s\n", destination);
+  return 0;
+}
+
+static int config_import(int sock, int argc, char **argv) {
+  const char *source = NULL;
+  for (int i = 3; i < argc; i++) {
+    if (strcmp(argv[i], "--in") == 0 && i + 1 < argc && !source)
+      source = argv[++i];
+    else if (argv[i][0] != '-' && !source)
+      source = argv[i];
+    else {
+      config_usage();
+      return 1;
+    }
+  }
+  if (!source || !source[0]) {
+    config_usage();
+    return 1;
+  }
+
+  char error[256] = {0};
+  char *text = config_read_json_file(source, error, sizeof(error));
+  if (!text) {
+    fprintf(stderr, "%s\n", error);
+    return 1;
+  }
+  cJSON *document = cJSON_Parse(text);
+  free(text);
+  if (!document) {
+    fputs("Settings file is not valid JSON.\n", stderr);
+    return 1;
+  }
+
+  bool has_version = false, has_settings = false;
+  for (const cJSON *item = document->child; item; item = item->next) {
+    const char *name = item->string;
+    if (name && strcmp(name, "version") == 0) {
+      if (!cJSON_IsNumber(item) || item->valuedouble != 1) {
+        fputs("Settings file has an unsupported version.\n", stderr);
+        cJSON_Delete(document);
+        return 1;
+      }
+      has_version = true;
+    } else if (name && strcmp(name, "settings") == 0) {
+      if (!cJSON_IsObject(item)) {
+        fputs("Settings file has no settings object.\n", stderr);
+        cJSON_Delete(document);
+        return 1;
+      }
+      has_settings = true;
+    } else {
+      fprintf(stderr, "Unknown top-level key in settings file: %s\n",
+              name ? name : "(unnamed)");
+      cJSON_Delete(document);
+      return 1;
+    }
+  }
+  if (!has_version || !has_settings) {
+    fputs("Settings file needs version and settings.\n", stderr);
+    cJSON_Delete(document);
+    return 1;
+  }
+
+  cJSON *reply = config_fetch(sock);
+  cJSON *current =
+      reply ? cJSON_GetObjectItemCaseSensitive(reply, "config") : NULL;
+  cJSON *version = reply ? cJSON_GetObjectItemCaseSensitive(reply, "version")
+                         : NULL;
+  if (!cJSON_IsObject(current) || !cJSON_IsNumber(version)) {
+    fputs("Could not read settings from the daemon.\n", stderr);
+    cJSON_Delete(document);
+    cJSON_Delete(reply);
+    return 1;
+  }
+  cJSON *settings = cJSON_GetObjectItemCaseSensitive(document, "settings");
+  if (!config_keys_known(current, settings, "", error, sizeof(error))) {
+    fprintf(stderr, "%s\n", error);
+    cJSON_Delete(document);
+    cJSON_Delete(reply);
+    return 1;
+  }
+
+  cJSON *request = cJSON_CreateObject();
+  bool ok = request &&
+            cJSON_AddNumberToObject(request, "base_version",
+                                    version->valuedouble) &&
+            cJSON_AddItemToObject(request, "config",
+                                  cJSON_Duplicate(settings, 1));
+  char *body = ok ? cJSON_PrintUnformatted(request) : NULL;
+  cJSON_Delete(request);
+  cJSON_Delete(document);
+  cJSON_Delete(reply);
+  if (!body) {
+    fputs("Could not encode the settings update.\n", stderr);
+    return 1;
+  }
+
+  char *answer = config_exchange(sock, MSG_CONFIG_SET_V1, body);
+  free(body);
+  if (!answer) {
+    fputs("The daemon did not answer the settings update.\n", stderr);
+    return 1;
+  }
+  cJSON *response = cJSON_Parse(answer);
+  free(answer);
+  if (!response) {
+    fputs("The daemon returned malformed settings JSON.\n", stderr);
+    return 1;
+  }
+  cJSON *accepted = cJSON_GetObjectItemCaseSensitive(response, "ok");
+  cJSON *saved = cJSON_GetObjectItemCaseSensitive(response, "version");
+  if (cJSON_IsTrue(accepted)) {
+    printf("Imported settings (version %lld).\n",
+           cJSON_IsNumber(saved) ? (long long)saved->valuedouble : 0);
+    cJSON_Delete(response);
+    return 0;
+  }
+  cJSON *message = cJSON_GetObjectItemCaseSensitive(response, "error");
+  fprintf(stderr, "%s\n",
+          cJSON_IsString(message) ? message->valuestring
+                                  : "The daemon rejected the settings.");
+  cJSON_Delete(response);
+  return 1;
+}
+
 static void config_usage(void) {
   puts("Usage: cdm config <command>");
-  puts("  path                          Print the active config.toml path");
-  puts("  get [section.key]             Show the daemon's live configuration");
+  puts("  path                           Print the active config.toml path");
+  puts("  get [section.key]              Show the daemon's live configuration");
   puts("  set <section.key> <value> ...  Validate, save, and apply settings");
-  puts("  check                         Verify the daemon's configuration loads");
+  puts("  check                          Verify the daemon's configuration loads");
+  puts("  export FILE                    Write versioned, redacted settings JSON");
+  puts("  import FILE                    Validate and apply a settings JSON file");
 }
 
 static int run_config(int sock, int argc, char **argv) {
@@ -695,6 +987,12 @@ static int run_config(int sock, int argc, char **argv) {
     return 1;
   }
 
+  if (strcmp(sub, "export") == 0)
+    return config_export(sock, argc, argv);
+
+  if (strcmp(sub, "import") == 0)
+    return config_import(sock, argc, argv);
+
   config_usage();
   return 1;
 }
@@ -724,7 +1022,7 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.help.list"));
     puts(tr("cli.help.export"));
     puts(tr("cli.help.import"));
-    puts("  config <get|set|check|path>  View or change daemon settings");
+    puts("  config <get|set|check|path|export|import>  View or change daemon settings");
     return 1;
   }
 

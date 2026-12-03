@@ -80,10 +80,11 @@ cdm cli list --limit 20
 cdm config get downloads.max_concurrent
 cdm config set downloads.max_concurrent 6
 cdm config check
+cdm config export cdm-settings.json
 cdm daemon status
 ```
 
-Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration and the download database live in `~/.local/share/cdm/`.
+Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration lives in `~/.config/cdm/config.toml` (or the platform equivalent); the database and logs live in `~/.local/share/cdm/`. A `cdm.portable` marker next to the executable keeps all of them under a sibling `cdm-portable/` tree; `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`, `CDM_STATE_HOME`, and `CDM_RUNTIME_DIR` override individual locations. See [`docs/config.md`](docs/config.md) for every key, default, and range.
 
 ## Browser integration
 
@@ -93,7 +94,7 @@ The optional extensions hand supported GET downloads to cdm. Per-origin consent 
 
 The extension's **ON** badge enables browser-session sharing for one site; it does not start video detection. In extension **Options**, enable **Media detection**, save, and grant the requested permission. Play a video and use **Download with cdm** at the top right of its frame. YouTube qualities are discovered during playback and the picker updates automatically; changing playback quality or reloading should not be necessary. Other supported streams appear as **Video · Automatic quality**, while direct files show **Original quality**. Size is shown when known. **Finishing file…** means the transfer has ended and cdm is preparing or checking the output. Options also lists retained candidates. Detection alone does not start a download. See [media downloads](docs/media.md) for format limits.
 
-Browser-captured session values stay in memory. Cookies, proxy credentials, and request options entered directly into cdm use plaintext local storage; ordinary JSON exports omit secrets.
+Browser-captured session values stay in memory. The proxy password uses the OS keyring when one is available (`password = "@keyring"` in `config.toml`), then `CDM_PROXY_PASSWORD`, and only falls back to a plaintext `0600` file on headless systems without a keyring. Cookies and per-download credentials remain plaintext local storage; ordinary JSON exports omit secrets.
 
 ## Daemon lifecycle
 

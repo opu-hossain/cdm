@@ -15,11 +15,11 @@ extern "C" {
 /**
  * Load configuration from a TOML file.
  *
- * If `path` is NULL the default location is used
- * ($HOME/.local/share/cdm/config.toml on Unix,
- * %USERPROFILE%/.local/share/cdm/config.toml on Windows).
- * Missing file or parse errors are silently absorbed – all values fall
- * back to built‑in defaults.
+ * If `path` is NULL the default location is used (XDG_CONFIG_HOME/cdm on
+ * Linux, Library/Application Support/cdm on macOS, %APPDATA%\cdm on Windows).
+ * A missing file uses compiled defaults. A parse error keeps the last applied
+ * configuration when one exists; a file with a newer `config_version` is
+ * refused rather than loaded with guessed semantics.
  */
 void config_init(const char *path);
 
@@ -43,6 +43,15 @@ typedef struct {
   char proxy_url[512];
   char proxy_username[128];
   char proxy_password[256];
+  /* Persistence metadata for the proxy password. `managed` means the file
+   * holds the `@keyring` marker instead of the secret itself. `from_env`
+   * means the value came from CDM_PROXY_PASSWORD and should not be written
+   * back. `changed` means a client supplied this value in the current update.
+   * `cleared` asks the writer to erase the keyring entry. */
+  bool proxy_password_managed;
+  bool proxy_password_from_env;
+  bool proxy_password_changed;
+  bool proxy_password_cleared;
   int max_connections_per_download; // 1..16, default 8
   char user_agent[256]; // default cdm/0.1
   int connect_timeout_sec; // 1..600, default 10
@@ -74,6 +83,12 @@ void config_get_file_path(char *out, size_t out_size);
 uint64_t config_version(void);
 
 /**
+ * On-disk schema version written as `config_version`. A missing marker is
+ * legacy version 0 and is migrated on the next daemon save.
+ */
+int config_schema_version(void);
+
+/**
  * Redacted JSON view of the current configuration:
  *   {"ok":true,"version":N,"config":{...}}
  * The proxy password is never included; `proxy.has_password` is reported
@@ -100,6 +115,16 @@ bool config_apply_json(const char *request, char **response_json,
 
 /** Render an error/success response object; used by the IPC layer. */
 char *config_json_error(const char *code, const char *message);
+
+/**
+ * Parse and validate `path` (or the active config file when NULL) without
+ * applying or rewriting it. Returns false and fills `error` when the file is
+ * unreadable, malformed, or has a newer `config_version`.
+ */
+bool config_check_file(const char *path, char *error, size_t error_size);
+
+/** Last parse/read failure for the active file, or empty when it is healthy. */
+void config_last_error(char *out, size_t out_size);
 
 #ifdef __cplusplus
 }

@@ -3,6 +3,7 @@
 #include "export.h"
 #include "db.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/secrets.h"
 #include "../utils/config.h"
 #include "../utils/url.h"
 #include "../vendor/cJSON.h"
@@ -342,6 +343,13 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
                       sizeof(config->proxy_password), false);
   if (!ok)
     return false;
+  if (field(p, "password") != NULL) {
+    config->proxy_password_managed =
+        config->proxy_password[0] != '\0' && cdm_secret_available();
+    config->proxy_password_from_env = false;
+    config->proxy_password_changed = true;
+    config->proxy_password_cleared = config->proxy_password[0] == '\0';
+  }
   config->proxy_mode = field(p, "url") ? (ProxyMode)proxy_mode : PROXY_NONE;
   config->default_download_dir = directory;
   return true;

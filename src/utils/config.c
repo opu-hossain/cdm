@@ -3,13 +3,18 @@
 
 #include "config.h"
 #include "../platform/file_io.h"
+#include "../platform/paths.h"
+#include "../platform/secrets.h"
 #include "../platform/thread.h"
 #include "../vendor/cJSON.h"
 #include "../vendor/tomlc17.h"
+#include "config_schema.h"
+#include "config_toml.h"
 #include "log.h"
 
 #include <ctype.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,33 +22,36 @@
 #include <threads.h>
 #include <unistd.h>
 
-/* Defaults */
-#define DEFAULT_MAX_CONCURRENT 3
-#define DEFAULT_RETRY_MAX_ATTEMPTS 5
-#define DEFAULT_RETRY_BASE_DELAY_SEC 2
-#define DEFAULT_RETRY_MAX_DELAY_SEC 60
-#define DEFAULT_MAX_SPEED_BPS 0
-#define DEFAULT_MAX_CONNECTIONS 8
-#define DEFAULT_CONNECT_TIMEOUT_SEC 10
-#define DEFAULT_TRANSFER_TIMEOUT_SEC 30
-#define DEFAULT_USER_AGENT "cdm/0.1"
+/* Marker written to config.toml when the proxy password lives in the
+ * keyring. Keep it in sync with docs/config.md. */
+#define CDM_PROXY_PASSWORD_KEYRING "@keyring"
+
+/* Generated defaults, ranges, and allowed values live in config_schema.h. */
+static const char *const k_ui_theme_choices[] =
+    CDM_CONFIG_UI_THEME_CHOICES;
+static const char *const k_ui_locale_choices[] =
+    CDM_CONFIG_UI_LOCALE_CHOICES;
 
 /* Global state (initialised once) */
-static int g_max_concurrent = DEFAULT_MAX_CONCURRENT;
+static int g_max_concurrent = CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_DEFAULT;
 static char g_default_dir[1024] = {0};
-static int g_retry_max_attempts = DEFAULT_RETRY_MAX_ATTEMPTS;
-static int g_retry_base_delay_sec = DEFAULT_RETRY_BASE_DELAY_SEC;
-static int g_retry_max_delay_sec = DEFAULT_RETRY_MAX_DELAY_SEC;
-static uint64_t g_max_speed_bps = DEFAULT_MAX_SPEED_BPS;
+static int g_retry_max_attempts = CDM_CONFIG_RETRY_MAX_ATTEMPTS_DEFAULT;
+static int g_retry_base_delay_sec = CDM_CONFIG_RETRY_BASE_DELAY_SEC_DEFAULT;
+static int g_retry_max_delay_sec = CDM_CONFIG_RETRY_MAX_DELAY_SEC_DEFAULT;
+static uint64_t g_max_speed_bps =
+    CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_DEFAULT;
 static ProxyMode g_proxy_mode = PROXY_NONE;
 static char g_proxy_url[512];
 static char g_proxy_username[128];
 static char g_proxy_password[256];
-static int g_max_connections = DEFAULT_MAX_CONNECTIONS;
-static char g_user_agent[256] = DEFAULT_USER_AGENT;
+static bool g_proxy_password_managed;
+static bool g_proxy_password_from_env;
+static int g_max_connections =
+    CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_DEFAULT;
+static char g_user_agent[256] = CDM_CONFIG_DOWNLOADS_USER_AGENT_DEFAULT;
 /* Config reload writes, engine workers read, under g_network_mutex. */
-static int g_connect_timeout_sec = DEFAULT_CONNECT_TIMEOUT_SEC;
-static int g_transfer_timeout_sec = DEFAULT_TRANSFER_TIMEOUT_SEC;
+static int g_connect_timeout_sec = CDM_CONFIG_TIMEOUTS_CONNECT_SEC_DEFAULT;
+static int g_transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_DEFAULT;
 /* Daemon scheduler and GUI config writes each run on their process main thread. */
 static bool g_allow_shutdown;
 static bool g_allow_sleep;
@@ -62,17 +70,33 @@ static once_flag g_network_once = ONCE_FLAG_INIT;
 static uint64_t g_config_version = 0;
 /* Config path used by the last init/save; guarded by g_network_mutex. */
 static char g_config_path[1024] = {0};
+/* Last parse/read failure, or empty when the active file is healthy. */
+static char g_config_load_error[256] = {0};
 
 static void init_network_mutex(void) { dm_mutex_init(&g_network_mutex); }
 static void ensure_network_mutex(void) {
   call_once(&g_network_once, init_network_mutex);
 }
 
+static bool write_config_atomic(const DownloadManagerConfig *config,
+                                const char *path);
+static cJSON *config_json_object(const DownloadManagerConfig *config,
+                                 bool include_password);
+
+/* Whether any config has been applied; guarded by g_network_mutex. */
+static bool g_config_initialized = false;
+
 /* Bounded string copy: always NUL-terminates and never writes past dst_size. */
 static void copy_string(char *dst, size_t dst_size, const char *src) {
   if (dst == NULL || dst_size == 0)
     return;
   snprintf(dst, dst_size, "%s", src != NULL ? src : "");
+}
+
+static bool string_fits(const char *value, size_t capacity,
+                        size_t max_length) {
+  const char *end = memchr(value, '\0', capacity);
+  return end != NULL && (size_t)(end - value) <= max_length;
 }
 
 static void default_download_dir(char *out, size_t out_size) {
@@ -92,28 +116,31 @@ static void defaults_for(DownloadManagerConfig *config, char *dir,
   memset(config, 0, sizeof(*config));
   default_download_dir(dir, dir_size);
   config->default_download_dir = dir;
-  config->max_concurrent_downloads = DEFAULT_MAX_CONCURRENT;
-  config->retry_max_attempts = DEFAULT_RETRY_MAX_ATTEMPTS;
-  config->retry_base_delay_sec = DEFAULT_RETRY_BASE_DELAY_SEC;
-  config->retry_max_delay_sec = DEFAULT_RETRY_MAX_DELAY_SEC;
-  config->max_speed_bytes_per_sec = DEFAULT_MAX_SPEED_BPS;
-  config->max_connections_per_download = DEFAULT_MAX_CONNECTIONS;
+  config->max_concurrent_downloads =
+      CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_DEFAULT;
+  config->retry_max_attempts = CDM_CONFIG_RETRY_MAX_ATTEMPTS_DEFAULT;
+  config->retry_base_delay_sec = CDM_CONFIG_RETRY_BASE_DELAY_SEC_DEFAULT;
+  config->retry_max_delay_sec = CDM_CONFIG_RETRY_MAX_DELAY_SEC_DEFAULT;
+  config->max_speed_bytes_per_sec =
+      CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_DEFAULT;
+  config->max_connections_per_download =
+      CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_DEFAULT;
   snprintf(config->user_agent, sizeof(config->user_agent), "%s",
-           DEFAULT_USER_AGENT);
-  config->connect_timeout_sec = DEFAULT_CONNECT_TIMEOUT_SEC;
-  config->transfer_timeout_sec = DEFAULT_TRANSFER_TIMEOUT_SEC;
-  snprintf(config->ui_theme, sizeof(config->ui_theme), "%s", "system");
-  snprintf(config->ui_locale, sizeof(config->ui_locale), "%s", "en");
+           CDM_CONFIG_DOWNLOADS_USER_AGENT_DEFAULT);
+  config->connect_timeout_sec = CDM_CONFIG_TIMEOUTS_CONNECT_SEC_DEFAULT;
+  config->transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_DEFAULT;
+  snprintf(config->ui_theme, sizeof(config->ui_theme), "%s",
+           CDM_CONFIG_UI_THEME_DEFAULT);
+  snprintf(config->ui_locale, sizeof(config->ui_locale), "%s",
+           CDM_CONFIG_UI_LOCALE_DEFAULT);
 }
 
 static void get_config_path(char *out, size_t out_size) {
-#ifdef _WIN32
-  const char *home = getenv("USERPROFILE");
-#else
-  const char *home = getenv("HOME");
-#endif
-  snprintf(out, out_size, "%s/.local/share/cdm/config.toml",
-           home ? home : "/tmp");
+  cdm_path_config_file(out, out_size);
+}
+
+static void get_legacy_config_path(char *out, size_t out_size) {
+  cdm_path_legacy_config_file(out, out_size);
 }
 
 /* Helpers */
@@ -153,6 +180,14 @@ static void read_string(toml_datum_t tab, const char *key, char *out,
   }
 }
 
+static bool value_in_choices(const char *value, const char *const *choices,
+                             size_t count) {
+  for (size_t i = 0; i < count; i++)
+    if (strcmp(value, choices[i]) == 0)
+      return true;
+  return false;
+}
+
 static bool proxy_url_valid(const char *url) {
   if (!url || !isalpha((unsigned char)url[0]))
     return false;
@@ -172,31 +207,6 @@ static bool proxy_url_valid(const char *url) {
       break;
   }
   return true;
-}
-
-static bool write_toml_string(FILE *fp, const char *value) {
-  if (fputc('"', fp) == EOF)
-    return false;
-  for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
-    const char *escape = NULL;
-    if (*p == '"')
-      escape = "\\\"";
-    else if (*p == '\\')
-      escape = "\\\\";
-    else if (*p == '\n')
-      escape = "\\n";
-    else if (*p == '\r')
-      escape = "\\r";
-    else if (*p == '\t')
-      escape = "\\t";
-    if (escape) {
-      if (fputs(escape, fp) == EOF)
-        return false;
-    } else if (*p < 32 || fputc(*p, fp) == EOF) {
-      return false;
-    }
-  }
-  return fputc('"', fp) != EOF;
 }
 
 static bool default_dir_is_usable(const char *path) {
@@ -226,37 +236,47 @@ static bool default_dir_is_usable(const char *path) {
 /* Public API */
 
 static void clamp_config(DownloadManagerConfig *config) {
-  if (config->max_concurrent_downloads < 1)
-    config->max_concurrent_downloads = 1;
-  if (config->max_concurrent_downloads > 64)
-    config->max_concurrent_downloads = 64;
-  if (config->retry_max_attempts < 0)
-    config->retry_max_attempts = 0;
-  if (config->retry_max_attempts > 100)
-    config->retry_max_attempts = 100;
-  if (config->retry_base_delay_sec < 1)
-    config->retry_base_delay_sec = 1;
-  if (config->retry_base_delay_sec > 3600)
-    config->retry_base_delay_sec = 3600;
+  if (config->max_concurrent_downloads < CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MIN)
+    config->max_concurrent_downloads =
+        CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MIN;
+  if (config->max_concurrent_downloads > CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MAX)
+    config->max_concurrent_downloads =
+        CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MAX;
+  if (config->retry_max_attempts < CDM_CONFIG_RETRY_MAX_ATTEMPTS_MIN)
+    config->retry_max_attempts = CDM_CONFIG_RETRY_MAX_ATTEMPTS_MIN;
+  if (config->retry_max_attempts > CDM_CONFIG_RETRY_MAX_ATTEMPTS_MAX)
+    config->retry_max_attempts = CDM_CONFIG_RETRY_MAX_ATTEMPTS_MAX;
+  if (config->retry_base_delay_sec < CDM_CONFIG_RETRY_BASE_DELAY_SEC_MIN)
+    config->retry_base_delay_sec = CDM_CONFIG_RETRY_BASE_DELAY_SEC_MIN;
+  if (config->retry_base_delay_sec > CDM_CONFIG_RETRY_BASE_DELAY_SEC_MAX)
+    config->retry_base_delay_sec = CDM_CONFIG_RETRY_BASE_DELAY_SEC_MAX;
   if (config->retry_max_delay_sec < config->retry_base_delay_sec)
     config->retry_max_delay_sec = config->retry_base_delay_sec;
-  if (config->retry_max_delay_sec > 86400)
-    config->retry_max_delay_sec = 86400;
-  if (config->max_connections_per_download < 1)
-    config->max_connections_per_download = 1;
-  if (config->max_connections_per_download > 16)
-    config->max_connections_per_download = 16;
+  if (config->retry_max_delay_sec > CDM_CONFIG_RETRY_MAX_DELAY_SEC_MAX)
+    config->retry_max_delay_sec = CDM_CONFIG_RETRY_MAX_DELAY_SEC_MAX;
+  if (config->max_connections_per_download <
+      CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_MIN)
+    config->max_connections_per_download =
+        CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_MIN;
+  if (config->max_connections_per_download >
+      CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_MAX)
+    config->max_connections_per_download =
+        CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_MAX;
+  if (config->max_speed_bytes_per_sec >
+      (uint64_t)CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_MAX)
+    config->max_speed_bytes_per_sec =
+        (uint64_t)CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_MAX;
   if (!config->user_agent[0])
     copy_string(config->user_agent, sizeof(config->user_agent),
-                DEFAULT_USER_AGENT);
-  if (config->connect_timeout_sec < 1)
-    config->connect_timeout_sec = 1;
-  if (config->connect_timeout_sec > 600)
-    config->connect_timeout_sec = 600;
-  if (config->transfer_timeout_sec < 1)
-    config->transfer_timeout_sec = 1;
-  if (config->transfer_timeout_sec > 3600)
-    config->transfer_timeout_sec = 3600;
+                CDM_CONFIG_DOWNLOADS_USER_AGENT_DEFAULT);
+  if (config->connect_timeout_sec < CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MIN)
+    config->connect_timeout_sec = CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MIN;
+  if (config->connect_timeout_sec > CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MAX)
+    config->connect_timeout_sec = CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MAX;
+  if (config->transfer_timeout_sec < CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MIN)
+    config->transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MIN;
+  if (config->transfer_timeout_sec > CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MAX)
+    config->transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MAX;
 }
 
 /**
@@ -289,6 +309,8 @@ static void apply_config(const char *path,
               config->proxy_username);
   copy_string(g_proxy_password, sizeof(g_proxy_password),
               config->proxy_password);
+  g_proxy_password_managed = config->proxy_password_managed;
+  g_proxy_password_from_env = config->proxy_password_from_env;
   g_max_connections = config->max_connections_per_download;
   copy_string(g_user_agent, sizeof(g_user_agent), config->user_agent);
   g_connect_timeout_sec = config->connect_timeout_sec;
@@ -296,103 +318,141 @@ static void apply_config(const char *path,
   if (path)
     copy_string(g_config_path, sizeof(g_config_path), path);
   g_config_version++;
+  g_config_initialized = true;
   dm_mutex_unlock(&g_network_mutex);
 }
 
-void config_init(const char *path) {
-  char resolved_path[1024];
-  if (!path) {
-    get_config_path(resolved_path, sizeof(resolved_path));
-    path = resolved_path;
-  }
+typedef enum {
+  CONFIG_READ_OK,
+  CONFIG_READ_MISSING,
+  CONFIG_READ_INVALID,
+} ConfigReadResult;
 
-  char default_dir[1024];
-  DownloadManagerConfig loaded;
-  defaults_for(&loaded, default_dir, sizeof(default_dir));
+/**
+ * Parse a TOML file into `loaded` without touching the live snapshot.
+ * `loaded` starts from compiled defaults and is clamped after parsing.
+ */
+static ConfigReadResult config_read_file(const char *path,
+                                         DownloadManagerConfig *loaded,
+                                         char *directory,
+                                         size_t directory_size, char *error,
+                                         size_t error_size,
+                                         int *file_version) {
+  defaults_for(loaded, directory, directory_size);
+  if (error && error_size)
+    error[0] = '\0';
+  if (file_version)
+    *file_version = 0;
 
   FILE *fp = fopen(path, "r");
-  if (!fp) {
-    LOG_INFO("No config file at %s, using defaults", path);
-    clamp_config(&loaded);
-    apply_config(path, &loaded);
-    return;
-  }
+  if (!fp)
+    return CONFIG_READ_MISSING;
 
   toml_result_t result = toml_parse_file(fp);
   fclose(fp);
-
   if (!result.ok) {
-    LOG_WARN("Config file %s failed to parse (%s), using defaults", path,
-             result.errmsg);
-    clamp_config(&loaded);
-    apply_config(path, &loaded);
-    return;
+    if (error && error_size)
+      snprintf(error, error_size, "%s", result.errmsg);
+    return CONFIG_READ_INVALID;
   }
 
   toml_datum_t root = result.toptab;
 
+  /* A missing marker is legacy (version 0); a newer marker is refused rather
+   * than loaded with guessed semantics. */
+  int version = 0;
+  toml_datum_t version_datum = toml_get(root, "config_version");
+  if (version_datum.type == TOML_INT64) {
+    if (version_datum.u.int64 < 0 || version_datum.u.int64 > INT_MAX) {
+      if (error && error_size)
+        snprintf(error, error_size, "config_version is out of range");
+      toml_free(result);
+      return CONFIG_READ_INVALID;
+    }
+    version = (int)version_datum.u.int64;
+  } else if (version_datum.type != TOML_UNKNOWN) {
+    if (error && error_size)
+      snprintf(error, error_size, "config_version must be an integer");
+    toml_free(result);
+    return CONFIG_READ_INVALID;
+  }
+  if (version > CDM_CONFIG_SCHEMA_VERSION) {
+    if (error && error_size)
+      snprintf(error, error_size,
+               "config_version %d is newer than supported version %d", version,
+               CDM_CONFIG_SCHEMA_VERSION);
+    toml_free(result);
+    return CONFIG_READ_INVALID;
+  }
+
   toml_datum_t downloads = toml_get(root, "downloads");
-  read_int(downloads, "max_concurrent", &loaded.max_concurrent_downloads);
+  read_int(downloads, "max_concurrent", &loaded->max_concurrent_downloads);
   read_int(downloads, "max_connections_per_download",
-           &loaded.max_connections_per_download);
-  read_string(downloads, "user_agent", loaded.user_agent,
-              sizeof(loaded.user_agent));
-  char configured_default_dir[sizeof(default_dir)] = {0};
+           &loaded->max_connections_per_download);
+  read_string(downloads, "user_agent", loaded->user_agent,
+              sizeof(loaded->user_agent));
+  char configured_default_dir[1024] = {0};
   read_string(downloads, "default_directory", configured_default_dir,
               sizeof(configured_default_dir));
   if (configured_default_dir[0] != '\0' &&
       default_dir_is_usable(configured_default_dir)) {
-    copy_string(default_dir, sizeof(default_dir), configured_default_dir);
+    copy_string(directory, directory_size, configured_default_dir);
   } else if (configured_default_dir[0] != '\0') {
     LOG_WARN("Ignoring invalid default_directory '%s'; using '%s'",
-             configured_default_dir, default_dir);
+             configured_default_dir, directory);
   }
 
   toml_datum_t retry = toml_get(root, "retry");
-  read_int(retry, "max_attempts", &loaded.retry_max_attempts);
-  read_int(retry, "base_delay_sec", &loaded.retry_base_delay_sec);
-  read_int(retry, "max_delay_sec", &loaded.retry_max_delay_sec);
+  read_int(retry, "max_attempts", &loaded->retry_max_attempts);
+  read_int(retry, "base_delay_sec", &loaded->retry_base_delay_sec);
+  read_int(retry, "max_delay_sec", &loaded->retry_max_delay_sec);
 
   toml_datum_t throttle = toml_get(root, "throttle");
   read_u64(throttle, "max_speed_bytes_per_sec",
-           &loaded.max_speed_bytes_per_sec);
+           &loaded->max_speed_bytes_per_sec);
 
   toml_datum_t actions = toml_get(root, "post_actions");
-  read_bool(actions, "allow_shutdown", &loaded.allow_shutdown);
-  read_bool(actions, "allow_sleep", &loaded.allow_sleep);
-  read_bool(actions, "allow_command", &loaded.allow_command);
+  read_bool(actions, "allow_shutdown", &loaded->allow_shutdown);
+  read_bool(actions, "allow_sleep", &loaded->allow_sleep);
+  read_bool(actions, "allow_command", &loaded->allow_command);
 
   toml_datum_t ui = toml_get(root, "ui");
-  read_bool(ui, "clipboard_monitor", &loaded.clipboard_monitor);
+  read_bool(ui, "clipboard_monitor", &loaded->clipboard_monitor);
   char ui_theme[8] = {0};
   read_string(ui, "theme", ui_theme, sizeof(ui_theme));
-  if (strcmp(ui_theme, "system") == 0 || strcmp(ui_theme, "light") == 0 ||
-      strcmp(ui_theme, "dark") == 0)
-    copy_string(loaded.ui_theme, sizeof(loaded.ui_theme), ui_theme);
-  char ui_locale[sizeof(loaded.ui_locale)] = {0};
+  if (value_in_choices(ui_theme, k_ui_theme_choices,
+                       sizeof(k_ui_theme_choices) /
+                           sizeof(k_ui_theme_choices[0])))
+    copy_string(loaded->ui_theme, sizeof(loaded->ui_theme), ui_theme);
+  char ui_locale[sizeof(loaded->ui_locale)] = {0};
   read_string(ui, "locale", ui_locale, sizeof(ui_locale));
-  if (strcmp(ui_locale, "en") == 0 || strcmp(ui_locale, "es") == 0)
-    copy_string(loaded.ui_locale, sizeof(loaded.ui_locale), ui_locale);
+  if (value_in_choices(ui_locale, k_ui_locale_choices,
+                       sizeof(k_ui_locale_choices) /
+                           sizeof(k_ui_locale_choices[0])))
+    copy_string(loaded->ui_locale, sizeof(loaded->ui_locale), ui_locale);
 
   toml_datum_t security = toml_get(root, "security");
-  read_string(security, "scanner_command", loaded.scanner_command,
-              sizeof(loaded.scanner_command));
-  read_string(security, "scanner_args", loaded.scanner_args,
-              sizeof(loaded.scanner_args));
+  read_string(security, "scanner_command", loaded->scanner_command,
+              sizeof(loaded->scanner_command));
+  read_string(security, "scanner_args", loaded->scanner_args,
+              sizeof(loaded->scanner_args));
 
   toml_datum_t timeouts = toml_get(root, "timeouts");
-  read_int(timeouts, "connect_sec", &loaded.connect_timeout_sec);
-  read_int(timeouts, "transfer_sec", &loaded.transfer_timeout_sec);
+  read_int(timeouts, "connect_sec", &loaded->connect_timeout_sec);
+  read_int(timeouts, "transfer_sec", &loaded->transfer_timeout_sec);
 
   toml_datum_t proxy = toml_get(root, "proxy");
   ProxyMode proxy_mode = PROXY_NONE;
-  char proxy_url[sizeof(loaded.proxy_url)] = {0};
-  char proxy_username[sizeof(loaded.proxy_username)] = {0};
-  char proxy_password[sizeof(loaded.proxy_password)] = {0};
+  char proxy_url[sizeof(loaded->proxy_url)] = {0};
+  char proxy_username[sizeof(loaded->proxy_username)] = {0};
+  char proxy_password[sizeof(loaded->proxy_password)] = {0};
+  bool password_managed = false;
+  bool password_from_env = false;
   if (proxy.type == TOML_TABLE) {
     toml_datum_t mode = toml_get(proxy, "mode");
     if (mode.type == TOML_INT64) {
-      if (mode.u.int64 >= PROXY_NONE && mode.u.int64 <= PROXY_SOCKS5)
+      if (mode.u.int64 >= CDM_CONFIG_PROXY_MODE_MIN &&
+          mode.u.int64 <= CDM_CONFIG_PROXY_MODE_MAX)
         proxy_mode = (ProxyMode)mode.u.int64;
       else
         LOG_WARN("Invalid proxy mode; using no proxy");
@@ -400,23 +460,143 @@ void config_init(const char *path) {
     read_string(proxy, "url", proxy_url, sizeof(proxy_url));
     read_string(proxy, "username", proxy_username, sizeof(proxy_username));
     read_string(proxy, "password", proxy_password, sizeof(proxy_password));
+    if (strcmp(proxy_password, CDM_PROXY_PASSWORD_KEYRING) == 0) {
+      password_managed = true;
+      proxy_password[0] = '\0';
+      int secret =
+          cdm_secret_load(CDM_SECRET_PROXY_PASSWORD, proxy_password,
+                          sizeof(proxy_password));
+      if (secret != 0) {
+        const char *fallback = cdm_secret_env_fallback(
+            CDM_SECRET_PROXY_PASSWORD);
+        if (fallback && fallback[0]) {
+          copy_string(proxy_password, sizeof(proxy_password), fallback);
+          password_from_env = true;
+        }
+      }
+    }
     if (proxy_mode != PROXY_NONE && !proxy_url_valid(proxy_url)) {
       LOG_WARN("Proxy URL needs a scheme and host; using no proxy");
       proxy_mode = PROXY_NONE;
     }
   }
-  loaded.proxy_mode = proxy_mode;
-  copy_string(loaded.proxy_url, sizeof(loaded.proxy_url), proxy_url);
-  copy_string(loaded.proxy_username, sizeof(loaded.proxy_username),
+  loaded->proxy_mode = proxy_mode;
+  copy_string(loaded->proxy_url, sizeof(loaded->proxy_url), proxy_url);
+  copy_string(loaded->proxy_username, sizeof(loaded->proxy_username),
               proxy_username);
-  copy_string(loaded.proxy_password, sizeof(loaded.proxy_password),
+  copy_string(loaded->proxy_password, sizeof(loaded->proxy_password),
               proxy_password);
+  loaded->proxy_password_managed = password_managed;
+  loaded->proxy_password_from_env = password_from_env;
+  loaded->proxy_password_changed = false;
+  loaded->proxy_password_cleared = false;
 
   toml_free(result);
+  clamp_config(loaded);
+  if (file_version)
+    *file_version = version;
+  return CONFIG_READ_OK;
+}
 
-  clamp_config(&loaded);
+static void set_load_error(const char *error) {
+  ensure_network_mutex();
+  dm_mutex_lock(&g_network_mutex);
+  snprintf(g_config_load_error, sizeof(g_config_load_error), "%s",
+           error ? error : "");
+  dm_mutex_unlock(&g_network_mutex);
+}
+
+void config_init(const char *path) {
+  char resolved_path[1024];
+  const bool explicit_path = path != NULL;
+  if (!path) {
+    get_config_path(resolved_path, sizeof(resolved_path));
+    path = resolved_path;
+  }
+
+  char directory[1024];
+  DownloadManagerConfig loaded;
+  char error[256] = {0};
+  int file_version = 0;
+  ConfigReadResult result =
+      config_read_file(path, &loaded, directory, sizeof(directory), error,
+                       sizeof(error), &file_version);
+  bool migrated = false;
+  if (result == CONFIG_READ_MISSING && !explicit_path) {
+    char legacy[1024];
+    get_legacy_config_path(legacy, sizeof(legacy));
+    if (access(legacy, F_OK) == 0) {
+      result = config_read_file(legacy, &loaded, directory, sizeof(directory),
+                                error, sizeof(error), &file_version);
+      migrated = result == CONFIG_READ_OK;
+    }
+  }
+
+  ensure_network_mutex();
+  dm_mutex_lock(&g_network_mutex);
+  const bool initialized = g_config_initialized;
+  dm_mutex_unlock(&g_network_mutex);
+
+  if (result == CONFIG_READ_OK) {
+    set_load_error("");
+    apply_config(path, &loaded);
+    LOG_INFO("Loaded config from %s", path);
+    /* The writer migrates the parsed document and adds the version marker. */
+    if (!explicit_path &&
+        (migrated || file_version < CDM_CONFIG_SCHEMA_VERSION) &&
+        write_config_atomic(&loaded, path))
+      LOG_INFO("Migrated settings to %s (config_version %d)", path,
+               CDM_CONFIG_SCHEMA_VERSION);
+    return;
+  }
+
+  if (result == CONFIG_READ_INVALID && initialized) {
+    set_load_error(error);
+    LOG_WARN("Config file %s failed to parse (%s); keeping the last applied "
+             "configuration",
+             path, error);
+    return;
+  }
+
+  if (result == CONFIG_READ_INVALID)
+    LOG_WARN("Config file %s failed to parse (%s), using defaults", path,
+             error);
+  else
+    LOG_INFO("No config file at %s, using defaults", path);
+  set_load_error(result == CONFIG_READ_INVALID ? error : "");
   apply_config(path, &loaded);
-  LOG_INFO("Loaded config from %s", path);
+}
+
+bool config_check_file(const char *path, char *error, size_t error_size) {
+  char resolved[1024];
+  if (!path) {
+    get_config_path(resolved, sizeof(resolved));
+    path = resolved;
+  }
+  char directory[1024];
+  DownloadManagerConfig loaded;
+  char message[256] = {0};
+  int file_version = 0;
+  ConfigReadResult result =
+      config_read_file(path, &loaded, directory, sizeof(directory), message,
+                       sizeof(message), &file_version);
+  if (result == CONFIG_READ_INVALID) {
+    if (error && error_size)
+      snprintf(error, error_size, "%s", message);
+    return false;
+  }
+  if (error && error_size)
+    error[0] = '\0';
+  return true;
+}
+
+void config_last_error(char *out, size_t out_size) {
+  if (!out || out_size == 0)
+    return;
+  ensure_network_mutex();
+  dm_mutex_lock(&g_network_mutex);
+  snprintf(out, out_size, "%s", g_config_load_error);
+  dm_mutex_unlock(&g_network_mutex);
 }
 
 uint64_t config_version(void) {
@@ -426,6 +606,8 @@ uint64_t config_version(void) {
   dm_mutex_unlock(&g_network_mutex);
   return version;
 }
+
+int config_schema_version(void) { return CDM_CONFIG_SCHEMA_VERSION; }
 
 void config_get_file_path(char *out, size_t out_size) {
   if (!out || out_size == 0)
@@ -527,6 +709,10 @@ void config_get(DownloadManagerConfig *out) {
               g_proxy_username);
   copy_string(out->proxy_password, sizeof(out->proxy_password),
               g_proxy_password);
+  out->proxy_password_managed = g_proxy_password_managed;
+  out->proxy_password_from_env = g_proxy_password_from_env;
+  out->proxy_password_changed = false;
+  out->proxy_password_cleared = false;
   out->max_connections_per_download = g_max_connections;
   copy_string(out->user_agent, sizeof(out->user_agent), g_user_agent);
   out->connect_timeout_sec = g_connect_timeout_sec;
@@ -566,6 +752,10 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
               g_proxy_username);
   copy_string(out->proxy_password, sizeof(out->proxy_password),
               g_proxy_password);
+  out->proxy_password_managed = g_proxy_password_managed;
+  out->proxy_password_from_env = g_proxy_password_from_env;
+  out->proxy_password_changed = false;
+  out->proxy_password_cleared = false;
   out->max_connections_per_download = g_max_connections;
   copy_string(out->user_agent, sizeof(out->user_agent), g_user_agent);
   out->connect_timeout_sec = g_connect_timeout_sec;
@@ -576,107 +766,213 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
 bool config_validate(const DownloadManagerConfig *config) {
   if (!config || !config->default_download_dir)
     return false;
-  return !(config->max_concurrent_downloads < 1 ||
-      config->max_concurrent_downloads > 64 ||
-      config->retry_max_attempts < 0 ||
-      config->retry_max_attempts > 100 ||
-      config->retry_base_delay_sec < 1 ||
-      config->retry_base_delay_sec > 3600 ||
-      config->retry_max_delay_sec < config->retry_base_delay_sec ||
-      config->retry_max_delay_sec > 86400 ||
-      config->default_download_dir[0] == '\0' ||
-      !default_dir_is_usable(config->default_download_dir) ||
-      config->proxy_mode < PROXY_NONE || config->proxy_mode > PROXY_SOCKS5 ||
-      !memchr(config->proxy_url, '\0', sizeof(config->proxy_url)) ||
-      !memchr(config->proxy_username, '\0', sizeof(config->proxy_username)) ||
-      !memchr(config->proxy_password, '\0', sizeof(config->proxy_password)) ||
-      (config->proxy_mode != PROXY_NONE &&
-       !proxy_url_valid(config->proxy_url)) ||
-      config->max_connections_per_download < 1 ||
-      config->max_connections_per_download > 16 ||
-      !memchr(config->user_agent, '\0', sizeof(config->user_agent)) ||
-      !config->user_agent[0] ||
-      !memchr(config->ui_theme, '\0', sizeof(config->ui_theme)) ||
-      (strcmp(config->ui_theme, "system") != 0 &&
-       strcmp(config->ui_theme, "light") != 0 &&
-       strcmp(config->ui_theme, "dark") != 0) ||
-      !memchr(config->ui_locale, '\0', sizeof(config->ui_locale)) ||
-      (strcmp(config->ui_locale, "en") != 0 &&
-       strcmp(config->ui_locale, "es") != 0) ||
-      !memchr(config->scanner_command, '\0',
-              sizeof(config->scanner_command)) ||
-      !memchr(config->scanner_args, '\0', sizeof(config->scanner_args)) ||
-      config->connect_timeout_sec < 1 ||
-      config->connect_timeout_sec > 600 ||
-      config->transfer_timeout_sec < 1 ||
-      config->transfer_timeout_sec > 3600);
+  return !(config->max_concurrent_downloads <
+               CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MIN ||
+           config->max_concurrent_downloads >
+               CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MAX ||
+           config->retry_max_attempts < CDM_CONFIG_RETRY_MAX_ATTEMPTS_MIN ||
+           config->retry_max_attempts > CDM_CONFIG_RETRY_MAX_ATTEMPTS_MAX ||
+           config->retry_base_delay_sec <
+               CDM_CONFIG_RETRY_BASE_DELAY_SEC_MIN ||
+           config->retry_base_delay_sec >
+               CDM_CONFIG_RETRY_BASE_DELAY_SEC_MAX ||
+           config->retry_max_delay_sec < config->retry_base_delay_sec ||
+           config->retry_max_delay_sec > CDM_CONFIG_RETRY_MAX_DELAY_SEC_MAX ||
+           config->max_speed_bytes_per_sec >
+               (uint64_t)CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_MAX ||
+           config->default_download_dir[0] == '\0' ||
+           !default_dir_is_usable(config->default_download_dir) ||
+           config->proxy_mode < (ProxyMode)CDM_CONFIG_PROXY_MODE_MIN ||
+           config->proxy_mode > (ProxyMode)CDM_CONFIG_PROXY_MODE_MAX ||
+           !string_fits(config->proxy_url, sizeof(config->proxy_url),
+                        CDM_CONFIG_PROXY_URL_MAX_LEN) ||
+           !string_fits(config->proxy_username,
+                        sizeof(config->proxy_username),
+                        CDM_CONFIG_PROXY_USERNAME_MAX_LEN) ||
+           !string_fits(config->proxy_password,
+                        sizeof(config->proxy_password),
+                        CDM_CONFIG_PROXY_PASSWORD_MAX_LEN) ||
+           (config->proxy_mode != PROXY_NONE &&
+            !proxy_url_valid(config->proxy_url)) ||
+           config->max_connections_per_download <
+               CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_MIN ||
+           config->max_connections_per_download >
+               CDM_CONFIG_DOWNLOADS_MAX_CONNECTIONS_PER_DOWNLOAD_MAX ||
+           !string_fits(config->user_agent, sizeof(config->user_agent),
+                        CDM_CONFIG_DOWNLOADS_USER_AGENT_MAX_LEN) ||
+           !config->user_agent[0] ||
+           !string_fits(config->ui_theme, sizeof(config->ui_theme),
+                        CDM_CONFIG_UI_THEME_MAX_LEN) ||
+           !value_in_choices(config->ui_theme, k_ui_theme_choices,
+                             sizeof(k_ui_theme_choices) /
+                                 sizeof(k_ui_theme_choices[0])) ||
+           !string_fits(config->ui_locale, sizeof(config->ui_locale),
+                        CDM_CONFIG_UI_LOCALE_MAX_LEN) ||
+           !value_in_choices(config->ui_locale, k_ui_locale_choices,
+                             sizeof(k_ui_locale_choices) /
+                                 sizeof(k_ui_locale_choices[0])) ||
+           !string_fits(config->scanner_command,
+                        sizeof(config->scanner_command),
+                        CDM_CONFIG_SECURITY_SCANNER_COMMAND_MAX_LEN) ||
+           !string_fits(config->scanner_args,
+                        sizeof(config->scanner_args),
+                        CDM_CONFIG_SECURITY_SCANNER_ARGS_MAX_LEN) ||
+           config->connect_timeout_sec < CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MIN ||
+           config->connect_timeout_sec > CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MAX ||
+           config->transfer_timeout_sec <
+               CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MIN ||
+           config->transfer_timeout_sec >
+               CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MAX);
 }
 
-static bool write_config_toml(FILE *fp, const DownloadManagerConfig *config) {
-  if (fprintf(fp, "[downloads]\nmax_concurrent = %d\ndefault_directory = ",
-              config->max_concurrent_downloads) < 0 ||
-      !write_toml_string(fp, config->default_download_dir) ||
-      fprintf(fp,
-              "\nmax_connections_per_download = %d\nuser_agent = ",
-              config->max_connections_per_download) < 0 ||
-      !write_toml_string(fp, config->user_agent))
+/**
+ * Migration hook. Each entry upgrades a document from `from` to `from + 1`.
+ * Documents are the cJSON form used by the atomic writer, so a migration can
+ * rename keys or move sections without touching the live snapshot.
+ */
+typedef void (*ConfigMigrationFn)(cJSON *document);
+
+static void config_migrate_to_v1(cJSON *document) {
+  /* Version 1 introduced the marker itself; no keys moved. */
+  if (!cJSON_GetObjectItemCaseSensitive(document, "config_version"))
+    cJSON_AddNumberToObject(document, "config_version", 1);
+}
+
+static const struct {
+  int from;
+  ConfigMigrationFn apply;
+} k_config_migrations[] = {
+    {0, config_migrate_to_v1},
+};
+
+/** Read the document's `config_version`; a missing marker is legacy (0). */
+static int document_version(const cJSON *document) {
+  cJSON *version = cJSON_GetObjectItemCaseSensitive(document, "config_version");
+  if (!cJSON_IsNumber(version) || version->valuedouble < 0)
+    return 0;
+  if (version->valuedouble > INT_MAX)
+    return INT_MAX;
+  return (int)version->valuedouble;
+}
+
+static void migrate_document(cJSON *document, int from_version) {
+  for (size_t i = 0; i < sizeof(k_config_migrations) /
+                             sizeof(k_config_migrations[0]);
+       i++) {
+    if (k_config_migrations[i].from >= from_version)
+      k_config_migrations[i].apply(document);
+  }
+  cJSON *version = cJSON_GetObjectItemCaseSensitive(document, "config_version");
+  if (version)
+    cJSON_ReplaceItemInObjectCaseSensitive(
+        document, "config_version",
+        cJSON_CreateNumber(CDM_CONFIG_SCHEMA_VERSION));
+  else
+    cJSON_AddNumberToObject(document, "config_version",
+                            CDM_CONFIG_SCHEMA_VERSION);
+}
+
+/**
+ * Read the current file as JSON so unknown keys and sections survive a save.
+ * A missing or unparseable file starts from an empty document.
+ */
+static cJSON *read_existing_document(const char *path) {
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return cJSON_CreateObject();
+  toml_result_t result = toml_parse_file(fp);
+  fclose(fp);
+  if (!result.ok)
+    return cJSON_CreateObject();
+  cJSON *document = config_toml_to_json(result.toptab);
+  toml_free(result);
+  return document ? document : cJSON_CreateObject();
+}
+
+/** Deep-merge the known configuration over the existing document. */
+static void merge_known(cJSON *document, const cJSON *known) {
+  const cJSON *item = NULL;
+  cJSON_ArrayForEach(item, known) {
+    if (cJSON_IsObject(item)) {
+      cJSON *target = cJSON_GetObjectItemCaseSensitive(document, item->string);
+      if (!cJSON_IsObject(target)) {
+        if (target)
+          cJSON_DeleteItemFromObjectCaseSensitive(document, item->string);
+        target = cJSON_CreateObject();
+        cJSON_AddItemToObject(document, item->string, target);
+      }
+      merge_known(target, item);
+      continue;
+    }
+    cJSON *existing = cJSON_GetObjectItemCaseSensitive(document, item->string);
+    cJSON *copy = cJSON_Duplicate(item, 1);
+    if (!copy)
+      continue;
+    if (existing)
+      cJSON_ReplaceItemInObjectCaseSensitive(document, item->string, copy);
+    else
+      cJSON_AddItemToObject(document, item->string, copy);
+  }
+}
+
+/**
+ * Keep the proxy password out of config.toml when the keyring is usable.
+ *
+ * A stored secret is written as `password = "@keyring"`. If the keyring is
+ * unavailable, the plaintext value is kept so the daemon does not silently
+ * lose a password on a headless system; the file remains 0600. A value that
+ * came from CDM_PROXY_PASSWORD is never persisted.
+ */
+static bool persist_proxy_password(cJSON *known,
+                                   const DownloadManagerConfig *config) {
+  cJSON *proxy = cJSON_GetObjectItemCaseSensitive(known, "proxy");
+  if (!cJSON_IsObject(proxy))
     return false;
-  if (fprintf(fp,
-              "\n\n[retry]\nmax_attempts = %d\nbase_delay_sec = %d\n"
-              "max_delay_sec = %d\n\n[throttle]\nmax_speed_bytes_per_sec = %llu\n"
-              "\n[timeouts]\nconnect_sec = %d\ntransfer_sec = %d\n",
-              config->retry_max_attempts, config->retry_base_delay_sec,
-              config->retry_max_delay_sec,
-              (unsigned long long)config->max_speed_bytes_per_sec,
-              config->connect_timeout_sec,
-              config->transfer_timeout_sec) < 0)
+
+  const char *stored = "";
+  if (config->proxy_password_cleared) {
+    (void)cdm_secret_erase(CDM_SECRET_PROXY_PASSWORD);
+  } else if (config->proxy_password[0] != '\0') {
+    if (config->proxy_password_from_env) {
+      /* An environment override must never migrate into the file. */
+      stored = config->proxy_password_managed ? CDM_PROXY_PASSWORD_KEYRING : "";
+    } else if (config->proxy_password_managed &&
+               !config->proxy_password_changed) {
+      /* Already keyring-backed; avoid a needless keyring round trip. */
+      stored = CDM_PROXY_PASSWORD_KEYRING;
+    } else {
+      bool saved = cdm_secret_store(CDM_SECRET_PROXY_PASSWORD,
+                                    config->proxy_password) == 0;
+      stored = saved ? CDM_PROXY_PASSWORD_KEYRING : config->proxy_password;
+    }
+  } else if (config->proxy_password_managed) {
+    stored = CDM_PROXY_PASSWORD_KEYRING;
+  }
+
+  cJSON *value = cJSON_CreateString(stored);
+  if (!value)
     return false;
-  if (fprintf(fp,
-              "\n[post_actions]\nallow_shutdown = %s\n"
-              "allow_sleep = %s\nallow_command = %s\n",
-              config->allow_shutdown ? "true" : "false",
-              config->allow_sleep ? "true" : "false",
-              config->allow_command ? "true" : "false") < 0)
-    return false;
-  if (fprintf(fp,
-              "\n[ui]\nclipboard_monitor = %s\ntheme = ",
-              config->clipboard_monitor ? "true" : "false") < 0 ||
-      !write_toml_string(fp, config->ui_theme) || fputs("\nlocale = ", fp) == EOF ||
-      !write_toml_string(fp, config->ui_locale))
-    return false;
-  if (fputs("\n\n[security]\nscanner_command = ", fp) == EOF ||
-      !write_toml_string(fp, config->scanner_command) ||
-      fputs("\nscanner_args = ", fp) == EOF ||
-      !write_toml_string(fp, config->scanner_args))
-    return false;
-  if (fputs("\n\n[proxy]\nmode = ", fp) == EOF ||
-      fprintf(fp, "%d\nurl = ", (int)config->proxy_mode) < 0 ||
-      !write_toml_string(fp, config->proxy_url) ||
-      fputs("\nusername = ", fp) == EOF ||
-      !write_toml_string(fp, config->proxy_username) ||
-      fputs("\npassword = ", fp) == EOF ||
-      !write_toml_string(fp, config->proxy_password) || fputc('\n', fp) == EOF)
-    return false;
-  return true;
+  if (cJSON_GetObjectItemCaseSensitive(proxy, "password"))
+    return cJSON_ReplaceItemInObjectCaseSensitive(proxy, "password", value) !=
+           0;
+  return cJSON_AddItemToObject(proxy, "password", value) != 0;
 }
 
 /**
  * Write config.toml through a same-directory temporary file, fsync, and
  * rename. A crash leaves either the old file or the new one, never a torn
- * file. The file is created 0600 because it can hold proxy credentials.
+ * file. The file is created 0600 because it can hold proxy credentials when
+ * no keyring is available.
  */
-static bool write_config_atomic(const DownloadManagerConfig *config) {
-  char path[1024];
-  get_config_path(path, sizeof(path));
+static bool write_config_atomic(const DownloadManagerConfig *config,
+                                const char *path) {
   char directory[1024];
-#ifdef _WIN32
-  const char *home = getenv("USERPROFILE");
-#else
-  const char *home = getenv("HOME");
-#endif
-  snprintf(directory, sizeof(directory), "%s/.local/share/cdm",
-           home ? home : "/tmp");
-  if (file_ensure_directory(directory) != 0)
+  snprintf(directory, sizeof(directory), "%s", path);
+  char *slash = strrchr(directory, '/');
+  if (!slash)
+    return false;
+  *slash = '\0';
+  if (cdm_path_create(directory) != 0)
     return false;
 
   char temporary[1200];
@@ -695,7 +991,25 @@ static bool write_config_atomic(const DownloadManagerConfig *config) {
     unlink(temporary);
     return false;
   }
-  bool ok = write_config_toml(fp, config);
+
+  cJSON *document = read_existing_document(path);
+  cJSON *known = config_json_object(config, true);
+  bool ok = document && known && persist_proxy_password(known, config);
+  if (ok) {
+    int from_version = document_version(document);
+    if (from_version > CDM_CONFIG_SCHEMA_VERSION) {
+      /* Never downgrade a file written by a newer build. */
+      ok = false;
+    } else {
+      migrate_document(document, from_version);
+      merge_known(document, known);
+    }
+  }
+
+  if (ok && !config_json_write_toml(fp, document))
+    ok = false;
+  cJSON_Delete(known);
+  cJSON_Delete(document);
   if (ok && fflush(fp) != 0)
     ok = false;
   if (ok && fsync(fileno(fp)) != 0)
@@ -720,7 +1034,9 @@ static bool write_config_atomic(const DownloadManagerConfig *config) {
 bool config_save(const DownloadManagerConfig *config) {
   if (!config_validate(config))
     return false;
-  if (!write_config_atomic(config))
+  char path[1024];
+  get_config_path(path, sizeof(path));
+  if (!write_config_atomic(config, path))
     return false;
   config_init(NULL);
   return true;
@@ -733,6 +1049,8 @@ static cJSON *config_json_object(const DownloadManagerConfig *config,
   cJSON *root = cJSON_CreateObject();
   if (!root)
     return NULL;
+
+  cJSON_AddNumberToObject(root, "config_version", CDM_CONFIG_SCHEMA_VERSION);
 
   cJSON *downloads = cJSON_AddObjectToObject(root, "downloads");
   cJSON_AddNumberToObject(downloads, "max_concurrent",
@@ -976,8 +1294,17 @@ static bool overlay_config_json(cJSON *root, DownloadManagerConfig *next,
   json_read_string(group, "proxy", "username", next->proxy_username,
                    sizeof(next->proxy_username), &ok, error, error_size);
   /* An omitted password keeps the stored one; it never travels in GET. */
+  cJSON *password =
+      group ? cJSON_GetObjectItemCaseSensitive(group, "password") : NULL;
   json_read_string(group, "proxy", "password", next->proxy_password,
                    sizeof(next->proxy_password), &ok, error, error_size);
+  if (cJSON_IsString(password) && password->valuestring && ok) {
+    next->proxy_password_managed =
+        next->proxy_password[0] != '\0' && cdm_secret_available();
+    next->proxy_password_from_env = false;
+    next->proxy_password_changed = true;
+    next->proxy_password_cleared = next->proxy_password[0] == '\0';
+  }
 
   next->default_download_dir = directory;
   return ok;
