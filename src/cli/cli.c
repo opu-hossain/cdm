@@ -9,6 +9,7 @@
 #include "../utils/i18n.h"
 #include "../utils/log.h"
 #include "../utils/path.h"
+#include "../vendor/cJSON.h"
 #include "platform/ipc_protocol.h"
 
 #include <errno.h>
@@ -400,10 +401,316 @@ static int run_batch_add(int sock, uint16_t daemon_version, const char *file,
   fclose(fp);
   return result;
 }
+/* Configuration commands ------------------------------------------------- */
+
+#define CONFIG_JSON_MAX 65536
+
+/** Send a config request and read the daemon's length-prefixed JSON reply. */
+static char *config_exchange(int sock, MsgType type, const char *payload) {
+  uint32_t length = payload ? (uint32_t)strlen(payload) : 0;
+  MsgHeader header = {.length = length, .type = type};
+  if (ipc_write_exact(sock, &header, sizeof(header)) != 0)
+    return NULL;
+  if (length > 0 && ipc_write_exact(sock, payload, length) != 0)
+    return NULL;
+
+  uint32_t reply_length = 0;
+  if (ipc_read_exact(sock, &reply_length, sizeof(reply_length)) != 0 ||
+      reply_length == 0 || reply_length > CONFIG_JSON_MAX)
+    return NULL;
+  char *reply = malloc((size_t)reply_length + 1);
+  if (!reply)
+    return NULL;
+  if (ipc_read_exact(sock, reply, reply_length) != 0) {
+    free(reply);
+    return NULL;
+  }
+  reply[reply_length] = '\0';
+  return reply;
+}
+
+/** Fetch the full config response object, or NULL on transport/parse error. */
+static cJSON *config_fetch(int sock) {
+  char *reply = config_exchange(sock, MSG_CONFIG_GET_V1, NULL);
+  if (!reply)
+    return NULL;
+  cJSON *root = cJSON_Parse(reply);
+  free(reply);
+  return root;
+}
+
+/** Look up a dotted `group.key` path inside a JSON object. */
+static cJSON *config_lookup(cJSON *root, const char *path) {
+  if (!root || !path)
+    return NULL;
+  char buffer[256];
+  snprintf(buffer, sizeof(buffer), "%s", path);
+  cJSON *node = root;
+  char *save = NULL;
+  for (char *part = strtok_r(buffer, ".", &save); part;
+       part = strtok_r(NULL, ".", &save)) {
+    if (!cJSON_IsObject(node))
+      return NULL;
+    node = cJSON_GetObjectItemCaseSensitive(node, part);
+    if (!node)
+      return NULL;
+  }
+  return node;
+}
+
+static void config_print_value(const cJSON *node) {
+  if (cJSON_IsString(node) && node->valuestring)
+    printf("%s\n", node->valuestring);
+  else if (cJSON_IsBool(node))
+    puts(cJSON_IsTrue(node) ? "true" : "false");
+  else if (cJSON_IsNumber(node)) {
+    double value = node->valuedouble;
+    if (value == (double)(long long)value)
+      printf("%lld\n", (long long)value);
+    else
+      printf("%g\n", value);
+  } else {
+    char *text = cJSON_PrintUnformatted(node);
+    if (text) {
+      puts(text);
+      free(text);
+    }
+  }
+}
+
+/**
+ * Replace `path` in `config` with `text`, keeping the existing scalar type.
+ * Only paths that already exist are accepted, except `proxy.password`, which
+ * is intentionally absent from GET replies.
+ */
+static bool config_assign(cJSON *config, const char *path, const char *text,
+                          char *error, size_t error_size) {
+  char buffer[256];
+  snprintf(buffer, sizeof(buffer), "%s", path);
+  char *save = NULL;
+  char *part = strtok_r(buffer, ".", &save);
+  if (!part) {
+    snprintf(error, error_size, "Setting name is empty");
+    return false;
+  }
+  cJSON *parent = config;
+  char *leaf = part;
+  while ((part = strtok_r(NULL, ".", &save))) {
+    if (!cJSON_IsObject(parent)) {
+      snprintf(error, error_size, "%s is not a settings group", leaf);
+      return false;
+    }
+    parent = cJSON_GetObjectItemCaseSensitive(parent, leaf);
+    if (!parent) {
+      snprintf(error, error_size, "Unknown setting '%s'", path);
+      return false;
+    }
+    leaf = part;
+  }
+
+  cJSON *current = cJSON_GetObjectItemCaseSensitive(parent, leaf);
+  if (!current) {
+    if (strcmp(path, "proxy.password") != 0) {
+      snprintf(error, error_size, "Unknown setting '%s'", path);
+      return false;
+    }
+    cJSON_AddStringToObject(parent, leaf, text);
+    return true;
+  }
+
+  if (cJSON_IsBool(current)) {
+    bool value;
+    if (strcmp(text, "true") == 0 || strcmp(text, "1") == 0 ||
+        strcmp(text, "yes") == 0)
+      value = true;
+    else if (strcmp(text, "false") == 0 || strcmp(text, "0") == 0 ||
+             strcmp(text, "no") == 0)
+      value = false;
+    else {
+      snprintf(error, error_size, "%s must be true or false", path);
+      return false;
+    }
+    cJSON_ReplaceItemInObjectCaseSensitive(parent, leaf,
+                                           cJSON_CreateBool(value));
+    return true;
+  }
+  if (cJSON_IsNumber(current)) {
+    errno = 0;
+    char *end = NULL;
+    long long value = strtoll(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0') {
+      snprintf(error, error_size, "%s must be a whole number", path);
+      return false;
+    }
+    cJSON_ReplaceItemInObjectCaseSensitive(parent, leaf,
+                                           cJSON_CreateNumber((double)value));
+    return true;
+  }
+  if (cJSON_IsString(current)) {
+    cJSON_ReplaceItemInObjectCaseSensitive(parent, leaf,
+                                           cJSON_CreateString(text));
+    return true;
+  }
+  snprintf(error, error_size, "%s cannot be edited", path);
+  return false;
+}
+
+static void config_usage(void) {
+  puts("Usage: cdm config <command>");
+  puts("  path                          Print the active config.toml path");
+  puts("  get [section.key]             Show the daemon's live configuration");
+  puts("  set <section.key> <value> ...  Validate, save, and apply settings");
+  puts("  check                         Verify the daemon's configuration loads");
+}
+
+static int run_config(int sock, int argc, char **argv) {
+  const char *sub = argc >= 3 ? argv[2] : "";
+  if (strcmp(sub, "path") == 0) {
+    char path[1024];
+    config_get_file_path(path, sizeof(path));
+    puts(path);
+    return 0;
+  }
+
+  if (strcmp(sub, "get") == 0) {
+    cJSON *root = config_fetch(sock);
+    if (!root) {
+      fputs("Could not read settings from the daemon.\n", stderr);
+      return 1;
+    }
+    if (argc >= 4) {
+      cJSON *node = config_lookup(root, argv[3]);
+      if (!node) {
+        /* Accept both `version` (envelope) and `downloads.max_concurrent`
+         * (relative to the config object). */
+        node = config_lookup(
+            cJSON_GetObjectItemCaseSensitive(root, "config"), argv[3]);
+      }
+      if (!node) {
+        fprintf(stderr, "Unknown setting '%s'\n", argv[3]);
+        cJSON_Delete(root);
+        return 1;
+      }
+      config_print_value(node);
+    } else {
+      cJSON *config = cJSON_GetObjectItemCaseSensitive(root, "config");
+      char *text = cJSON_Print(config ? config : root);
+      if (text) {
+        puts(text);
+        free(text);
+      }
+    }
+    cJSON_Delete(root);
+    return 0;
+  }
+
+  if (strcmp(sub, "check") == 0) {
+    cJSON *root = config_fetch(sock);
+    if (!root) {
+      fputs("Could not read settings from the daemon.\n", stderr);
+      return 1;
+    }
+    cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+    if (cJSON_IsTrue(ok))
+      printf("Configuration is valid (version %lld).\n",
+             cJSON_IsNumber(version) ? (long long)version->valuedouble : 0);
+    else {
+      cJSON *message = cJSON_GetObjectItemCaseSensitive(root, "error");
+      fprintf(stderr, "Configuration is invalid: %s\n",
+              cJSON_IsString(message) ? message->valuestring : "unknown error");
+      cJSON_Delete(root);
+      return 1;
+    }
+    cJSON_Delete(root);
+    return 0;
+  }
+
+  if (strcmp(sub, "set") == 0) {
+    if (argc < 5 || (argc - 3) % 2 != 0) {
+      fputs("Usage: cdm config set <section.key> <value> "
+            "[<section.key> <value> ...]\n",
+            stderr);
+      return 1;
+    }
+    cJSON *root = config_fetch(sock);
+    if (!root) {
+      fputs("Could not read settings from the daemon.\n", stderr);
+      return 1;
+    }
+    cJSON *config = cJSON_GetObjectItemCaseSensitive(root, "config");
+    cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+    if (!cJSON_IsObject(config) || !cJSON_IsNumber(version)) {
+      fputs("Daemon returned an unexpected settings reply.\n", stderr);
+      cJSON_Delete(root);
+      return 1;
+    }
+
+    char error[256] = {0};
+    for (int i = 3; i + 1 < argc; i += 2) {
+      if (!config_assign(config, argv[i], argv[i + 1], error,
+                         sizeof(error))) {
+        fprintf(stderr, "%s\n", error);
+        cJSON_Delete(root);
+        return 1;
+      }
+    }
+
+    cJSON *request = cJSON_CreateObject();
+    cJSON_AddNumberToObject(request, "base_version", version->valuedouble);
+    cJSON_AddItemToObject(request, "config", cJSON_Duplicate(config, 1));
+    char *body = cJSON_PrintUnformatted(request);
+    cJSON_Delete(request);
+    cJSON_Delete(root);
+    if (!body) {
+      fputs("Could not encode the settings update.\n", stderr);
+      return 1;
+    }
+
+    char *reply = config_exchange(sock, MSG_CONFIG_SET_V1, body);
+    free(body);
+    if (!reply) {
+      fputs("The daemon did not answer the settings update.\n", stderr);
+      return 1;
+    }
+    cJSON *response = cJSON_Parse(reply);
+    free(reply);
+    if (!response) {
+      fputs("The daemon returned malformed settings JSON.\n", stderr);
+      return 1;
+    }
+    cJSON *ok = cJSON_GetObjectItemCaseSensitive(response, "ok");
+    cJSON *saved = cJSON_GetObjectItemCaseSensitive(response, "version");
+    if (cJSON_IsTrue(ok)) {
+      printf("Saved settings (version %lld).\n",
+             cJSON_IsNumber(saved) ? (long long)saved->valuedouble : 0);
+      cJSON_Delete(response);
+      return 0;
+    }
+    cJSON *message = cJSON_GetObjectItemCaseSensitive(response, "error");
+    fprintf(stderr, "%s\n",
+            cJSON_IsString(message) ? message->valuestring
+                                    : "The daemon rejected the update.");
+    cJSON_Delete(response);
+    return 1;
+  }
+
+  config_usage();
+  return 1;
+}
 
 /* Public API */
 
 int run_cli(int argc, char **argv) {
+  /* `config path` is local state and works without a running daemon. */
+  if (argc >= 3 && strcmp(argv[1], "config") == 0 &&
+      strcmp(argv[2], "path") == 0) {
+    char path[1024];
+    config_get_file_path(path, sizeof(path));
+    puts(path);
+    return 0;
+  }
+
   /* ---------- usage ---------- */
   if (argc < 2) {
     puts(tr("cli.usage.main"));
@@ -417,6 +724,7 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.help.list"));
     puts(tr("cli.help.export"));
     puts(tr("cli.help.import"));
+    puts("  config <get|set|check|path>  View or change daemon settings");
     return 1;
   }
 
@@ -445,6 +753,9 @@ int run_cli(int argc, char **argv) {
   /* ---------- dispatch ---------- */
   if (strcmp(cmd, "list") == 0) {
     ret = run_list(sock, daemon_version, argc, argv);
+
+  } else if (strcmp(cmd, "config") == 0) {
+    ret = run_config(sock, argc, argv);
 
   } else if (strcmp(cmd, "export") == 0) {
     ret = run_export(sock, daemon_version, argc, argv);

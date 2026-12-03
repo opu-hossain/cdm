@@ -182,6 +182,9 @@ int ipc_write_exact(int sock, const void *buf, size_t len);
 void ipc_broadcast_status(uint32_t download_id, const char *status,
                           float progress);
 
+/** Notify subscribed clients that the configuration changed. */
+void ipc_broadcast_config_changed(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -100,6 +100,10 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_list.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_cli_config
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_config.py
+                         $<TARGET_FILE:cdm>)
         add_test(NAME test_cli_export
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_export.py

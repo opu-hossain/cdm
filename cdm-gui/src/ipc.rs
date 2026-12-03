@@ -149,6 +149,10 @@ pub enum MsgType {
     BrowserOfferPublicFormatV1 = 65,
     BrowserOfferYoutubeV1 = 66,
     BrowserOfferYoutubeV2 = 67,
+    ConfigGetV1 = 68,
+    ConfigSetV1 = 69,
+    ConfigSchemaV1 = 70,
+    ConfigChangedV1 = 71,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -208,6 +212,10 @@ impl TryFrom<u32> for MsgType {
             65 => BrowserOfferPublicFormatV1,
             66 => BrowserOfferYoutubeV1,
             67 => BrowserOfferYoutubeV2,
+            68 => ConfigGetV1,
+            69 => ConfigSetV1,
+            70 => ConfigSchemaV1,
+            71 => ConfigChangedV1,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -400,6 +408,8 @@ pub struct EventProgressV2 {
 pub enum IpcEvent {
     Status(StatusEvent),
     ProgressV2(EventProgressV2),
+    /// The daemon's configuration changed (protocol v18+).
+    ConfigChanged(Value),
 }
 
 /// Outcome of reading one frame from a subscribed socket.
@@ -577,6 +587,16 @@ pub fn encode_subscribe_v2() -> Vec<u8> {
 /// `MSG_RELOAD_CONFIG`: reload saved configuration without a payload.
 pub fn encode_reload_config() -> Vec<u8> {
     frame(MsgType::ReloadConfig, Vec::new()).expect("reload-config frame is always valid")
+}
+
+/// `MSG_CONFIG_GET_V1`: empty request, length-prefixed JSON reply.
+pub fn encode_config_get() -> Vec<u8> {
+    frame(MsgType::ConfigGetV1, Vec::new()).expect("config-get frame is always valid")
+}
+
+/// `MSG_CONFIG_SET_V1`: JSON body, length-prefixed JSON reply.
+pub fn encode_config_set(body: &[u8]) -> Result<Vec<u8>> {
+    frame(MsgType::ConfigSetV1, body.to_vec())
 }
 
 /// `MSG_CATEGORY_LIST_V1` (type 51): empty request, count plus raw rows.
@@ -999,6 +1019,12 @@ pub fn decode_event(header: MsgHeader, payload: &[u8]) -> Result<Option<IpcEvent
             }
             Ok(Some(IpcEvent::ProgressV2(decode_progress_v2(payload)?)))
         }
+        MsgType::ConfigChangedV1 => {
+            let value = serde_json::from_slice(payload).map_err(|error| {
+                IpcError::Protocol(format!("invalid config-changed JSON: {error}"))
+            })?;
+            Ok(Some(IpcEvent::ConfigChanged(value)))
+        }
         _ => Ok(None),
     }
 }
@@ -1245,6 +1271,36 @@ impl IpcClient {
         self.command(&encode_reload_config())
     }
 
+    /// `MSG_CONFIG_GET_V1` (protocol v18+): the daemon's live settings.
+    /// Replies are redacted: the proxy password is never sent back.
+    pub fn config_get(&mut self) -> Result<Value> {
+        if self.version < 18 {
+            return Err(IpcError::Unsupported {
+                feature: "config_get",
+                required: 18,
+                daemon: self.version,
+            });
+        }
+        self.send(&encode_config_get())?;
+        self.read_json_reply()
+    }
+
+    /// `MSG_CONFIG_SET_V1` (protocol v18+): validate, persist, and apply.
+    /// The request must include `base_version` for optimistic concurrency.
+    pub fn config_set(&mut self, request: &Value) -> Result<Value> {
+        if self.version < 18 {
+            return Err(IpcError::Unsupported {
+                feature: "config_set",
+                required: 18,
+                daemon: self.version,
+            });
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|error| IpcError::Protocol(format!("config request: {error}")))?;
+        self.send(&encode_config_set(&body)?)?;
+        self.read_json_reply()
+    }
+
     /// `MSG_PAUSE`.
     pub fn pause(&mut self, id: u32) -> Result<IpcResult> {
         self.command(&encode_pause(id))
@@ -1329,6 +1385,20 @@ impl IpcClient {
     fn command(&mut self, frame: &[u8]) -> Result<IpcResult> {
         self.send(frame)?;
         IpcResult::try_from(u32::from(read_u8(&mut self.stream)?))
+    }
+
+    /// Read a `u32`-length-prefixed JSON reply (config messages).
+    fn read_json_reply(&mut self) -> Result<Value> {
+        let length = read_u32(&mut self.stream)?;
+        if length > MAX_FRAME_SIZE {
+            return Err(IpcError::Protocol(format!(
+                "JSON reply is {length} bytes, limit is {MAX_FRAME_SIZE}"
+            )));
+        }
+        let mut bytes = vec![0u8; length as usize];
+        self.stream.read_exact(&mut bytes)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| IpcError::Protocol(format!("invalid config JSON: {error}")))
     }
 }
 
@@ -2084,6 +2154,93 @@ mod tests {
             timeout: Duration::from_secs(2),
         };
         assert_eq!(ipc.get_details(99).unwrap(), None);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn config_encoders_use_protocol_v18_messages() {
+        let frame = encode_config_get();
+        assert_eq!(&frame[..4], &0u32.to_ne_bytes());
+        assert_eq!(&frame[4..8], &(MsgType::ConfigGetV1 as u32).to_ne_bytes());
+
+        let body = br#"{"base_version":1,"config":{}}"#;
+        let frame = encode_config_set(body).unwrap();
+        assert_eq!(&frame[..4], &(body.len() as u32).to_ne_bytes());
+        assert_eq!(&frame[4..8], &(MsgType::ConfigSetV1 as u32).to_ne_bytes());
+        assert_eq!(&frame[8..], body);
+    }
+
+    #[test]
+    fn config_get_reads_length_prefixed_json() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let reply = br#"{"ok":true,"version":4,"config":{}}"#.to_vec();
+        let server_thread = thread::spawn(move || {
+            let mut request = [0u8; 8];
+            server.read_exact(&mut request).unwrap();
+            server
+                .write_all(&(reply.len() as u32).to_ne_bytes())
+                .unwrap();
+            server.write_all(&reply).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 18,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        let value = ipc.config_get().unwrap();
+        assert_eq!(value["version"], 4);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn config_get_requires_protocol_v18() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 17,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        match ipc.config_get() {
+            Err(IpcError::Unsupported { required, .. }) => assert_eq!(required, 18),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_event_decodes_config_changed_json() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let payload = br#"{"ok":true,"version":9,"config":{}}"#.to_vec();
+        let server_thread = thread::spawn(move || {
+            server
+                .write_all(&encode_header(
+                    MsgType::ConfigChangedV1,
+                    payload.len() as u32,
+                ))
+                .unwrap();
+            server.write_all(&payload).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 18,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        match ipc.next_event().unwrap() {
+            EventRead::Event(IpcEvent::ConfigChanged(value)) => {
+                assert_eq!(value["version"], 9)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         server_thread.join().unwrap();
     }
 }

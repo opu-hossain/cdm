@@ -143,6 +143,15 @@ int main(int argc, char **argv) {
     return run_cli(argc - 1, argv + 1);
   }
 
+  if (strcmp(mode, "config") == 0) {
+    /* `config path` is local; everything else needs the daemon. */
+    if (argc >= 3 && strcmp(argv[2], "path") == 0)
+      return run_cli(argc, argv);
+    if (ensure_daemon_running() != 0)
+      return 1;
+    return run_cli(argc, argv);
+  }
+
   if (strcmp(mode, "browser-popup") == 0 && argc == 4 &&
       strcmp(argv[2], "--offer") == 0) {
     errno = 0;
@@ -157,9 +166,10 @@ int main(int argc, char **argv) {
     return browser_install_main(argc - 1, argv + 1);
 
   /* User-friendly usage (not a log message). */
-  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli]\n", argv[0]);
+  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli|config]\n", argv[0]);
   fprintf(stderr, "  daemon  — Run in background or manage login autostart\n");
   fprintf(stderr, "  gui     — Open the Rust graphical client (default)\n");
   fprintf(stderr, "  cli     — Command-line interface\n");
+  fprintf(stderr, "  config  — View or change daemon settings\n");
   return 1;
 }

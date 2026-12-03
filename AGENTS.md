@@ -29,7 +29,7 @@ ctest --test-dir build --output-on-failure
 
 - Daemon owns the in-memory queue, SQLite DB, IPC socket, scheduler threads, and curl workers. CLI, the Rust GUI, the browser popup, and the native host are IPC clients; do not bypass IPC to mutate daemon state.
 - OS-specific code belongs behind `src/platform/*`. Linux assumptions (`fork`, `flock`, Unix sockets, XDG paths, libnotify) are pervasive; don't claim portability without an adapter.
-- IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag (it still says v13; `IPC_PROTOCOL_VERSION` is currently 17). Never append fields to an existing wire struct—add a new message type or versioned payload.
+- IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag; check `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
 - Schema changes live in `src/persistence/db.c` migrations; bump `PRAGMA user_version` and handle existing installs.
 - `browser/chromium` and `browser/firefox` are parallel implementations. Keep shared behavior in sync; CMake validates both MV3 manifests and required scripts on every build.
 - Vendored libraries are in `src/vendor/` (cJSON, tomlc17, tinyfiledialogs, and Nuklear for the browser popup). Avoid adding new third-party dependencies.

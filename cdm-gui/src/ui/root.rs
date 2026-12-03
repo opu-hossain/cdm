@@ -20,6 +20,9 @@ pub struct RootView {
     pub(crate) dialog_focus: dialogs::DialogFocus,
     pub(crate) dialog_error: Option<String>,
     pub(crate) settings: crate::config::UiSettings,
+    /// Version of the settings snapshot last seen from the daemon; sent back
+    /// with saves so a concurrent edit is rejected instead of overwritten.
+    pub(crate) config_version: u64,
     pub(crate) settings_open: bool,
     pub(crate) settings_message: Option<String>,
     pub(crate) browser_confirm: Option<dialogs::BrowserConfirmState>,
@@ -39,16 +42,20 @@ pub struct RootView {
 impl RootView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let live = !cfg!(test);
-        let settings = if live {
-            crate::config::UiSettings::load()
-        } else {
-            crate::config::UiSettings::default()
-        };
-        let (mut model, daemon) = if live {
+        let (mut model, mut daemon) = if live {
             connect_live()
         } else {
             (AppModel::mock(), None)
         };
+        let mut settings = crate::config::UiSettings::default();
+        let mut config_version = 0;
+        if let Some(client) = daemon.as_mut()
+            && let Ok(response) = client.config_get()
+            && let Ok((version, loaded)) = crate::config::parse_config_response(&response)
+        {
+            settings = loaded;
+            config_version = version;
+        }
         model.default_folder = settings.default_directory.clone();
         let view = Self {
             model,
@@ -57,6 +64,7 @@ impl RootView {
             dialog_focus: dialogs::DialogFocus::new(cx),
             dialog_error: None,
             settings,
+            config_version,
             settings_open: false,
             settings_message: None,
             browser_confirm: None,
@@ -111,6 +119,12 @@ impl RootView {
         let Ok(mut daemon) = DaemonClient::connect() else {
             return;
         };
+        if let Ok(response) = daemon.config_get()
+            && let Ok((version, settings)) = crate::config::parse_config_response(&response)
+        {
+            self.settings = settings;
+            self.config_version = version;
+        }
         self.model.default_folder = self.settings.default_directory.clone();
         if let Ok(page) = daemon.page(0, LIST_PAGE_MAX) {
             let rows = page
@@ -175,6 +189,18 @@ impl RootView {
                 DaemonEvent::CategoriesChanged => {
                     self.refresh_categories();
                     refresh = true;
+                }
+                DaemonEvent::ConfigChanged(value) => {
+                    // Do not clobber fields the user is editing; a save from
+                    // this dialog will then hit the daemon's version check.
+                    if !self.settings_open
+                        && let Ok((version, settings)) =
+                            crate::config::parse_config_response(&value)
+                    {
+                        self.settings = settings;
+                        self.config_version = version;
+                        self.model.default_folder = self.settings.default_directory.clone();
+                    }
                 }
                 // Queue management is not part of the GPUI client yet; the Add
                 // dialog therefore always targets the daemon's default queue.

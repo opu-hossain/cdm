@@ -77,10 +77,13 @@ To build and run the test suite before installing, follow
 cdm gui
 cdm cli add https://example.invalid/file.zip ~/Downloads
 cdm cli list --limit 20
+cdm config get downloads.max_concurrent
+cdm config set downloads.max_concurrent 6
+cdm config check
 cdm daemon status
 ```
 
-Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. Configuration and the download database live in `~/.local/share/cdm/`.
+Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration and the download database live in `~/.local/share/cdm/`.
 
 ## Browser integration
 

@@ -24,6 +24,7 @@ use crate::ipc::{
     IpcResult, Page,
 };
 use crate::model::ProgressV2;
+use serde_json::Value;
 
 /// How often the UI refreshes its snapshot even without an event.
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
@@ -59,6 +60,8 @@ pub enum DaemonEvent {
     CategoriesChanged,
     /// The queue table changed; reload it.
     QueuesChanged,
+    /// The daemon's settings changed; adopt the new version and values.
+    ConfigChanged(Value),
 }
 
 impl From<EventProgressV2> for ProgressV2 {
@@ -210,8 +213,15 @@ impl DaemonClient {
         }
     }
 
-    pub fn reload_config(&mut self) -> ipc::Result<IpcResult> {
-        self.retry(IpcClient::reload_config)
+    /// Read the daemon-owned settings (protocol v18+).
+    pub fn config_get(&mut self) -> ipc::Result<Value> {
+        self.retry(IpcClient::config_get)
+    }
+
+    /// Validate, persist, and apply settings. `request` carries
+    /// `base_version` plus the changed config groups.
+    pub fn config_set(&mut self, request: &Value) -> ipc::Result<Value> {
+        self.retry(|client| client.config_set(request))
     }
 
     pub fn pause(&mut self, id: u32) -> ipc::Result<IpcResult> {
@@ -309,6 +319,11 @@ fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
                     }
                     let event = classify_status(status.id, status.status, status.progress);
                     if tx.send(event).is_err() {
+                        return;
+                    }
+                }
+                Ok(EventRead::Event(IpcEvent::ConfigChanged(value))) => {
+                    if tx.send(DaemonEvent::ConfigChanged(value)).is_err() {
                         return;
                     }
                 }

@@ -65,9 +65,14 @@ typedef enum {
   MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1 = 65, // retired; returns empty offer
   MSG_BROWSER_OFFER_YOUTUBE_V1 = 66, // JSON offer with selected adaptive itag
   MSG_BROWSER_OFFER_YOUTUBE_V2 = 67, // browser SABR session, memory only
+  /* Settings are owned by the daemon. Requests and replies are JSON. */
+  MSG_CONFIG_GET_V1 = 68, // empty request -> {"ok":true,"version":N,"config":{...}}
+  MSG_CONFIG_SET_V1 = 69, // {"base_version":N,"config":{...}} -> same response shape
+  MSG_CONFIG_SCHEMA_V1 = 70, // reserved: field metadata for generated UIs
+  MSG_CONFIG_CHANGED_V1 = 71, // event: JSON {"version":N,"config":{...}}
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 17
+#define IPC_PROTOCOL_VERSION 18
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u
 #define IPC_BROWSER_HAS_REFERER 4u

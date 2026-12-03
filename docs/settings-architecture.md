@@ -1,7 +1,9 @@
 # Settings and configuration architecture
 
-Status: proposal, 2026-12-03. Supersedes no document; relates to
-`docs/ipc.md`, `docs/platform-port.md`, and `docs/RELEASE_CHECKLIST.md`.
+Status: Phase 1 implemented, 2026-12-03. Sections 1–2 describe the state
+before that work; the Phase 1 notes in §9 record what changed. This document
+supersedes no other; it relates to `docs/ipc.md`, `docs/platform-port.md`, and
+`docs/RELEASE_CHECKLIST.md`.
 
 This document answers two questions:
 
@@ -459,6 +461,11 @@ cdm config export/import FILE   # versioned, secrets redacted by default
 - Fix the `docs/ipc.md` version drift.
 
 ### Phase 1 — one owner
+
+Status: implemented. The C daemon owns the snapshot and writes `config.toml`
+atomically; `cdm-gui` and `cdm config` use `MSG_CONFIG_GET_V1` /
+`MSG_CONFIG_SET_V1`; `MSG_RELOAD_CONFIG` remains supported and now also emits
+`MSG_CONFIG_CHANGED_V1`.
 
 - Add `ConfigStore` in the daemon with an immutable snapshot and atomic swap.
 - Add `MSG_CONFIG_GET_V1` / `MSG_CONFIG_SET_V1`.

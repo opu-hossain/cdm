@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void isolated_home(char out[64]) {
@@ -250,5 +251,156 @@ Test(config, network_controls_round_trip_and_clamp_on_load) {
   cr_assert_eq(config.connect_timeout_sec, 600);
   cr_assert_eq(config.transfer_timeout_sec, 1);
   unlink(path);
+  remove_home(home);
+}
+
+Test(config, json_apply_round_trips_and_bumps_version) {
+  char home[64];
+  isolated_home(home);
+
+  uint64_t before = config_version();
+  char request[2048];
+  snprintf(request, sizeof(request),
+           "{\"base_version\":%llu,\"config\":{"
+           "\"downloads\":{\"max_concurrent\":7,"
+           "\"default_directory\":\"%s/Downloads\","
+           "\"max_connections_per_download\":4,"
+           "\"user_agent\":\"cdm-json/2\"},"
+           "\"retry\":{\"max_attempts\":9,\"base_delay_sec\":3,"
+           "\"max_delay_sec\":30},"
+           "\"throttle\":{\"max_speed_bytes_per_sec\":12345},"
+           "\"timeouts\":{\"connect_sec\":20,\"transfer_sec\":90},"
+           "\"ui\":{\"clipboard_monitor\":true}}}",
+           (unsigned long long)before, home);
+
+  char *response = NULL;
+  char error[256] = {0};
+  cr_assert(config_apply_json(request, &response, error, sizeof(error)), "%s",
+            error);
+  cr_assert_not_null(response);
+  cr_assert(strstr(response, "\"ok\":true") != NULL);
+  free(response);
+
+  cr_assert_gt(config_version(), before);
+  DownloadManagerConfig config;
+  config_get(&config);
+  cr_assert_eq(config.max_concurrent_downloads, 7);
+  cr_assert_eq(config.max_connections_per_download, 4);
+  cr_assert_str_eq(config.user_agent, "cdm-json/2");
+  cr_assert_eq(config.retry_max_attempts, 9);
+  cr_assert_eq(config.retry_base_delay_sec, 3);
+  cr_assert_eq(config.retry_max_delay_sec, 30);
+  cr_assert_eq(config.max_speed_bytes_per_sec, 12345);
+  cr_assert_eq(config.connect_timeout_sec, 20);
+  cr_assert_eq(config.transfer_timeout_sec, 90);
+  cr_assert(config.clipboard_monitor);
+
+  char path[256];
+  snprintf(path, sizeof(path), "%s/.local/share/cdm/config.toml", home);
+  struct stat info;
+  cr_assert_eq(stat(path, &info), 0);
+  cr_assert_eq(info.st_mode & 0777, 0600);
+  remove_home(home);
+}
+
+Test(config, json_apply_rejects_stale_base_version) {
+  char home[64];
+  isolated_home(home);
+  DownloadManagerConfig config;
+  config_get(&config);
+  config.max_concurrent_downloads = 5;
+  cr_assert(config_save(&config));
+
+  char *response = NULL;
+  char error[256] = {0};
+  cr_assert_not(config_apply_json(
+      "{\"base_version\":0,\"config\":{\"downloads\":{\"max_concurrent\":1}}}",
+      &response, error, sizeof(error)));
+  cr_assert_not_null(response);
+  cr_assert(strstr(response, "version_conflict") != NULL);
+  free(response);
+
+  config_get(&config);
+  cr_assert_eq(config.max_concurrent_downloads, 5);
+  remove_home(home);
+}
+
+Test(config, json_apply_rejects_wrong_types) {
+  char home[64];
+  isolated_home(home);
+  char request[256];
+  snprintf(request, sizeof(request),
+           "{\"base_version\":%llu,\"config\":{\"downloads\":{"
+           "\"max_concurrent\":\"many\"}}}",
+           (unsigned long long)config_version());
+  char *response = NULL;
+  char error[256] = {0};
+  cr_assert_not(config_apply_json(request, &response, error, sizeof(error)));
+  cr_assert_not_null(response);
+  cr_assert(strstr(response, "invalid_field") != NULL);
+  cr_assert(strstr(response, "downloads.max_concurrent") != NULL);
+  free(response);
+  remove_home(home);
+}
+
+Test(config, json_describe_redacts_password_and_preserves_it_on_update) {
+  char home[64];
+  isolated_home(home);
+  DownloadManagerConfig config;
+  config_get(&config);
+  config.proxy_mode = PROXY_HTTP;
+  snprintf(config.proxy_url, sizeof(config.proxy_url), "http://127.0.0.1:3128");
+  snprintf(config.proxy_username, sizeof(config.proxy_username), "alice");
+  snprintf(config.proxy_password, sizeof(config.proxy_password), "secret");
+  cr_assert(config_save(&config));
+
+  char *described = config_describe_json();
+  cr_assert_not_null(described);
+  cr_assert(strstr(described, "\"has_password\":true") != NULL);
+  cr_assert(strstr(described, "\"password\"") == NULL);
+  free(described);
+
+  char request[512];
+  snprintf(request, sizeof(request),
+           "{\"base_version\":%llu,\"config\":{\"proxy\":{"
+           "\"mode\":1,\"url\":\"http://127.0.0.1:3129\","
+           "\"username\":\"bob\"}}}",
+           (unsigned long long)config_version());
+  char *response = NULL;
+  char error[256] = {0};
+  cr_assert(config_apply_json(request, &response, error, sizeof(error)), "%s",
+            error);
+  free(response);
+
+  config_get(&config);
+  cr_assert_str_eq(config.proxy_url, "http://127.0.0.1:3129");
+  cr_assert_str_eq(config.proxy_username, "bob");
+  cr_assert_str_eq(config.proxy_password, "secret");
+  remove_home(home);
+}
+
+Test(config, json_apply_can_replace_password) {
+  char home[64];
+  isolated_home(home);
+  DownloadManagerConfig config;
+  config_get(&config);
+  config.proxy_mode = PROXY_HTTP;
+  snprintf(config.proxy_url, sizeof(config.proxy_url), "http://127.0.0.1:3128");
+  snprintf(config.proxy_password, sizeof(config.proxy_password), "old");
+  cr_assert(config_save(&config));
+
+  char request[512];
+  snprintf(request, sizeof(request),
+           "{\"base_version\":%llu,\"config\":{\"proxy\":{"
+           "\"password\":\"new-secret\"}}}",
+           (unsigned long long)config_version());
+  char *response = NULL;
+  char error[256] = {0};
+  cr_assert(config_apply_json(request, &response, error, sizeof(error)), "%s",
+            error);
+  free(response);
+
+  config_get(&config);
+  cr_assert_str_eq(config.proxy_password, "new-secret");
   remove_home(home);
 }

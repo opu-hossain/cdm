@@ -5,6 +5,7 @@
 #define UTILS_CONFIG_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -61,6 +62,44 @@ bool config_post_action_enabled(const char *action);
 void config_get(DownloadManagerConfig *out);
 bool config_validate(const DownloadManagerConfig *config);
 bool config_save(const DownloadManagerConfig *config);
+
+/** Absolute path of the active config.toml (default location or last init). */
+void config_get_file_path(char *out, size_t out_size);
+
+/**
+ * Monotonic version of the in-memory configuration. It starts at zero and is
+ * bumped every time a file or JSON update is applied. Clients use it for
+ * optimistic concurrency when saving settings.
+ */
+uint64_t config_version(void);
+
+/**
+ * Redacted JSON view of the current configuration:
+ *   {"ok":true,"version":N,"config":{...}}
+ * The proxy password is never included; `proxy.has_password` is reported
+ * instead. The returned string is malloc-allocated and must be freed by the
+ * caller with free().
+ */
+char *config_describe_json(void);
+
+/**
+ * Apply a JSON update of the form
+ *   {"base_version":N,"config":{...}}
+ *
+ * `base_version` must match [`config_version`], otherwise the update is
+ * rejected so two clients cannot silently overwrite each other. Missing
+ * config groups/fields keep their current values, which lets clients send
+ * only the fields they edit. On success the config is written atomically and
+ * applied to the daemon. Always returns a malloc-allocated JSON response
+ * (`{"ok":...,"version":N,...}`) that must be freed with free().
+ *
+ * @return true when the update was accepted and persisted.
+ */
+bool config_apply_json(const char *request, char **response_json,
+                       char *error, size_t error_size);
+
+/** Render an error/success response object; used by the IPC layer. */
+char *config_json_error(const char *code, const char *message);
 
 #ifdef __cplusplus
 }

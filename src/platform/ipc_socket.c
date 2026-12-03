@@ -173,6 +173,9 @@ static unsigned char g_client_header[MAX_CLIENTS][sizeof(MsgHeader)];
 static size_t g_client_header_bytes[MAX_CLIENTS];
 static dm_mutex_t g_client_mutex;
 static once_flag g_client_mutex_once = ONCE_FLAG_INIT;
+/* Set by a config mutation and flushed after the client poll loop, so a
+ * broadcast's slow-subscriber cleanup cannot reshuffle the list being read. */
+static bool g_config_broadcast_pending = false;
 
 typedef struct {
   IpcBrowserOffer offer;
@@ -589,7 +592,10 @@ static bool valid_message_header(const MsgHeader *header) {
   case MSG_HELLO:
   case MSG_QUEUE_LIST:
   case MSG_CATEGORY_LIST_V1:
+  case MSG_CONFIG_GET_V1:
     return header->length == 0;
+  case MSG_CONFIG_SET_V1:
+    return header->length >= 2 && header->length <= IPC_MAX_FRAME_SIZE;
   default:
     return false;
   }
@@ -655,6 +661,18 @@ static int send_download_row(const DbDownloadRow *row, void *ctx) {
 static void send_command_result(int client_fd, IpcResult result) {
   uint8_t wire_result = (uint8_t)result;
   ipc_write_exact(client_fd, &wire_result, sizeof(wire_result));
+}
+
+/** Write a length-prefixed JSON reply (config get/set). */
+static void send_json_reply(int client_fd, const char *json) {
+  if (!json)
+    return;
+  size_t length = strlen(json);
+  if (length > IPC_MAX_FRAME_SIZE)
+    return;
+  uint32_t wire_length = (uint32_t)length;
+  if (ipc_write_exact(client_fd, &wire_length, sizeof(wire_length)) == 0)
+    ipc_write_exact(client_fd, json, length);
 }
 
 static bool queue_ipc_valid(const Queue *queue) {
@@ -1090,7 +1108,41 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
   case MSG_RELOAD_CONFIG:
     config_init(NULL);
     send_command_result(client_fd, IPC_RESULT_OK);
+    g_config_broadcast_pending = true;
     break;
+  case MSG_CONFIG_GET_V1: {
+    char *json = config_describe_json();
+    send_json_reply(client_fd, json);
+    free(json);
+    break;
+  }
+  case MSG_CONFIG_SET_V1: {
+    char *payload = malloc((size_t)hdr->length + 1);
+    if (!payload) {
+      char *response =
+          config_json_error("out_of_memory", "Could not read settings");
+      send_json_reply(client_fd, response);
+      free(response);
+      break;
+    }
+    if (ipc_read_exact(client_fd, payload, hdr->length) != 0) {
+      free(payload);
+      return;
+    }
+    payload[hdr->length] = '\0';
+    char error[256] = {0};
+    char *response = NULL;
+    bool applied =
+        config_apply_json(payload, &response, error, sizeof(error));
+    free(payload);
+    if (!response)
+      response = config_json_error("internal_error", error);
+    send_json_reply(client_fd, response);
+    free(response);
+    if (applied)
+      g_config_broadcast_pending = true;
+    break;
+  }
   case MSG_IMPORT_JSON_V1: {
     char payload[IPC_MAX_PATH_LEN];
     if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
@@ -1692,6 +1744,11 @@ void ipc_server_poll(void) {
       dm_mutex_unlock(&g_client_mutex);
       i--;
     }
+  }
+
+  if (g_config_broadcast_pending) {
+    g_config_broadcast_pending = false;
+    ipc_broadcast_config_changed();
   }
 }
 
@@ -2557,6 +2614,47 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
     }
     ssize_t sent = send(g_client_fds[i], bytes, bytes_len, flags);
     if (sent != (ssize_t)bytes_len) {
+      LOG_DEBUG("IPC: removing slow or disconnected subscriber (fd=%d)",
+                g_client_fds[i]);
+      remove_client(i);
+      i--;
+    }
+  }
+  dm_mutex_unlock(&g_client_mutex);
+}
+
+void ipc_broadcast_config_changed(void) {
+  char *json = config_describe_json();
+  if (!json)
+    return;
+  size_t length = strlen(json);
+  if (length > IPC_MAX_FRAME_SIZE) {
+    free(json);
+    return;
+  }
+
+  unsigned char frame[sizeof(MsgHeader) + IPC_MAX_FRAME_SIZE];
+  MsgHeader hdr = {.length = (uint32_t)length,
+                   .type = MSG_CONFIG_CHANGED_V1};
+  memcpy(frame, &hdr, sizeof(hdr));
+  memcpy(frame + sizeof(hdr), json, length);
+  free(json);
+  size_t total = sizeof(hdr) + length;
+
+  int flags = 0;
+#if defined(MSG_NOSIGNAL)
+  flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+  flags |= MSG_DONTWAIT;
+#endif
+
+  dm_mutex_lock(&g_client_mutex);
+  for (int i = 0; i < g_client_count; i++) {
+    if (!g_client_subscribed[i])
+      continue;
+    ssize_t sent = send(g_client_fds[i], frame, total, flags);
+    if (sent != (ssize_t)total) {
       LOG_DEBUG("IPC: removing slow or disconnected subscriber (fd=%d)",
                 g_client_fds[i]);
       remove_client(i);

@@ -1,7 +1,13 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+//! Settings model shared by the settings dialog and the daemon config IPC.
+//!
+//! The daemon owns `config.toml`; this module never writes it. It converts the
+//! daemon's JSON view into editable fields and validates edits before sending
+//! them back with `MSG_CONFIG_SET_V1`.
+
+use std::fs;
 use std::path::PathBuf;
+
+use serde_json::{Value, json};
 
 use crate::model::default_download_folder;
 
@@ -23,10 +29,14 @@ pub struct UiSettings {
     pub proxy_mode: u8,
     pub proxy_url: String,
     pub proxy_username: String,
+    /// Never populated from the daemon; an empty value means "keep the stored
+    /// password". Typing a value replaces it.
     pub proxy_password: String,
+    /// Whether the daemon reports a stored proxy password.
+    pub has_stored_password: bool,
     pub theme: String,
     /// Numeric fields are kept as text so partially typed values survive a
-    /// repaint; [`UiSettings::save`] validates them.
+    /// repaint; [`UiSettings::to_request_config`] validates them.
     pub max_concurrent: String,
     pub max_connections: String,
     pub connect_timeout: String,
@@ -47,6 +57,7 @@ impl Default for UiSettings {
             proxy_url: String::new(),
             proxy_username: String::new(),
             proxy_password: String::new(),
+            has_stored_password: false,
             theme: "system".to_string(),
             max_concurrent: DEFAULT_MAX_CONCURRENT.to_string(),
             max_connections: DEFAULT_MAX_CONNECTIONS.to_string(),
@@ -62,23 +73,15 @@ impl Default for UiSettings {
 }
 
 impl UiSettings {
-    pub fn load() -> Self {
+    /// Build editable fields from the `config` object of a daemon reply.
+    pub fn from_config(config: &Value) -> Self {
         let mut settings = Self::default();
-        let Ok(text) = fs::read_to_string(config_path()) else {
-            return settings;
-        };
-        let Ok(config) = text.parse::<toml::Value>() else {
-            return settings;
-        };
-        let Some(table) = config.as_table() else {
-            return settings;
-        };
 
-        if let Some(downloads) = table.get("downloads").and_then(toml::Value::as_table) {
+        if let Some(downloads) = group(config, "downloads") {
             if let Some(directory) = downloads
                 .get("default_directory")
-                .and_then(toml::Value::as_str)
-                && validate_download_directory(directory).is_ok()
+                .and_then(Value::as_str)
+                .filter(|directory| !directory.is_empty())
             {
                 settings.default_directory = directory.to_string();
             }
@@ -96,13 +99,15 @@ impl UiSettings {
                 16,
                 &mut settings.max_connections,
             );
-            if let Some(agent) = downloads.get("user_agent").and_then(toml::Value::as_str)
-                && !agent.is_empty()
+            if let Some(agent) = downloads
+                .get("user_agent")
+                .and_then(Value::as_str)
+                .filter(|agent| !agent.is_empty())
             {
                 settings.user_agent = agent.to_string();
             }
         }
-        if let Some(retry) = table.get("retry").and_then(toml::Value::as_table) {
+        if let Some(retry) = group(config, "retry") {
             read_number(retry, "max_attempts", 0, 100, &mut settings.retry_attempts);
             read_number(
                 retry,
@@ -118,14 +123,14 @@ impl UiSettings {
                 86400,
                 &mut settings.retry_max_delay,
             );
-            // `config_init()` clamps the maximum delay up to the base delay.
+            // The daemon clamps the maximum delay up to the base delay.
             let base = settings.retry_base_delay.parse::<i64>().unwrap_or(1);
             let maximum = settings.retry_max_delay.parse::<i64>().unwrap_or(base);
             if maximum < base {
                 settings.retry_max_delay = base.to_string();
             }
         }
-        if let Some(throttle) = table.get("throttle").and_then(toml::Value::as_table) {
+        if let Some(throttle) = group(config, "throttle") {
             read_number(
                 throttle,
                 "max_speed_bytes_per_sec",
@@ -134,7 +139,7 @@ impl UiSettings {
                 &mut settings.max_speed,
             );
         }
-        if let Some(timeouts) = table.get("timeouts").and_then(toml::Value::as_table) {
+        if let Some(timeouts) = group(config, "timeouts") {
             read_number(
                 timeouts,
                 "connect_sec",
@@ -150,36 +155,81 @@ impl UiSettings {
                 &mut settings.transfer_timeout,
             );
         }
-        if let Some(ui) = table.get("ui").and_then(toml::Value::as_table) {
-            if let Some(monitor) = ui.get("clipboard_monitor").and_then(toml::Value::as_bool) {
+        if let Some(ui) = group(config, "ui") {
+            if let Some(monitor) = ui.get("clipboard_monitor").and_then(Value::as_bool) {
                 settings.clipboard_monitor = monitor;
             }
-            if let Some(theme) = ui.get("theme").and_then(toml::Value::as_str)
-                && ["system", "light", "dark"].contains(&theme)
+            if let Some(theme) = ui
+                .get("theme")
+                .and_then(Value::as_str)
+                .filter(|theme| ["system", "light", "dark"].contains(theme))
             {
                 settings.theme = theme.to_string();
             }
         }
-        if let Some(proxy) = table.get("proxy").and_then(toml::Value::as_table) {
-            if let Some(mode) = proxy.get("mode").and_then(toml::Value::as_integer)
+        if let Some(proxy) = group(config, "proxy") {
+            if let Some(mode) = proxy.get("mode").and_then(Value::as_u64)
                 && (0..=2).contains(&mode)
             {
                 settings.proxy_mode = mode as u8;
             }
-            if let Some(url) = proxy.get("url").and_then(toml::Value::as_str) {
+            if let Some(url) = proxy.get("url").and_then(Value::as_str) {
                 settings.proxy_url = url.to_string();
             }
-            if let Some(username) = proxy.get("username").and_then(toml::Value::as_str) {
+            if let Some(username) = proxy.get("username").and_then(Value::as_str) {
                 settings.proxy_username = username.to_string();
             }
-            if let Some(password) = proxy.get("password").and_then(toml::Value::as_str) {
-                settings.proxy_password = password.to_string();
-            }
+            settings.has_stored_password = proxy
+                .get("has_password")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         }
+
         settings
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// Validate the edited fields and return the JSON groups to send.
+    ///
+    /// Groups the dialog does not edit (post actions, security, locale) are
+    /// omitted; the daemon preserves their stored values.
+    pub fn to_request_config(&self) -> Result<Value, String> {
+        let values = self.validate()?;
+        let mut proxy = json!({
+            "mode": self.proxy_mode,
+            "url": self.proxy_url,
+            "username": self.proxy_username,
+        });
+        if !self.proxy_password.is_empty() {
+            proxy["password"] = json!(self.proxy_password);
+        }
+        Ok(json!({
+            "downloads": {
+                "default_directory": self.default_directory,
+                "max_concurrent": values.max_concurrent,
+                "max_connections_per_download": values.max_connections,
+                "user_agent": self.user_agent,
+            },
+            "retry": {
+                "max_attempts": values.retry_attempts,
+                "base_delay_sec": values.retry_base_delay,
+                "max_delay_sec": values.retry_max_delay,
+            },
+            "throttle": {
+                "max_speed_bytes_per_sec": values.max_speed,
+            },
+            "timeouts": {
+                "connect_sec": values.connect_timeout,
+                "transfer_sec": values.transfer_timeout,
+            },
+            "ui": {
+                "clipboard_monitor": self.clipboard_monitor,
+                "theme": self.theme,
+            },
+            "proxy": proxy,
+        }))
+    }
+
+    fn validate(&self) -> Result<ValidatedSettings, String> {
         if self.default_directory.trim().is_empty() {
             return Err("Choose a default download directory.".to_string());
         }
@@ -217,154 +267,73 @@ impl UiSettings {
         let max_speed = parse_range(&self.max_speed, 0, 1_000_000_000).ok_or_else(|| {
             "Global speed limit must be between 0 and 1000000000 bytes/sec.".to_string()
         })?;
-
-        let path = config_path();
-        let mut config = match fs::read_to_string(&path) {
-            Ok(text) => text
-                .parse::<toml::Value>()
-                .map_err(|error| format!("Could not parse config.toml: {error}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                toml::Value::Table(toml::Table::new())
-            }
-            Err(error) => return Err(format!("Could not read config.toml: {error}")),
-        };
-        let root = config
-            .as_table_mut()
-            .ok_or_else(|| "config.toml root must be a table.".to_string())?;
-
-        let downloads = root
-            .entry("downloads")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| "[downloads] must be a table.".to_string())?;
-        downloads.insert(
-            "default_directory".to_string(),
-            toml::Value::String(self.default_directory.clone()),
-        );
-        downloads.insert(
-            "max_concurrent".to_string(),
-            toml::Value::Integer(max_concurrent),
-        );
-        downloads.insert(
-            "max_connections_per_download".to_string(),
-            toml::Value::Integer(max_connections),
-        );
-        downloads.insert(
-            "user_agent".to_string(),
-            toml::Value::String(self.user_agent.clone()),
-        );
-
-        let retry = root
-            .entry("retry")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| "[retry] must be a table.".to_string())?;
-        retry.insert(
-            "max_attempts".to_string(),
-            toml::Value::Integer(retry_attempts),
-        );
-        retry.insert(
-            "base_delay_sec".to_string(),
-            toml::Value::Integer(retry_base_delay),
-        );
-        retry.insert(
-            "max_delay_sec".to_string(),
-            toml::Value::Integer(retry_max_delay),
-        );
-
-        let throttle = root
-            .entry("throttle")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| "[throttle] must be a table.".to_string())?;
-        throttle.insert(
-            "max_speed_bytes_per_sec".to_string(),
-            toml::Value::Integer(max_speed),
-        );
-
-        let timeouts = root
-            .entry("timeouts")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| "[timeouts] must be a table.".to_string())?;
-        timeouts.insert(
-            "connect_sec".to_string(),
-            toml::Value::Integer(connect_timeout),
-        );
-        timeouts.insert(
-            "transfer_sec".to_string(),
-            toml::Value::Integer(transfer_timeout),
-        );
-
-        let ui = root
-            .entry("ui")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| "[ui] must be a table.".to_string())?;
-        ui.insert(
-            "clipboard_monitor".to_string(),
-            toml::Value::Boolean(self.clipboard_monitor),
-        );
-        ui.insert("theme".to_string(), toml::Value::String(self.theme.clone()));
-
-        let proxy = root
-            .entry("proxy")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| "[proxy] must be a table.".to_string())?;
-        proxy.insert(
-            "mode".to_string(),
-            toml::Value::Integer(self.proxy_mode.into()),
-        );
-        proxy.insert(
-            "url".to_string(),
-            toml::Value::String(self.proxy_url.clone()),
-        );
-        proxy.insert(
-            "username".to_string(),
-            toml::Value::String(self.proxy_username.clone()),
-        );
-        proxy.insert(
-            "password".to_string(),
-            toml::Value::String(self.proxy_password.clone()),
-        );
-
-        let serialized = toml::to_string(&config)
-            .map_err(|error| format!("Could not serialize config.toml: {error}"))?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| "Config path has no parent directory.".to_string())?;
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not create config directory: {error}"))?;
-        let temporary = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| format!("Could not create temporary config: {error}"))?;
-        let result = file
-            .write_all(serialized.as_bytes())
-            .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&temporary, &path));
-        if let Err(error) = result {
-            let _ = fs::remove_file(&temporary);
-            return Err(format!("Could not save config.toml: {error}"));
-        }
-        Ok(())
+        Ok(ValidatedSettings {
+            max_concurrent,
+            max_connections,
+            connect_timeout,
+            transfer_timeout,
+            retry_attempts,
+            retry_base_delay,
+            retry_max_delay,
+            max_speed,
+        })
     }
 }
 
+struct ValidatedSettings {
+    max_concurrent: i64,
+    max_connections: i64,
+    connect_timeout: i64,
+    transfer_timeout: i64,
+    retry_attempts: i64,
+    retry_base_delay: i64,
+    retry_max_delay: i64,
+    max_speed: i64,
+}
+
+/// Parse a config reply (`{"ok":true,"version":N,"config":{...}}`) into the
+/// editable settings plus the version used for optimistic concurrency.
+pub fn parse_config_response(response: &Value) -> Result<(u64, UiSettings), String> {
+    let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if !ok {
+        return Err(response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("The daemon rejected the settings.")
+            .to_string());
+    }
+    let version = response
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "The daemon reply has no settings version.".to_string())?;
+    let config = response
+        .get("config")
+        .ok_or_else(|| "The daemon reply has no settings object.".to_string())?;
+    Ok((version, UiSettings::from_config(config)))
+}
+
+/// Build the `MSG_CONFIG_SET_V1` request for an edited settings snapshot.
+pub fn config_request(base_version: u64, config: Value) -> Value {
+    json!({
+        "base_version": base_version,
+        "config": config,
+    })
+}
+
+fn group<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|group| group.is_object())
+}
+
 /// Read an integer within `min..=max`, replacing `out` only when valid.
-fn read_number(table: &toml::Table, key: &str, min: i64, max: i64, out: &mut String) {
-    if let Some(value) = table.get(key).and_then(toml::Value::as_integer)
+fn read_number(table: &Value, key: &str, min: i64, max: i64, out: &mut String) {
+    if let Some(value) = table.get(key).and_then(Value::as_i64)
         && (min..=max).contains(&value)
     {
         *out = value.to_string();
     }
 }
 
-/// `strtol`-style whole number parsing for the settings text fields.
+/// Whole-number parsing for the settings text fields.
 fn parse_range(text: &str, min: i64, max: i64) -> Option<i64> {
     let trimmed = text.trim_start();
     if trimmed.is_empty() {
@@ -372,13 +341,6 @@ fn parse_range(text: &str, min: i64, max: i64) -> Option<i64> {
     }
     let value = trimmed.parse::<i64>().ok()?;
     (min..=max).contains(&value).then_some(value)
-}
-
-fn config_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".local/share/cdm/config.toml")
 }
 
 fn validate_download_directory(directory: &str) -> Result<(), String> {
@@ -420,11 +382,7 @@ fn valid_proxy_url(url: &str) -> bool {
     let Some(host) = remainder.split(['/', '?', '#']).next() else {
         return false;
     };
-    !host.is_empty()
-        && !host.starts_with(':')
-        && !host.chars().any(|character| {
-            character.is_ascii_whitespace() || character.is_ascii_control() || character == '@'
-        })
+    !host.is_empty() && !host.starts_with(':')
 }
 
 #[cfg(test)]
@@ -437,5 +395,74 @@ mod tests {
         assert!(valid_proxy_url("socks5://127.0.0.1:1080"));
         assert!(!valid_proxy_url("localhost:8080"));
         assert!(!valid_proxy_url("http:///path"));
+    }
+
+    #[test]
+    fn config_reply_populates_fields_and_version() {
+        let response = json!({
+            "ok": true,
+            "version": 12,
+            "config": {
+                "downloads": {
+                    "default_directory": "/tmp",
+                    "max_concurrent": 6,
+                    "max_connections_per_download": 4,
+                    "user_agent": "test/1"
+                },
+                "retry": {"max_attempts": 7, "base_delay_sec": 3, "max_delay_sec": 30},
+                "throttle": {"max_speed_bytes_per_sec": 2048},
+                "timeouts": {"connect_sec": 20, "transfer_sec": 90},
+                "ui": {"clipboard_monitor": true, "theme": "dark"},
+                "proxy": {"mode": 1, "url": "http://proxy:8080", "username": "u", "has_password": true}
+            }
+        });
+        let (version, settings) = parse_config_response(&response).unwrap();
+        assert_eq!(version, 12);
+        assert_eq!(settings.default_directory, "/tmp");
+        assert_eq!(settings.max_concurrent, "6");
+        assert_eq!(settings.max_connections, "4");
+        assert_eq!(settings.user_agent, "test/1");
+        assert_eq!(settings.retry_attempts, "7");
+        assert_eq!(settings.max_speed, "2048");
+        assert_eq!(settings.connect_timeout, "20");
+        assert!(settings.clipboard_monitor);
+        assert_eq!(settings.theme, "dark");
+        assert_eq!(settings.proxy_mode, 1);
+        assert!(settings.has_stored_password);
+        assert!(settings.proxy_password.is_empty());
+    }
+
+    #[test]
+    fn config_reply_error_is_reported() {
+        let response = json!({"ok": false, "version": 3, "error": "nope"});
+        assert_eq!(parse_config_response(&response).unwrap_err(), "nope");
+    }
+
+    #[test]
+    fn request_omits_password_when_field_is_empty() {
+        let mut settings = UiSettings::default();
+        settings.default_directory = "/tmp".to_string();
+        // /tmp is outside HOME on most systems; use HOME instead.
+        settings.default_directory = std::env::var("HOME").unwrap();
+        let config = settings.to_request_config().unwrap();
+        assert!(config["proxy"].get("password").is_none());
+        assert!(config.get("post_actions").is_none());
+    }
+
+    #[test]
+    fn request_includes_new_password() {
+        let mut settings = UiSettings::default();
+        settings.default_directory = std::env::var("HOME").unwrap();
+        settings.proxy_password = "secret".to_string();
+        let config = settings.to_request_config().unwrap();
+        assert_eq!(config["proxy"]["password"], "secret");
+    }
+
+    #[test]
+    fn request_rejects_out_of_range_numbers() {
+        let mut settings = UiSettings::default();
+        settings.default_directory = std::env::var("HOME").unwrap();
+        settings.max_concurrent = "0".to_string();
+        assert!(settings.to_request_config().is_err());
     }
 }

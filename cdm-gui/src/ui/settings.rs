@@ -1,5 +1,4 @@
 use crate::config::UiSettings;
-use crate::ipc::IpcResult;
 use crate::theme::ThemePalette;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Stateful, Window, div,
@@ -84,11 +83,27 @@ impl SettingsField {
 
 impl RootView {
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live {
-            self.settings = UiSettings::load();
-        }
         self.settings_open = true;
         self.settings_message = None;
+        if self.live {
+            if let Some(daemon) = self.daemon.as_mut() {
+                match daemon.config_get() {
+                    Ok(response) => match crate::config::parse_config_response(&response) {
+                        Ok((version, settings)) => {
+                            self.settings = settings;
+                            self.config_version = version;
+                        }
+                        Err(error) => self.settings_message = Some(error),
+                    },
+                    Err(error) => {
+                        self.settings_message = Some(format!("Could not load settings: {error}"));
+                    }
+                }
+            } else {
+                self.settings_message =
+                    Some("The daemon is not connected; showing last loaded settings.".to_string());
+            }
+        }
         let directory = self.settings.default_directory.clone();
         self.begin_text_edit(TextTarget::SettingsDirectory, &directory);
         window.focus(&self.dialog_focus.settings_directory, cx);
@@ -128,39 +143,42 @@ impl RootView {
     }
 
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.settings.save() {
-            self.settings_message = Some(error);
+        let config = match self.settings.to_request_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.settings_message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+
+        let Some(daemon) = self.daemon.as_mut() else {
+            self.settings_message = Some(
+                "The daemon is not connected; settings were not saved. Try again when it reconnects."
+                    .to_string(),
+            );
             cx.notify();
             return;
-        }
-
-        let reload = self.daemon.as_mut().map(|daemon| daemon.reload_config());
-        self.model.default_folder = self.settings.default_directory.clone();
-        // `draw_settings()` adopts the saved directory for the next Add and
-        // clears the explicit-folder flag.
-        let add = &mut self.model.downloads.dialogs.add;
-        add.folder = self.settings.default_directory.clone();
-        add.folder_explicit = false;
-        match reload {
-            Some(Ok(IpcResult::Ok)) => {
-                self.settings_open = false;
-                self.settings_message = None;
-            }
-            Some(Ok(result)) => {
-                self.settings_message = Some(format!(
-                    "Saved, but the daemon did not apply the settings ({result})."
-                ));
-            }
-            Some(Err(error)) => {
-                self.settings_message = Some(format!(
-                    "Saved, but could not reload settings in the daemon: {error}"
-                ));
-            }
-            None => {
-                self.settings_message = Some(
-                    "Saved, but the daemon is not connected; settings will apply when it starts."
-                        .to_string(),
-                );
+        };
+        let request = crate::config::config_request(self.config_version, config);
+        match daemon.config_set(&request) {
+            Ok(response) => match crate::config::parse_config_response(&response) {
+                Ok((version, settings)) => {
+                    self.config_version = version;
+                    self.settings = settings;
+                    self.model.default_folder = self.settings.default_directory.clone();
+                    // `draw_settings()` adopts the saved directory for the
+                    // next Add and clears the explicit-folder flag.
+                    let add = &mut self.model.downloads.dialogs.add;
+                    add.folder = self.settings.default_directory.clone();
+                    add.folder_explicit = false;
+                    self.settings_open = false;
+                    self.settings_message = None;
+                }
+                Err(error) => self.settings_message = Some(error),
+            },
+            Err(error) => {
+                self.settings_message = Some(format!("Could not save settings: {error}"));
             }
         }
         cx.notify();
@@ -358,7 +376,15 @@ pub(super) fn dialog(
             cx,
         ))
         .child(caption(
-            "Settings are saved to ~/.local/share/cdm/config.toml and reloaded by the daemon.",
+            if settings.has_stored_password {
+                "A password is stored. Leave this field empty to keep it."
+            } else {
+                "Stored by the daemon; only sent when you type a new value."
+            },
+            palette,
+        ))
+        .child(caption(
+            "Saving asks the daemon to validate, write config.toml atomically, and apply it.",
             palette,
         ));
 
