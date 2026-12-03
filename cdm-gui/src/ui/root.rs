@@ -1,0 +1,470 @@
+use std::time::{Duration, Instant};
+
+use crate::daemon::{DaemonClient, DaemonEvent, REFRESH_INTERVAL};
+use crate::ipc::LIST_PAGE_MAX;
+use crate::model::{AppModel, Category, DownloadRow, Status, default_download_folder};
+use gpui::{Context, FocusHandle, PathPromptOptions, Render, Window, div, prelude::*, px};
+
+use super::editing::{EditState, TextTarget};
+use super::menu::{self, RowMenu};
+use super::{FONT_FAMILY, color, colors, dialogs, settings, sidebar, table, toolbar};
+
+/// Fast poll cadence for listener events; snapshots refresh less often.
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Root view: owns the app model, daemon client, search focus, and modal state.
+pub struct RootView {
+    pub(crate) model: AppModel,
+    pub(crate) daemon: Option<DaemonClient>,
+    pub(crate) search_focus: FocusHandle,
+    pub(crate) dialog_focus: dialogs::DialogFocus,
+    pub(crate) dialog_error: Option<String>,
+    pub(crate) settings: crate::config::UiSettings,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_message: Option<String>,
+    pub(crate) browser_confirm: Option<dialogs::BrowserConfirmState>,
+    /// Caret/selection for the field that currently has keyboard focus.
+    pub(crate) edit_state: EditState,
+    /// The open row context menu, if any.
+    pub(crate) menu: Option<RowMenu>,
+    /// Download targeted by the delete-file confirmation.
+    pub(crate) delete_confirm_id: Option<u32>,
+    /// Persisted request options for the open details dialog, when fetched.
+    pub(crate) details: Option<crate::ipc::DownloadDetails>,
+    /// Whether this process should talk to a real daemon. Tests run from a
+    /// mock model so they never touch the socket.
+    pub(crate) live: bool,
+}
+
+impl RootView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let live = !cfg!(test);
+        let settings = if live {
+            crate::config::UiSettings::load()
+        } else {
+            crate::config::UiSettings::default()
+        };
+        let (mut model, daemon) = if live {
+            connect_live()
+        } else {
+            (AppModel::mock(), None)
+        };
+        model.default_folder = settings.default_directory.clone();
+        let view = Self {
+            model,
+            daemon,
+            search_focus: cx.focus_handle(),
+            dialog_focus: dialogs::DialogFocus::new(cx),
+            dialog_error: None,
+            settings,
+            settings_open: false,
+            settings_message: None,
+            browser_confirm: None,
+            edit_state: EditState::default(),
+            menu: None,
+            delete_confirm_id: None,
+            details: None,
+            live,
+        };
+        if view.live {
+            view.start_sync(cx);
+        }
+        view
+    }
+
+    /// Poll the listener and refresh the snapshot on the daemon's 2 s cadence.
+    /// Also retries the command connection while it is down, so a GUI started
+    /// before the daemon recovers without a restart.
+    fn start_sync(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut last_refresh = Instant::now();
+            loop {
+                cx.background_executor().timer(EVENT_POLL_INTERVAL).await;
+                let scheduled = last_refresh.elapsed() >= REFRESH_INTERVAL;
+                if scheduled {
+                    last_refresh = Instant::now();
+                }
+                let result = this.update(cx, |this, cx| {
+                    if scheduled && this.daemon.is_none() {
+                        this.try_connect();
+                    }
+                    let (repaint, refresh) = this.pump_events();
+                    if scheduled || refresh {
+                        this.refresh_snapshot();
+                    }
+                    if scheduled || repaint || refresh {
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reconnect the command socket after a failed startup. Startup already
+    /// attempted to spawn a daemon; retrying that here would launch a new
+    /// process every poll interval if the daemon cannot start.
+    fn try_connect(&mut self) {
+        let Ok(mut daemon) = DaemonClient::connect() else {
+            return;
+        };
+        self.model.default_folder = self.settings.default_directory.clone();
+        if let Ok(page) = daemon.page(0, LIST_PAGE_MAX) {
+            let rows = page
+                .rows
+                .iter()
+                .map(|record| DownloadRow::from_record(record, record.category_id))
+                .collect::<Vec<_>>();
+            self.model.downloads.apply_snapshot(rows);
+        }
+        if let Ok(records) = daemon.categories() {
+            let categories = records
+                .iter()
+                .map(Category::from_record)
+                .collect::<Vec<_>>();
+            self.model.downloads.apply_categories(categories);
+        }
+        self.model.downloads.sync_selection();
+        self.model.connected = true;
+        self.daemon = Some(daemon);
+    }
+
+    /// Apply queued listener events. Returns `(repaint, refresh)`: whether the
+    /// view changed, and whether the snapshot must be reloaded from the daemon.
+    fn pump_events(&mut self) -> (bool, bool) {
+        let mut events = Vec::new();
+        if let Some(daemon) = self.daemon.as_ref() {
+            while let Some(event) = daemon.try_recv() {
+                events.push(event);
+            }
+        }
+
+        let mut repaint = false;
+        let mut refresh = false;
+        for event in events {
+            repaint = true;
+            match event {
+                DaemonEvent::Connected => {
+                    self.model.connected = true;
+                    refresh = true;
+                }
+                DaemonEvent::Disconnected => self.model.connected = false,
+                DaemonEvent::Status {
+                    id,
+                    status,
+                    progress,
+                } => {
+                    self.model
+                        .downloads
+                        .apply_status_update(id, status.as_deref(), progress);
+                    refresh |= id == 0;
+                }
+                DaemonEvent::Progress(progress) => {
+                    self.model.downloads.apply_progress_v2(&progress);
+                }
+                DaemonEvent::HistoryChanged => refresh = true,
+                DaemonEvent::Removed(id) => {
+                    self.model.downloads.remove_row(id);
+                    if self.menu.is_some_and(|menu| menu.row_id == id) {
+                        self.menu = None;
+                    }
+                }
+                DaemonEvent::CategoriesChanged => {
+                    self.refresh_categories();
+                    refresh = true;
+                }
+                // Queue management is not part of the GPUI client yet; the Add
+                // dialog therefore always targets the daemon's default queue.
+                DaemonEvent::QueuesChanged => {}
+            }
+        }
+        self.model.downloads.sync_selection();
+        (repaint, refresh)
+    }
+
+    /// Replace the download list with a fresh daemon snapshot.
+    fn refresh_snapshot(&mut self) {
+        let result = self
+            .daemon
+            .as_mut()
+            .map(|daemon| daemon.page(0, LIST_PAGE_MAX));
+        match result {
+            Some(Ok(page)) => {
+                let rows = page
+                    .rows
+                    .iter()
+                    .map(|record| DownloadRow::from_record(record, record.category_id))
+                    .collect::<Vec<_>>();
+                self.model.downloads.apply_snapshot(rows);
+                self.model.downloads.sync_selection();
+                self.model.connected = true;
+                if self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| self.model.downloads.row(menu.row_id).is_none())
+                {
+                    self.menu = None;
+                }
+            }
+            Some(Err(_)) => self.model.connected = false,
+            None => {}
+        }
+    }
+
+    /// Reload the category table after `CATS_CHANGED`.
+    fn refresh_categories(&mut self) {
+        let result = self.daemon.as_mut().map(|daemon| daemon.categories());
+        if let Some(Ok(records)) = result {
+            let categories = records
+                .iter()
+                .map(Category::from_record)
+                .collect::<Vec<_>>();
+            self.model.downloads.apply_categories(categories);
+        }
+    }
+
+    /// Pause through the daemon; with no daemon (preview/tests) update the row
+    /// locally so the mock UI stays interactive.
+    pub(crate) fn pause_download(&mut self, id: u32) {
+        if command_applies(self.daemon.as_mut().map(|daemon| daemon.pause(id))) {
+            self.model.downloads.apply_optimistic(id, Status::Paused);
+        }
+        self.model.downloads.sync_selection();
+    }
+
+    /// Resume through the daemon.
+    pub(crate) fn resume_download(&mut self, id: u32) {
+        if command_applies(self.daemon.as_mut().map(|daemon| daemon.resume(id))) {
+            self.model.downloads.apply_optimistic(id, Status::Active);
+        }
+        self.model.downloads.sync_selection();
+    }
+
+    /// Cancel through the daemon.
+    pub(crate) fn cancel_download(&mut self, id: u32) {
+        if command_applies(self.daemon.as_mut().map(|daemon| daemon.cancel(id))) {
+            self.model.downloads.apply_optimistic(id, Status::Canceled);
+        }
+        self.model.downloads.sync_selection();
+    }
+
+    /// Fetch the request options the details dialog shows. Missing daemon or a
+    /// failed request simply leaves the row-only view in place.
+    pub(crate) fn load_details(&mut self, id: u32) {
+        self.details = self
+            .daemon
+            .as_mut()
+            .and_then(|daemon| daemon.details(id).ok().flatten());
+    }
+
+    /// Closes whatever overlay is on top: a modal first, then the row menu.
+    /// Mirrors the C UI, which closes every modal on Escape.
+    pub(crate) fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_message = None;
+            cx.notify();
+            return;
+        }
+        if self.browser_confirm.is_some() {
+            self.close_browser_confirm(cx);
+            return;
+        }
+        if self.model.downloads.dialogs.active.is_some() {
+            self.model.downloads.dialogs.close();
+            self.model.downloads.dialogs.details_id = None;
+            self.delete_confirm_id = None;
+            self.details = None;
+            self.dialog_error = None;
+            cx.notify();
+            return;
+        }
+        if self.menu.is_some() {
+            self.close_row_menu(cx);
+        }
+    }
+
+    /// Open the platform folder picker and hand the chosen path to `on_pick`.
+    fn pick_folder(
+        &mut self,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Self, String) + 'static,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        let view = cx.entity();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = receiver.await else {
+                    return;
+                };
+                let Some(path) = paths
+                    .into_iter()
+                    .next()
+                    .and_then(|path| path.to_str().map(str::to_string))
+                else {
+                    return;
+                };
+                view.update(cx, |this, cx| {
+                    on_pick(this, path);
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+
+    /// Pick the Add-download destination folder.
+    pub(crate) fn pick_add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder("Choose download folder", window, cx, |this, path| {
+            let add = &mut this.model.downloads.dialogs.add;
+            add.folder = path.clone();
+            add.folder_explicit = true;
+            this.begin_text_edit(TextTarget::AddFolder, &path);
+        });
+    }
+
+    /// Pick the default download directory in Settings.
+    pub(crate) fn pick_settings_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(
+            "Choose default download directory",
+            window,
+            cx,
+            |this, path| {
+                this.settings.default_directory = path.clone();
+                this.begin_text_edit(TextTarget::SettingsDirectory, &path);
+            },
+        );
+    }
+}
+
+/// A command "applies" when the daemon accepted it, or when there is no daemon
+/// and the optimistic preview should stand in for it.
+pub(super) fn command_applies(result: Option<crate::ipc::Result<crate::ipc::IpcResult>>) -> bool {
+    match result {
+        Some(Ok(result)) => result.is_ok(),
+        Some(Err(_)) => false,
+        None => true,
+    }
+}
+
+/// Build the initial model from the live daemon. When no daemon answers the
+/// model is empty and marked disconnected; the sync loop retries the socket.
+fn connect_live() -> (AppModel, Option<DaemonClient>) {
+    let mut app = AppModel {
+        default_folder: default_download_folder(),
+        ..AppModel::default()
+    };
+    match DaemonClient::connect_or_start() {
+        Ok(mut daemon) => {
+            if let Ok(page) = daemon.page(0, LIST_PAGE_MAX) {
+                let rows = page
+                    .rows
+                    .iter()
+                    .map(|record| DownloadRow::from_record(record, record.category_id))
+                    .collect::<Vec<_>>();
+                app.downloads.apply_snapshot(rows);
+            }
+            if let Ok(records) = daemon.categories() {
+                let categories = records
+                    .iter()
+                    .map(Category::from_record)
+                    .collect::<Vec<_>>();
+                app.downloads.apply_categories(categories);
+            }
+            app.connected = true;
+            (app, Some(daemon))
+        }
+        Err(_) => {
+            app.connected = false;
+            (app, None)
+        }
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = colors();
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color(palette.bg))
+            .text_color(color(palette.text))
+            .font_family(FONT_FAMILY)
+            .text_size(px(13.))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss_overlay(cx);
+                }
+            }))
+            .child(toolbar::topbar(
+                &self.model,
+                &self.search_focus,
+                &self.edit_state,
+                window,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(sidebar::sidebar(&self.model, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(toolbar::actionbar(&self.model, cx))
+                            .child(table::table(&self.model, cx)),
+                    ),
+            )
+            .children(dialogs::add_download_dialog(
+                &self.model,
+                &self.dialog_focus,
+                &self.edit_state,
+                self.dialog_error.as_deref(),
+                window,
+                cx,
+            ))
+            .children(dialogs::browser_confirm_dialog(
+                self.browser_confirm.as_ref(),
+                &self.dialog_focus,
+                &self.edit_state,
+                window,
+                cx,
+            ))
+            .children(dialogs::details_dialog(
+                &self.model,
+                self.details.as_ref(),
+                &self.dialog_focus,
+                cx,
+            ))
+            .children(dialogs::delete_confirm_dialog(
+                &self.model,
+                &self.dialog_focus,
+                cx,
+            ))
+            .children(settings::dialog(
+                &self.settings,
+                self.settings_open,
+                self.settings_message.as_deref(),
+                &self.dialog_focus,
+                &self.edit_state,
+                window,
+                cx,
+            ))
+            .children(menu::row_menu(&self.model, self.menu.as_ref(), window, cx))
+    }
+}

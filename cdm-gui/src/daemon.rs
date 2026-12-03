@@ -1,0 +1,557 @@
+//! Live daemon connection: a command socket plus a reconnecting listener.
+//!
+//! This mirrors the C GUI client in `src/gui/gui_client.c`: one connection is
+//! used synchronously for commands, and a second, subscribed connection runs
+//! on a background thread and forwards [`DaemonEvent`]s to the UI. The module
+//! is pure Rust with no GPUI types so it can be exercised in unit tests.
+//!
+//! The listener reconnects every [`RECONNECT_DELAY`] after a transport
+//! failure, emitting [`DaemonEvent::Disconnected`] once and then
+//! [`DaemonEvent::Connected`] when a new subscription succeeds.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+use crate::ipc::{
+    self, AddOptions, AddOutcome, CategoryRecord, EventProgressV2, EventRead, IpcClient, IpcEvent,
+    IpcResult, Page,
+};
+use crate::model::ProgressV2;
+
+/// How often the UI refreshes its snapshot even without an event.
+pub const REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
+
+/// Delay before retrying the listener connection.
+pub const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
+
+const HISTORY_CHANGED: &str = "HISTORY_CHANGED";
+const REMOVED: &str = "REMOVED";
+const CATS_CHANGED: &str = "CATS_CHANGED";
+const QUEUES_CHANGED: &str = "QUEUES_CHANGED";
+
+/// One update produced by the background listener.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DaemonEvent {
+    /// The listener (re)subscribed successfully.
+    Connected,
+    /// The listener lost its connection and will retry.
+    Disconnected,
+    /// v1 status event, or a v2 event whose row could not be classified.
+    Status {
+        id: u32,
+        status: Option<String>,
+        progress: f32,
+    },
+    /// A normal v2 progress event.
+    Progress(ProgressV2),
+    /// The database changed; refresh the download snapshot.
+    HistoryChanged,
+    /// A download was removed; drop its row.
+    Removed(u32),
+    /// The category table changed; reload it.
+    CategoriesChanged,
+    /// The queue table changed; reload it.
+    QueuesChanged,
+}
+
+impl From<EventProgressV2> for ProgressV2 {
+    fn from(event: EventProgressV2) -> Self {
+        Self {
+            download_id: event.download_id,
+            bytes_received: event.bytes_received,
+            total_bytes: event.total_bytes,
+            speed_bps: event.speed_bps,
+            eta_seconds: event.eta_seconds,
+            progress: event.progress,
+            status: event.status,
+            error: event.error,
+        }
+    }
+}
+
+/// Map a v1 status frame onto a semantic event.
+pub fn classify_status(id: u32, status: Option<String>, progress: f32) -> DaemonEvent {
+    match status.as_deref() {
+        Some(HISTORY_CHANGED) => DaemonEvent::HistoryChanged,
+        Some(REMOVED) => DaemonEvent::Removed(id),
+        Some(CATS_CHANGED) => DaemonEvent::CategoriesChanged,
+        Some(QUEUES_CHANGED) => DaemonEvent::QueuesChanged,
+        _ => DaemonEvent::Status {
+            id,
+            status,
+            progress,
+        },
+    }
+}
+
+/// Map a v2 progress frame onto a semantic event.
+pub fn classify_progress(progress: EventProgressV2) -> DaemonEvent {
+    match progress.status.as_str() {
+        HISTORY_CHANGED => DaemonEvent::HistoryChanged,
+        REMOVED => DaemonEvent::Removed(progress.download_id),
+        CATS_CHANGED => DaemonEvent::CategoriesChanged,
+        QUEUES_CHANGED => DaemonEvent::QueuesChanged,
+        _ => DaemonEvent::Progress(progress.into()),
+    }
+}
+
+/// A command connection plus the event stream from its listener.
+pub struct DaemonClient {
+    command: IpcClient,
+    events: Receiver<DaemonEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl DaemonClient {
+    /// Connect to the daemon, starting the sibling or PATH `cdm` binary when
+    /// this frontend was launched directly and the daemon is not yet running.
+    pub fn connect_or_start() -> Result<Self, ipc::IpcError> {
+        if let Ok(client) = Self::connect() {
+            return Ok(client);
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(binary) = std::env::var_os("CDM_BINARY") {
+            candidates.push(PathBuf::from(binary));
+        }
+        if let Ok(executable) = std::env::current_exe()
+            && let Some(parent) = executable.parent()
+        {
+            candidates.push(parent.join("cdm"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("cdm"));
+            candidates.push(cwd.join("build/cdm"));
+        }
+        candidates.push(PathBuf::from("cdm"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for candidate in candidates {
+            let mut command = Command::new(candidate);
+            command
+                .arg("daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if command.spawn().is_err() {
+                continue;
+            }
+
+            while Instant::now() < deadline {
+                if let Ok(client) = Self::connect() {
+                    return Ok(client);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            break;
+        }
+        Self::connect()
+    }
+
+    /// Connect the command socket and start the listener thread.
+    pub fn connect() -> Result<Self, ipc::IpcError> {
+        let command = IpcClient::connect()?;
+        let (tx, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        thread::Builder::new()
+            .name("cdm-gui-ipc".to_string())
+            .spawn(move || listener_loop(tx, thread_stop))
+            .map_err(ipc::IpcError::Io)?;
+        Ok(Self {
+            command,
+            events,
+            stop,
+        })
+    }
+
+    /// Non-blocking drain of pending listener events.
+    pub fn try_recv(&self) -> Option<DaemonEvent> {
+        self.events.try_recv().ok()
+    }
+
+    /// Fetch one page including sizes and category IDs.
+    pub fn page(&mut self, offset: u32, limit: u32) -> ipc::Result<Page> {
+        self.retry(|client| client.list_page_with_category(offset, limit))
+    }
+
+    /// Fetch the category table (protocol v7+).
+    pub fn categories(&mut self) -> ipc::Result<Vec<CategoryRecord>> {
+        self.retry(IpcClient::categories)
+    }
+
+    /// Queue a download. Unlike reads, an add is not retried: a lost reply
+    /// could otherwise enqueue the same URL twice. The next command reconnects.
+    pub fn add_download(
+        &mut self,
+        url: &str,
+        dest_path: &str,
+        options: &AddOptions,
+        auto_filename: bool,
+    ) -> ipc::Result<AddOutcome> {
+        match self
+            .command
+            .add_download(url, dest_path, options, auto_filename)
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                if matches!(error, ipc::IpcError::Io(_) | ipc::IpcError::Protocol(_)) {
+                    let _ = self.command.reconnect();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn reload_config(&mut self) -> ipc::Result<IpcResult> {
+        self.retry(IpcClient::reload_config)
+    }
+
+    pub fn pause(&mut self, id: u32) -> ipc::Result<IpcResult> {
+        self.retry(|client| client.pause(id))
+    }
+
+    pub fn resume(&mut self, id: u32) -> ipc::Result<IpcResult> {
+        self.retry(|client| client.resume(id))
+    }
+
+    pub fn cancel(&mut self, id: u32) -> ipc::Result<IpcResult> {
+        self.retry(|client| client.cancel(id))
+    }
+
+    pub fn remove(&mut self, id: u32, delete_file: bool) -> ipc::Result<IpcResult> {
+        self.retry(|client| client.remove_download(id, delete_file))
+    }
+
+    /// Re-probe the source URL; the daemon's equivalent of "redownload".
+    pub fn refresh_url(&mut self, id: u32) -> ipc::Result<IpcResult> {
+        self.retry(|client| client.refresh_url(id))
+    }
+
+    /// Fetch the persisted request options for the details dialog.
+    pub fn details(&mut self, id: u32) -> ipc::Result<Option<ipc::DownloadDetails>> {
+        self.retry(|client| client.get_details(id))
+    }
+
+    /// Run a command, reconnecting once if the socket desynchronized.
+    fn retry<T>(&mut self, mut op: impl FnMut(&mut IpcClient) -> ipc::Result<T>) -> ipc::Result<T> {
+        match op(&mut self.command) {
+            Ok(value) => Ok(value),
+            Err(ipc::IpcError::Io(_) | ipc::IpcError::Protocol(_)) => {
+                self.command.reconnect()?;
+                op(&mut self.command)
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+impl Drop for DaemonClient {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
+    let mut was_connected = false;
+    while !stop.load(Ordering::Relaxed) {
+        let mut client = match IpcClient::connect_listener() {
+            Ok(client) => client,
+            Err(_) => {
+                if was_connected && tx.send(DaemonEvent::Disconnected).is_err() {
+                    return;
+                }
+                was_connected = false;
+                thread::sleep(RECONNECT_DELAY);
+                continue;
+            }
+        };
+
+        if client.subscribe().is_err() {
+            if was_connected && tx.send(DaemonEvent::Disconnected).is_err() {
+                return;
+            }
+            was_connected = false;
+            thread::sleep(RECONNECT_DELAY);
+            continue;
+        }
+
+        if !was_connected {
+            if tx.send(DaemonEvent::Connected).is_err() {
+                return;
+            }
+            was_connected = true;
+        }
+
+        let v2 = client.version() >= 2;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match client.next_event() {
+                Ok(EventRead::Event(IpcEvent::ProgressV2(progress))) => {
+                    if tx.send(classify_progress(progress)).is_err() {
+                        return;
+                    }
+                }
+                Ok(EventRead::Event(IpcEvent::Status(status))) => {
+                    // A v2 daemon sends a v1 fallback right after each v2
+                    // frame; ignore it so metrics are not cleared.
+                    if v2 {
+                        continue;
+                    }
+                    let event = classify_status(status.id, status.status, status.progress);
+                    if tx.send(event).is_err() {
+                        return;
+                    }
+                }
+                Ok(EventRead::Ignored) => {}
+                Err(_) => break,
+            }
+        }
+
+        if was_connected && tx.send(DaemonEvent::Disconnected).is_err() {
+            return;
+        }
+        was_connected = false;
+        thread::sleep(RECONNECT_DELAY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_statuses_become_semantic_events() {
+        assert_eq!(
+            classify_status(0, Some(HISTORY_CHANGED.to_string()), 0.0),
+            DaemonEvent::HistoryChanged
+        );
+        assert_eq!(
+            classify_status(0, Some(CATS_CHANGED.to_string()), 0.0),
+            DaemonEvent::CategoriesChanged
+        );
+        assert_eq!(
+            classify_status(0, Some(QUEUES_CHANGED.to_string()), 0.0),
+            DaemonEvent::QueuesChanged
+        );
+        assert_eq!(
+            classify_status(42, Some(REMOVED.to_string()), 0.0),
+            DaemonEvent::Removed(42)
+        );
+    }
+
+    #[test]
+    fn ordinary_statuses_stay_row_updates() {
+        assert_eq!(
+            classify_status(7, Some("PAUSED".to_string()), 0.25),
+            DaemonEvent::Status {
+                id: 7,
+                status: Some("PAUSED".to_string()),
+                progress: 0.25
+            }
+        );
+        assert_eq!(
+            classify_status(7, None, 0.5),
+            DaemonEvent::Status {
+                id: 7,
+                status: None,
+                progress: 0.5
+            }
+        );
+    }
+
+    /// Manual smoke test against a running daemon. Run with
+    /// `CDM_LIVE_TEST=1 cargo test -- --ignored live_daemon_smoke`.
+    #[test]
+    #[ignore = "requires a live cdm daemon"]
+    fn live_daemon_smoke() {
+        if std::env::var_os("CDM_LIVE_TEST").is_none() {
+            return;
+        }
+        let mut daemon = DaemonClient::connect().expect("connect to live daemon");
+        let page = daemon.page(0, ipc::LIST_PAGE_MAX).expect("fetch live page");
+        let categories = daemon.categories().expect("fetch live categories");
+        eprintln!(
+            "live daemon: {} rows (total {}), {} categories",
+            page.rows.len(),
+            page.total,
+            categories.len()
+        );
+
+        // Wait for the listener subscription before triggering a broadcast.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline && !connected {
+            while let Some(event) = daemon.try_recv() {
+                eprintln!("live event: {event:?}");
+                if event == DaemonEvent::Connected {
+                    connected = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(connected, "listener did not subscribe");
+        // `Connected` is announced once SUBSCRIBE is written; give the daemon
+        // a moment to register it before triggering a broadcast.
+        std::thread::sleep(Duration::from_millis(250));
+
+        // Removing a seeded history row broadcasts `REMOVED` (id != 0), which
+        // exercises the subscribed listener and event framing end to end.
+        if daemon.remove(1, false).expect("remove echo").is_ok() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut seen = false;
+            while std::time::Instant::now() < deadline && !seen {
+                while let Some(event) = daemon.try_recv() {
+                    eprintln!("live event: {event:?}");
+                    if event == DaemonEvent::Removed(1) {
+                        seen = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(seen, "listener did not deliver the REMOVED event");
+        }
+    }
+
+    /// End-to-end add: start a temporary HTTP server, enqueue a real download
+    /// through the daemon, and verify the file reaches disk. Requires
+    /// `CDM_LIVE_TEST=1` and a temp `HOME`/`XDG_RUNTIME_DIR`; the daemon is
+    /// started from `$CDM_BINARY` (or a sibling `cdm`).
+    #[test]
+    #[ignore = "starts a daemon and local HTTP server"]
+    fn live_add_download_smoke() {
+        use std::fs;
+        use std::net::{TcpListener, TcpStream};
+
+        if std::env::var_os("CDM_LIVE_TEST").is_none() {
+            return;
+        }
+
+        struct HttpServer {
+            child: std::process::Child,
+            root: PathBuf,
+            port: u16,
+        }
+        impl Drop for HttpServer {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("cdm-gui-http-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("create HTTP root");
+        fs::write(root.join("sample.bin"), b"cdm-gui live add").expect("seed HTTP file");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let port = listener.local_addr().expect("read port").port();
+        drop(listener);
+
+        let child = Command::new("python3")
+            .args([
+                "-m",
+                "http.server",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--directory",
+            ])
+            .arg(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start python http.server");
+        let server = HttpServer { child, root, port };
+
+        let url = format!("http://127.0.0.1:{}/sample.bin", server.port);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && TcpStream::connect(("127.0.0.1", server.port)).is_err() {
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let home = std::env::var("HOME").expect("HOME is set for the live test");
+        let downloads = PathBuf::from(&home).join("Downloads");
+        fs::create_dir_all(&downloads).expect("create Downloads");
+        let destination = downloads.join("sample.bin");
+
+        let mut daemon = DaemonClient::connect_or_start().expect("connect to live daemon");
+        let options = AddOptions {
+            auto_directory: true,
+            ..AddOptions::default()
+        };
+        let outcome = daemon
+            .add_download(&url, destination.to_str().unwrap(), &options, true)
+            .expect("add request");
+        assert!(
+            outcome.result.is_ok(),
+            "daemon rejected the add: {:?}",
+            outcome.result
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            let page = daemon.page(0, ipc::LIST_PAGE_MAX).expect("poll page");
+            if page
+                .rows
+                .iter()
+                .any(|row| row.url == url && row.status == "DONE")
+            {
+                completed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        assert!(completed, "download did not reach DONE");
+        assert_eq!(
+            fs::read(&destination).expect("download file exists"),
+            b"cdm-gui live add"
+        );
+    }
+
+    #[test]
+    fn progress_v2_is_classified_and_converted() {
+        let event = EventProgressV2 {
+            download_id: 3,
+            bytes_received: 10,
+            total_bytes: 40,
+            speed_bps: 2,
+            eta_seconds: 15,
+            progress: 0.25,
+            status: "ACTIVE".to_string(),
+            error: String::new(),
+        };
+        assert_eq!(
+            classify_progress(event),
+            DaemonEvent::Progress(ProgressV2 {
+                download_id: 3,
+                bytes_received: 10,
+                total_bytes: 40,
+                speed_bps: 2,
+                eta_seconds: 15,
+                progress: 0.25,
+                status: "ACTIVE".to_string(),
+                error: String::new(),
+            })
+        );
+
+        let removed = EventProgressV2 {
+            download_id: 9,
+            status: REMOVED.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(classify_progress(removed), DaemonEvent::Removed(9));
+    }
+}

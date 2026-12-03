@@ -1,0 +1,2089 @@
+//! Client for the cdm daemon's Unix-socket IPC protocol.
+//!
+//! The wire format is defined by `src/platform/ipc_protocol.h` and
+//! `src/platform/ipc_socket.c`. It is deliberately a *local, same-ABI*
+//! protocol: integers and floats use native byte order and native alignment,
+//! and the C `MsgType` enum is four bytes wide on the supported Linux ABI.
+//!
+//! # Framing
+//!
+//! Requests and asynchronous events start with an eight-byte header:
+//!
+//! ```text
+//! offset 0  u32 length   payload bytes, excluding the header
+//! offset 4  u32 type     MsgType discriminant
+//! offset 8  payload
+//! ```
+//!
+//! Command replies are **unframed**; their exact layout depends on the
+//! message type (see each `encode_*` / `decode_*` function). Strings are
+//! length-prefixed without a trailing NUL: `u32 length` followed by exactly
+//! `length` bytes.
+//!
+//! # Version negotiation
+//!
+//! [`IpcClient::connect`] performs the `MSG_HELLO` exchange and remembers the
+//! daemon's [`PROTOCOL_VERSION`]. If HELLO fails (an old daemon closes the
+//! connection), it reconnects and assumes protocol v1, mirroring
+//! `ipc_client_connect_compatible()` in the C client. Higher-level requests
+//! select the newest message variant the daemon understands.
+//!
+//! # Concurrency
+//!
+//! A single connection is request/response oriented, so methods take
+//! `&mut self`. If a request fails mid-reply the stream is out of sync; call
+//! [`IpcClient::reconnect`] (or drop the client) before sending more commands.
+
+#![allow(dead_code)] // Wired up by the GPUI views in a later migration step.
+
+use serde_json::{Map, Value};
+use std::env;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Protocol version advertised by this client's build of the daemon.
+pub const PROTOCOL_VERSION: u16 = 17;
+
+/// Maximum request payload accepted by the daemon (`IPC_MAX_FRAME_SIZE`).
+pub const MAX_FRAME_SIZE: u32 = 32 * 1024;
+
+/// Maximum URL length in bytes, including the C-side NUL (`IPC_MAX_URL_LEN`).
+pub const MAX_URL_LEN: usize = 2048;
+
+/// Maximum destination-path length in bytes, including NUL (`IPC_MAX_PATH_LEN`).
+pub const MAX_PATH_LEN: usize = 1024;
+
+/// Capacity of a download status string, including the C-side NUL.
+pub const MAX_STATUS_LEN: usize = 16;
+
+/// The daemon caps `MSG_LIST_ALL` at this many rows (`IPC_LIST_ALL_MAX`).
+pub const LIST_ALL_MAX: u32 = 200;
+
+/// The daemon caps one page at this many rows (`IPC_LIST_PAGE_MAX`).
+pub const LIST_PAGE_MAX: u32 = 500;
+
+/// `IPC_CATEGORY_MAX`: upper bound on category rows.
+pub const MAX_CATEGORIES: u32 = 256;
+
+/// Native size of `IpcProgressV2` on the supported Linux ABI.
+///
+/// The C struct is `{u32, u64, u64, u64, u64, f32, char[24], char[256]}` with
+/// four bytes of padding after `download_id` and four trailing bytes.
+pub const PROGRESS_V2_SIZE: usize = 328;
+
+/// Native size of `IpcCategoryV1` on the supported Linux ABI.
+pub const CATEGORY_V1_SIZE: usize = 1680;
+
+/// Capacity of `IpcProgressV2.status`, including the C-side NUL.
+pub const MAX_V2_STATUS_LEN: usize = 24;
+
+/// Capacity of `IpcProgressV2.error`, including the C-side NUL.
+pub const MAX_V2_ERROR_LEN: usize = 256;
+
+/// `sun_path` capacity on Linux; the socket path must be strictly shorter.
+const SUN_PATH_MAX: usize = 108;
+
+/// The daemon parses add options into an 8192-byte stack buffer.
+const MAX_OPTIONS_JSON: usize = 8192;
+
+/// Default connect / read / write timeout used by [`IpcClient::connect`].
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// Message discriminants from `MsgType` in `src/platform/ipc_protocol.h`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MsgType {
+    AddDownload = 1,
+    Pause = 2,
+    Resume = 3,
+    Cancel = 4,
+    List = 5,
+    StatusEvent = 6,
+    ProgressEvent = 7,
+    Subscribe = 8,
+    ListAll = 9,
+    GetDetails = 10,
+    ReloadConfig = 11,
+    BrowserOffer = 12,
+    BrowserGetOffer = 13,
+    BrowserConfirm = 14,
+    BrowserDismiss = 15,
+    BrowserSubscribeProgress = 16,
+    BrowserProgressEvent = 17,
+    AddDownloadAuto = 32,
+    StatusEventV2 = 33,
+    SubscribeV2 = 34,
+    ListPage = 35,
+    ListPageWithSize = 36,
+    GetDetailsV2 = 37,
+    RefreshUrl = 40,
+    Hello = 41,
+    AddDownloadV2 = 42,
+    BrowserConfirmV2 = 43,
+    RemoveDownload = 44,
+    QueueList = 45,
+    QueueCreate = 46,
+    QueueUpdate = 47,
+    QueueDelete = 48,
+    QueueReorder = 49,
+    AddDownloadV3 = 50,
+    CategoryListV1 = 51,
+    CategoryCreateV1 = 52,
+    CategoryUpdateV1 = 53,
+    CategoryDeleteV1 = 54,
+    ListPageWithCategoryV1 = 55,
+    BrowserOfferV2 = 56,
+    BrowserContextInfoV1 = 57,
+    BrowserKindInfoV1 = 58,
+    BrowserSiteCapabilityV1 = 59,
+    BrowserConfirmSiteV1 = 60,
+    ImportJsonV1 = 61,
+    ExportPageV1 = 62,
+    BrowserOfferFormatV1 = 63,
+    BrowserFormatInfoV1 = 64,
+    BrowserOfferPublicFormatV1 = 65,
+    BrowserOfferYoutubeV1 = 66,
+    BrowserOfferYoutubeV2 = 67,
+}
+
+impl TryFrom<u32> for MsgType {
+    type Error = IpcError;
+
+    fn try_from(value: u32) -> Result<Self> {
+        use MsgType::*;
+        Ok(match value {
+            1 => AddDownload,
+            2 => Pause,
+            3 => Resume,
+            4 => Cancel,
+            5 => List,
+            6 => StatusEvent,
+            7 => ProgressEvent,
+            8 => Subscribe,
+            9 => ListAll,
+            10 => GetDetails,
+            11 => ReloadConfig,
+            12 => BrowserOffer,
+            13 => BrowserGetOffer,
+            14 => BrowserConfirm,
+            15 => BrowserDismiss,
+            16 => BrowserSubscribeProgress,
+            17 => BrowserProgressEvent,
+            32 => AddDownloadAuto,
+            33 => StatusEventV2,
+            34 => SubscribeV2,
+            35 => ListPage,
+            36 => ListPageWithSize,
+            37 => GetDetailsV2,
+            40 => RefreshUrl,
+            41 => Hello,
+            42 => AddDownloadV2,
+            43 => BrowserConfirmV2,
+            44 => RemoveDownload,
+            45 => QueueList,
+            46 => QueueCreate,
+            47 => QueueUpdate,
+            48 => QueueDelete,
+            49 => QueueReorder,
+            50 => AddDownloadV3,
+            51 => CategoryListV1,
+            52 => CategoryCreateV1,
+            53 => CategoryUpdateV1,
+            54 => CategoryDeleteV1,
+            55 => ListPageWithCategoryV1,
+            56 => BrowserOfferV2,
+            57 => BrowserContextInfoV1,
+            58 => BrowserKindInfoV1,
+            59 => BrowserSiteCapabilityV1,
+            60 => BrowserConfirmSiteV1,
+            61 => ImportJsonV1,
+            62 => ExportPageV1,
+            63 => BrowserOfferFormatV1,
+            64 => BrowserFormatInfoV1,
+            65 => BrowserOfferPublicFormatV1,
+            66 => BrowserOfferYoutubeV1,
+            67 => BrowserOfferYoutubeV2,
+            other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
+        })
+    }
+}
+
+/// The eight-byte request/event header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsgHeader {
+    /// Payload bytes, excluding this header.
+    pub length: u32,
+    pub msg_type: MsgType,
+}
+
+/// Result byte returned by most mutating commands.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpcResult {
+    Ok = 0,
+    NotFound = 1,
+    Rejected = 2,
+    Error = 3,
+}
+
+impl IpcResult {
+    pub fn is_ok(self) -> bool {
+        self == IpcResult::Ok
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IpcResult::Ok => "OK",
+            IpcResult::NotFound => "NOT_FOUND",
+            IpcResult::Rejected => "REJECTED",
+            IpcResult::Error => "ERROR",
+        }
+    }
+}
+
+impl TryFrom<u32> for IpcResult {
+    type Error = IpcError;
+
+    fn try_from(value: u32) -> Result<Self> {
+        match value {
+            0 => Ok(IpcResult::Ok),
+            1 => Ok(IpcResult::NotFound),
+            2 => Ok(IpcResult::Rejected),
+            3 => Ok(IpcResult::Error),
+            other => Err(IpcError::Protocol(format!(
+                "unknown IpcResult value {other}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for IpcResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Errors produced while talking to the daemon.
+#[derive(Debug)]
+pub enum IpcError {
+    /// Transport failure (connect, read, write, timeout, EOF).
+    Io(io::Error),
+    /// The peer sent bytes this client cannot interpret.
+    Protocol(String),
+    /// A command completed but the daemon reported a non-OK result.
+    Daemon(IpcResult),
+    /// The daemon is too old for the requested command.
+    Unsupported {
+        feature: &'static str,
+        required: u16,
+        daemon: u16,
+    },
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IpcError::Io(err) => write!(f, "ipc i/o error: {err}"),
+            IpcError::Protocol(msg) => write!(f, "ipc protocol error: {msg}"),
+            IpcError::Daemon(result) => write!(f, "daemon returned {result}"),
+            IpcError::Unsupported {
+                feature,
+                required,
+                daemon,
+            } => write!(
+                f,
+                "{feature} requires protocol v{required}, daemon speaks v{daemon}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            IpcError::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for IpcError {
+    fn from(err: io::Error) -> Self {
+        IpcError::Io(err)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, IpcError>;
+
+/// Turn a daemon result byte into `Ok(())` or [`IpcError::Daemon`].
+pub fn check_result(result: IpcResult) -> Result<()> {
+    if result.is_ok() {
+        Ok(())
+    } else {
+        Err(IpcError::Daemon(result))
+    }
+}
+
+/// One row of `MSG_LIST_ALL` / `MSG_LIST_PAGE_WITH_SIZE`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadRecord {
+    pub id: u32,
+    pub url: String,
+    pub dest_path: String,
+    /// Canonical uppercase state, e.g. `ACTIVE`, `PAUSED`, `DONE`.
+    pub status: String,
+    /// Fraction in `0.0..=1.0`.
+    pub progress: f32,
+    /// Populated only by size-carrying page responses (type 36/55/62).
+    pub total_size: Option<u64>,
+    /// Populated only by category-carrying page responses (type 55/62).
+    pub category_id: u32,
+}
+
+/// Decoded `MSG_GET_DETAILS` / `MSG_GET_DETAILS_V2` response.
+///
+/// The password itself is never sent by the daemon; `has_password` only says
+/// whether one is stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadDetails {
+    pub cookie: String,
+    pub referrer: String,
+    pub extra_headers: String,
+    pub expected_sha256: String,
+    pub speed_limit_bps: u64,
+    pub auth_user: String,
+    pub has_password: bool,
+}
+
+/// One row of `MSG_CATEGORY_LIST_V1` (native `IpcCategoryV1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryRecord {
+    pub id: u32,
+    pub name: String,
+    /// Comma-separated extension list.
+    pub extensions: String,
+    pub default_dir: String,
+    pub created_at: i64,
+}
+
+/// Decoded `MSG_STATUS_EVENT` (v1) payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusEvent {
+    pub id: u32,
+    pub progress: f32,
+    /// Empty when the daemon sent a status-less update.
+    pub status: Option<String>,
+}
+
+/// Decoded `MSG_STATUS_EVENT_V2` payload (native `IpcProgressV2`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventProgressV2 {
+    pub download_id: u32,
+    pub bytes_received: u64,
+    /// `0` means unknown.
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    /// [`u64::MAX`] means unknown.
+    pub eta_seconds: u64,
+    pub progress: f32,
+    pub status: String,
+    pub error: String,
+}
+
+/// An asynchronous frame received on a subscribed socket.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IpcEvent {
+    Status(StatusEvent),
+    ProgressV2(EventProgressV2),
+}
+
+/// Outcome of reading one frame from a subscribed socket.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventRead {
+    Event(IpcEvent),
+    /// A well-framed event this build does not consume (for example, the v1
+    /// fallback frame a v2 daemon sends behind `MSG_STATUS_EVENT_V2`).
+    Ignored,
+}
+
+/// One page of downloads plus the full database count.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    pub total: u32,
+    pub rows: Vec<DownloadRecord>,
+}
+
+/// Optional request options for [`IpcClient::add_download`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddOptions {
+    pub cookie: Option<String>,
+    pub referrer: Option<String>,
+    /// Newline-delimited extra request headers.
+    pub extra_headers: Option<String>,
+    pub expected_sha256: Option<String>,
+    /// Transfer cap in bytes per second; `0` means unlimited.
+    pub speed_limit_bps: u64,
+    pub auth_user: Option<String>,
+    pub auth_password: Option<String>,
+    /// Target queue; `0` selects the default queue. Requires protocol v5.
+    pub queue_id: u32,
+    /// Route through the category table (type 50 only). The daemon requires
+    /// `auto_filename` to be set as well.
+    pub auto_directory: bool,
+}
+
+/// Reply to an add-download request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddOutcome {
+    pub result: IpcResult,
+    /// New download ID, or the existing ID for a rejected duplicate.
+    pub id: u32,
+}
+
+impl AddOutcome {
+    /// True when the daemon rejected the request because the URL is already
+    /// active; `id` then points at the existing download.
+    pub fn is_duplicate(self) -> bool {
+        self.result == IpcResult::Rejected && self.id != 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serialization primitives
+// ---------------------------------------------------------------------------
+
+fn push_u8(out: &mut Vec<u8>, value: u8) {
+    out.push(value);
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_ne_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_ne_bytes());
+}
+
+fn push_f32(out: &mut Vec<u8>, value: f32) {
+    out.extend_from_slice(&value.to_ne_bytes());
+}
+
+/// Append a length-prefixed string (no trailing NUL).
+fn push_string(out: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
+    push_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+fn encode_header(msg_type: MsgType, payload_len: u32) -> [u8; 8] {
+    let mut header = [0u8; 8];
+    header[..4].copy_from_slice(&payload_len.to_ne_bytes());
+    header[4..].copy_from_slice(&(msg_type as u32).to_ne_bytes());
+    header
+}
+
+/// Decode an eight-byte header, rejecting unknown types and oversized frames.
+pub fn decode_header(bytes: &[u8]) -> Result<MsgHeader> {
+    if bytes.len() < 8 {
+        return Err(IpcError::Protocol(format!(
+            "header needs 8 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let length = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+    let msg_type = MsgType::try_from(u32::from_ne_bytes(bytes[4..8].try_into().unwrap()))?;
+    if length > MAX_FRAME_SIZE {
+        return Err(IpcError::Protocol(format!(
+            "frame length {length} exceeds {MAX_FRAME_SIZE}"
+        )));
+    }
+    Ok(MsgHeader { length, msg_type })
+}
+
+/// Prefix `payload` with a header, enforcing the daemon's frame limit.
+fn frame(msg_type: MsgType, payload: Vec<u8>) -> Result<Vec<u8>> {
+    let length = u32::try_from(payload.len())
+        .map_err(|_| IpcError::Protocol("payload too large for u32".into()))?;
+    if length > MAX_FRAME_SIZE {
+        return Err(IpcError::Protocol(format!(
+            "frame length {length} exceeds {MAX_FRAME_SIZE}"
+        )));
+    }
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&encode_header(msg_type, length));
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Request encoders
+// ---------------------------------------------------------------------------
+
+/// `MSG_HELLO`: empty request, unframed `u16` version reply.
+pub fn encode_hello() -> Vec<u8> {
+    frame(MsgType::Hello, Vec::new()).expect("hello frame is always valid")
+}
+
+/// `MSG_LIST_ALL`: empty request, unframed count plus rows.
+pub fn encode_list_all() -> Vec<u8> {
+    frame(MsgType::ListAll, Vec::new()).expect("list-all frame is always valid")
+}
+
+/// `MSG_GET_DETAILS` (type 10): `u32 download_id`.
+pub fn encode_get_details(id: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4);
+    push_u32(&mut payload, id);
+    frame(MsgType::GetDetails, payload).expect("details frame is always valid")
+}
+
+/// `MSG_GET_DETAILS_V2` (type 37): `u32 download_id`.
+pub fn encode_get_details_v2(id: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4);
+    push_u32(&mut payload, id);
+    frame(MsgType::GetDetailsV2, payload).expect("details frame is always valid")
+}
+
+/// `MSG_LIST_PAGE_WITH_SIZE` (type 36): `u32 offset`, `u32 limit`.
+pub fn encode_list_page_with_size(offset: u32, limit: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    push_u32(&mut payload, offset);
+    push_u32(&mut payload, limit);
+    frame(MsgType::ListPageWithSize, payload).expect("page frame is always valid")
+}
+
+/// `MSG_LIST_PAGE_WITH_CATEGORY_V1` (type 55): `u32 offset`, `u32 limit`.
+pub fn encode_list_page_with_category(offset: u32, limit: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    push_u32(&mut payload, offset);
+    push_u32(&mut payload, limit);
+    frame(MsgType::ListPageWithCategoryV1, payload).expect("page frame is always valid")
+}
+
+/// `MSG_SUBSCRIBE`: empty request, no reply; subscribes to v1 status events.
+pub fn encode_subscribe() -> Vec<u8> {
+    frame(MsgType::Subscribe, Vec::new()).expect("subscribe frame is always valid")
+}
+
+/// `MSG_SUBSCRIBE_V2`: empty request, no reply; subscribes to v2 events.
+pub fn encode_subscribe_v2() -> Vec<u8> {
+    frame(MsgType::SubscribeV2, Vec::new()).expect("subscribe frame is always valid")
+}
+
+/// `MSG_RELOAD_CONFIG`: reload saved configuration without a payload.
+pub fn encode_reload_config() -> Vec<u8> {
+    frame(MsgType::ReloadConfig, Vec::new()).expect("reload-config frame is always valid")
+}
+
+/// `MSG_CATEGORY_LIST_V1` (type 51): empty request, count plus raw rows.
+pub fn encode_category_list_v1() -> Vec<u8> {
+    frame(MsgType::CategoryListV1, Vec::new()).expect("category frame is always valid")
+}
+
+/// `MSG_QUEUE_LIST` (type 45): empty request, count plus raw `Queue` rows.
+pub fn encode_queue_list() -> Vec<u8> {
+    frame(MsgType::QueueList, Vec::new()).expect("queue frame is always valid")
+}
+
+/// `MSG_PAUSE`: `u32 download_id`.
+pub fn encode_pause(id: u32) -> Vec<u8> {
+    encode_id_command(MsgType::Pause, id)
+}
+
+/// `MSG_RESUME`: `u32 download_id`.
+pub fn encode_resume(id: u32) -> Vec<u8> {
+    encode_id_command(MsgType::Resume, id)
+}
+
+/// `MSG_CANCEL`: `u32 download_id`.
+pub fn encode_cancel(id: u32) -> Vec<u8> {
+    encode_id_command(MsgType::Cancel, id)
+}
+
+/// `MSG_REFRESH_URL`: `u32 download_id` (protocol v9+).
+pub fn encode_refresh_url(id: u32) -> Vec<u8> {
+    encode_id_command(MsgType::RefreshUrl, id)
+}
+
+fn encode_id_command(msg_type: MsgType, id: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4);
+    push_u32(&mut payload, id);
+    frame(msg_type, payload).expect("id frame is always valid")
+}
+
+/// `MSG_REMOVE_DOWNLOAD`: `u32 download_id`, `u8 delete_file`.
+pub fn encode_remove_download(id: u32, delete_file: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(5);
+    push_u32(&mut payload, id);
+    push_u8(&mut payload, u8::from(delete_file));
+    frame(MsgType::RemoveDownload, payload).expect("remove frame is always valid")
+}
+
+/// Encode an add-download request using the newest variant `version` supports.
+///
+/// * v6+ → `MSG_ADD_DOWNLOAD_V3` (type 50, `auto_directory`)
+/// * v3+ → `MSG_ADD_DOWNLOAD_V2` (type 42, `auto_filename`)
+/// * older → `MSG_ADD_DOWNLOAD_AUTO` (32) or `MSG_ADD_DOWNLOAD` (1)
+///
+/// A non-default `queue_id` requires v5 and is rejected locally on older
+/// daemons rather than silently enqueuing into the default queue.
+pub fn encode_add_download(
+    version: u16,
+    url: &str,
+    dest_path: &str,
+    options: &AddOptions,
+    auto_filename: bool,
+) -> Result<Vec<u8>> {
+    if url.len() >= MAX_URL_LEN {
+        return Err(IpcError::Protocol(format!(
+            "url is {} bytes, limit is {}",
+            url.len(),
+            MAX_URL_LEN - 1
+        )));
+    }
+    if dest_path.len() >= MAX_PATH_LEN {
+        return Err(IpcError::Protocol(format!(
+            "destination is {} bytes, limit is {}",
+            dest_path.len(),
+            MAX_PATH_LEN - 1
+        )));
+    }
+    if options.queue_id > 0 && version < 5 {
+        return Err(IpcError::Unsupported {
+            feature: "queue_id",
+            required: 5,
+            daemon: version,
+        });
+    }
+
+    let msg_type = if version >= 6 {
+        MsgType::AddDownloadV3
+    } else if version >= 3 {
+        MsgType::AddDownloadV2
+    } else if auto_filename {
+        MsgType::AddDownloadAuto
+    } else {
+        MsgType::AddDownload
+    };
+
+    let options_json = add_options_json(version, options, auto_filename);
+    if options_json.len() >= MAX_OPTIONS_JSON {
+        return Err(IpcError::Protocol(format!(
+            "options JSON is {} bytes, limit is {}",
+            options_json.len(),
+            MAX_OPTIONS_JSON - 1
+        )));
+    }
+
+    let mut payload = Vec::with_capacity(12 + url.len() + dest_path.len() + options_json.len());
+    push_string(&mut payload, url);
+    push_string(&mut payload, dest_path);
+    push_string(&mut payload, &options_json);
+    frame(msg_type, payload)
+}
+
+fn add_options_json(version: u16, options: &AddOptions, auto_filename: bool) -> String {
+    let mut map = Map::new();
+
+    // Types 42/50 always carry `auto_filename`; type 50 adds `auto_directory`.
+    // Type 1/32 convey auto naming through the message type instead.
+    if version >= 3 {
+        map.insert("auto_filename".into(), Value::Bool(auto_filename));
+        if version >= 6 {
+            map.insert("auto_directory".into(), Value::Bool(options.auto_directory));
+        }
+        if options.queue_id > 0 {
+            map.insert("queue_id".into(), Value::from(options.queue_id));
+        }
+    }
+
+    insert_optional(&mut map, "cookie", &options.cookie);
+    insert_optional(&mut map, "referrer", &options.referrer);
+    insert_optional(&mut map, "extra_headers", &options.extra_headers);
+    insert_optional(&mut map, "expected_sha256", &options.expected_sha256);
+    insert_optional(&mut map, "auth_user", &options.auth_user);
+    insert_optional(&mut map, "auth_password", &options.auth_password);
+    if options.speed_limit_bps > 0 {
+        map.insert(
+            "speed_limit_bps".into(),
+            Value::from(options.speed_limit_bps),
+        );
+    }
+
+    Value::Object(map).to_string()
+}
+
+fn insert_optional(map: &mut Map<String, Value>, key: &str, value: &Option<String>) {
+    if let Some(text) = value
+        && !text.is_empty()
+    {
+        map.insert(key.to_owned(), Value::String(text.clone()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response decoding
+// ---------------------------------------------------------------------------
+
+/// Minimal byte source so the same decoders work on a socket and on slices.
+trait ByteSource {
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<()>;
+}
+
+impl ByteSource for UnixStream {
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<()> {
+        self.read_exact(buf).map_err(IpcError::Io)
+    }
+}
+
+/// In-memory source used by unit tests and slice-based decoders.
+struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.remaining() == 0 {
+            Ok(())
+        } else {
+            Err(IpcError::Protocol(format!(
+                "{} trailing bytes after response",
+                self.remaining()
+            )))
+        }
+    }
+}
+
+impl ByteSource for WireReader<'_> {
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<()> {
+        let end = self.pos + buf.len();
+        if end > self.data.len() {
+            return Err(IpcError::Protocol(format!(
+                "truncated frame: wanted {} bytes, {} available",
+                buf.len(),
+                self.remaining()
+            )));
+        }
+        buf.copy_from_slice(&self.data[self.pos..end]);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+fn read_u8<S: ByteSource + ?Sized>(src: &mut S) -> Result<u8> {
+    let mut buf = [0u8; 1];
+    src.read_exact_bytes(&mut buf)?;
+    Ok(buf[0])
+}
+
+fn read_u16<S: ByteSource + ?Sized>(src: &mut S) -> Result<u16> {
+    let mut buf = [0u8; 2];
+    src.read_exact_bytes(&mut buf)?;
+    Ok(u16::from_ne_bytes(buf))
+}
+
+fn read_u32<S: ByteSource + ?Sized>(src: &mut S) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    src.read_exact_bytes(&mut buf)?;
+    Ok(u32::from_ne_bytes(buf))
+}
+
+fn read_u64<S: ByteSource + ?Sized>(src: &mut S) -> Result<u64> {
+    let mut buf = [0u8; 8];
+    src.read_exact_bytes(&mut buf)?;
+    Ok(u64::from_ne_bytes(buf))
+}
+
+fn read_f32<S: ByteSource + ?Sized>(src: &mut S) -> Result<f32> {
+    let mut buf = [0u8; 4];
+    src.read_exact_bytes(&mut buf)?;
+    Ok(f32::from_ne_bytes(buf))
+}
+
+/// Read a length-prefixed UTF-8 string. `max_len` is the field capacity
+/// including the C-side NUL, so `len >= max_len` is rejected.
+fn read_string<S: ByteSource + ?Sized>(src: &mut S, max_len: usize) -> Result<String> {
+    let len = read_u32(src)? as usize;
+    if len >= max_len {
+        return Err(IpcError::Protocol(format!(
+            "string is {len} bytes, field limit is {}",
+            max_len - 1
+        )));
+    }
+    let mut bytes = vec![0u8; len];
+    src.read_exact_bytes(&mut bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|err| IpcError::Protocol(format!("invalid UTF-8 in string: {err}")))
+}
+
+fn read_download_row<S: ByteSource + ?Sized>(
+    src: &mut S,
+    with_size: bool,
+    with_category: bool,
+) -> Result<DownloadRecord> {
+    let id = read_u32(src)?;
+    let url = read_string(src, MAX_URL_LEN)?;
+    let dest_path = read_string(src, MAX_PATH_LEN)?;
+    let status = read_string(src, MAX_STATUS_LEN)?;
+    let progress = read_f32(src)?;
+    let total_size = if with_size {
+        Some(read_u64(src)?)
+    } else {
+        None
+    };
+    let category_id = if with_category { read_u32(src)? } else { 0 };
+    Ok(DownloadRecord {
+        id,
+        url,
+        dest_path,
+        status,
+        progress,
+        total_size,
+        category_id,
+    })
+}
+
+fn read_download_rows<S: ByteSource + ?Sized>(
+    src: &mut S,
+    count: u32,
+    with_size: bool,
+    with_category: bool,
+    max_rows: u32,
+) -> Result<Vec<DownloadRecord>> {
+    if count > max_rows {
+        return Err(IpcError::Protocol(format!(
+            "response has {count} rows, limit is {max_rows}"
+        )));
+    }
+    let mut rows = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        rows.push(read_download_row(src, with_size, with_category)?);
+    }
+    Ok(rows)
+}
+
+/// Decode an unframed `IpcAddResponse` (`u32 result`, `u32 id`).
+pub fn decode_add_response(bytes: &[u8]) -> Result<AddOutcome> {
+    if bytes.len() != 8 {
+        return Err(IpcError::Protocol(format!(
+            "add response needs 8 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let result = IpcResult::try_from(u32::from_ne_bytes(bytes[..4].try_into().unwrap()))?;
+    let id = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+    Ok(AddOutcome { result, id })
+}
+
+/// Decode a complete `MSG_LIST_ALL` reply (`u32 count`, then rows).
+pub fn decode_list_all_response(bytes: &[u8]) -> Result<Vec<DownloadRecord>> {
+    let mut reader = WireReader::new(bytes);
+    let count = read_u32(&mut reader)?;
+    let rows = read_download_rows(&mut reader, count, false, false, LIST_ALL_MAX)?;
+    reader.finish()?;
+    Ok(rows)
+}
+
+/// Decode a complete `MSG_LIST_PAGE_WITH_SIZE` reply
+/// (`u32 total`, `u32 returned`, then rows with a trailing `u64 total_size`).
+pub fn decode_page_response(bytes: &[u8]) -> Result<Page> {
+    let mut reader = WireReader::new(bytes);
+    let total = read_u32(&mut reader)?;
+    let returned = read_u32(&mut reader)?;
+    let rows = read_download_rows(&mut reader, returned, true, false, LIST_PAGE_MAX)?;
+    reader.finish()?;
+    Ok(Page { total, rows })
+}
+
+/// Decode a complete `MSG_LIST_PAGE_WITH_CATEGORY_V1` reply: sizes and
+/// `category_id` follow each row.
+pub fn decode_page_with_category_response(bytes: &[u8]) -> Result<Page> {
+    let mut reader = WireReader::new(bytes);
+    let total = read_u32(&mut reader)?;
+    let returned = read_u32(&mut reader)?;
+    let rows = read_download_rows(&mut reader, returned, true, true, LIST_PAGE_MAX)?;
+    reader.finish()?;
+    Ok(Page { total, rows })
+}
+
+/// Read a fixed-size C string field, stopping at the first NUL.
+fn c_string(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Decode an `IpcProgressV2` payload at the native struct offsets.
+pub fn decode_progress_v2(payload: &[u8]) -> Result<EventProgressV2> {
+    if payload.len() < PROGRESS_V2_SIZE - 4 {
+        return Err(IpcError::Protocol(format!(
+            "progress v2 payload needs at least {} bytes, got {}",
+            PROGRESS_V2_SIZE - 4,
+            payload.len()
+        )));
+    }
+    let download_id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+    let bytes_received = u64::from_ne_bytes(payload[8..16].try_into().unwrap());
+    let total_bytes = u64::from_ne_bytes(payload[16..24].try_into().unwrap());
+    let speed_bps = u64::from_ne_bytes(payload[24..32].try_into().unwrap());
+    let eta_seconds = u64::from_ne_bytes(payload[32..40].try_into().unwrap());
+    let progress = f32::from_ne_bytes(payload[40..44].try_into().unwrap());
+    let status = c_string(&payload[44..44 + MAX_V2_STATUS_LEN]);
+    let error = c_string(&payload[68..68 + MAX_V2_ERROR_LEN]);
+    Ok(EventProgressV2 {
+        download_id,
+        bytes_received,
+        total_bytes,
+        speed_bps,
+        eta_seconds,
+        progress,
+        status,
+        error,
+    })
+}
+
+/// Decode one event frame payload. Returns `Ok(None)` for frames this client
+/// does not consume so the listener can keep reading.
+pub fn decode_event(header: MsgHeader, payload: &[u8]) -> Result<Option<IpcEvent>> {
+    if payload.len() != header.length as usize {
+        return Err(IpcError::Protocol(format!(
+            "event payload is {} bytes, header says {}",
+            payload.len(),
+            header.length
+        )));
+    }
+    match header.msg_type {
+        MsgType::StatusEvent => {
+            if payload.len() < 12 {
+                return Err(IpcError::Protocol(format!(
+                    "status event needs 12 bytes, got {}",
+                    payload.len()
+                )));
+            }
+            let id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let progress = f32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            let status_len = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as usize;
+            if status_len > payload.len() - 12 {
+                return Err(IpcError::Protocol(format!(
+                    "status event status length {status_len} exceeds payload"
+                )));
+            }
+            let status = String::from_utf8_lossy(&payload[12..12 + status_len]).into_owned();
+            let status = (!status.is_empty()).then_some(status);
+            Ok(Some(IpcEvent::Status(StatusEvent {
+                id,
+                progress,
+                status,
+            })))
+        }
+        MsgType::StatusEventV2 => {
+            if payload.len() != PROGRESS_V2_SIZE {
+                // The daemon only emits fixed-size v2 payloads; ignore a
+                // shapeshifting frame instead of desynchronizing the stream.
+                return Ok(None);
+            }
+            Ok(Some(IpcEvent::ProgressV2(decode_progress_v2(payload)?)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Decode the category payload without the leading count.
+pub fn decode_category_records(count: u32, bytes: &[u8]) -> Result<Vec<CategoryRecord>> {
+    if count > MAX_CATEGORIES {
+        return Err(IpcError::Protocol(format!(
+            "response has {count} categories, limit is {MAX_CATEGORIES}"
+        )));
+    }
+    let expected = count as usize * CATEGORY_V1_SIZE;
+    if bytes.len() != expected {
+        return Err(IpcError::Protocol(format!(
+            "category payload is {} bytes, expected {expected}",
+            bytes.len()
+        )));
+    }
+    let mut categories = Vec::with_capacity(count as usize);
+    let (chunks, remainder) = bytes.as_chunks::<CATEGORY_V1_SIZE>();
+    debug_assert!(remainder.is_empty());
+    for chunk in chunks {
+        categories.push(CategoryRecord {
+            id: u32::from_ne_bytes(chunk[0..4].try_into().unwrap()),
+            name: c_string(&chunk[4..132]),
+            extensions: c_string(&chunk[132..644]),
+            default_dir: c_string(&chunk[644..1668]),
+            created_at: i64::from_ne_bytes(chunk[1672..1680].try_into().unwrap()),
+        });
+    }
+    Ok(categories)
+}
+
+// ---------------------------------------------------------------------------
+// Socket location and client
+// ---------------------------------------------------------------------------
+
+/// Resolve the daemon socket using the same precedence as `get_socket_path()`:
+/// `$XDG_RUNTIME_DIR/cdm.sock`, then `$HOME/.local/share/cdm/ipc.sock`, then
+/// `/tmp/cdm_<uid>.sock`. A path that does not fit `sockaddr_un::sun_path`
+/// falls through to the next candidate.
+pub fn socket_path() -> Result<PathBuf> {
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_dir = PathBuf::from(runtime_dir);
+        if runtime_dir.is_absolute() {
+            let candidate = runtime_dir.join("cdm.sock");
+            if path_fits_sun_path(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    if let Some(home) = env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            let candidate = home.join(".local/share/cdm/ipc.sock");
+            if path_fits_sun_path(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Ok(PathBuf::from(format!("/tmp/cdm_{}.sock", current_uid()?)))
+}
+
+fn path_fits_sun_path(path: &Path) -> bool {
+    path.as_os_str().as_bytes().len() < SUN_PATH_MAX
+}
+
+/// Linux-only UID lookup that avoids pulling in `libc`.
+fn current_uid() -> Result<u32> {
+    std::fs::metadata("/proc/self")
+        .map(|meta| meta.uid())
+        .map_err(|err| IpcError::Protocol(format!("cannot determine uid: {err}")))
+}
+
+/// A connected, version-negotiated daemon connection.
+pub struct IpcClient {
+    stream: UnixStream,
+    version: u16,
+    path: PathBuf,
+    timeout: Duration,
+}
+
+impl IpcClient {
+    /// Connect with [`DEFAULT_TIMEOUT`] and negotiate the protocol version.
+    pub fn connect() -> Result<Self> {
+        Self::connect_with_timeout(DEFAULT_TIMEOUT)
+    }
+
+    /// Connect with an explicit read/write timeout.
+    pub fn connect_with_timeout(timeout: Duration) -> Result<Self> {
+        let path = socket_path()?;
+        let (stream, version) = open_and_negotiate(&path, timeout)?;
+        Ok(Self {
+            stream,
+            version,
+            path,
+            timeout,
+        })
+    }
+
+    /// Connect a blocking listener socket (no read timeout), matching the C
+    /// GUI's listener connection.
+    pub fn connect_listener() -> Result<Self> {
+        Self::connect_with_timeout(Duration::ZERO)
+    }
+
+    /// Protocol version reported by the daemon (`1` for pre-HELLO daemons).
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    /// Path this client is connected to.
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    /// Drop the current stream and perform a fresh HELLO negotiation.
+    pub fn reconnect(&mut self) -> Result<()> {
+        let (stream, version) = open_and_negotiate(&self.path, self.timeout)?;
+        self.stream = stream;
+        self.version = version;
+        Ok(())
+    }
+
+    /// `MSG_LIST_ALL`: all rows the daemon will return (capped at 200).
+    pub fn list_all(&mut self) -> Result<Vec<DownloadRecord>> {
+        self.send(&encode_list_all())?;
+        let count = read_u32(&mut self.stream)?;
+        read_download_rows(&mut self.stream, count, false, false, LIST_ALL_MAX)
+    }
+
+    /// Fetch one page. Uses `MSG_LIST_PAGE_WITH_SIZE` on v2+ daemons and
+    /// falls back to slicing [`Self::list_all`] on v1 daemons.
+    pub fn list_page(&mut self, offset: u32, limit: u32) -> Result<Page> {
+        if self.version >= 2 {
+            self.send(&encode_list_page_with_size(offset, limit))?;
+            let total = read_u32(&mut self.stream)?;
+            let returned = read_u32(&mut self.stream)?;
+            let rows = read_download_rows(&mut self.stream, returned, true, false, LIST_PAGE_MAX)?;
+            return Ok(Page { total, rows });
+        }
+
+        let all = self.list_all()?;
+        let total = all.len() as u32;
+        let start = (offset as usize).min(all.len());
+        let take = (limit.min(LIST_PAGE_MAX) as usize).min(all.len() - start);
+        Ok(Page {
+            total,
+            rows: all[start..start + take].to_vec(),
+        })
+    }
+
+    /// Fetch one page including sizes and category IDs. Uses
+    /// `MSG_LIST_PAGE_WITH_CATEGORY_V1` on v7+ daemons and falls back to
+    /// [`Self::list_page`] (category `0`) on older ones.
+    pub fn list_page_with_category(&mut self, offset: u32, limit: u32) -> Result<Page> {
+        if self.version < 7 {
+            return self.list_page(offset, limit);
+        }
+        self.send(&encode_list_page_with_category(offset, limit))?;
+        let total = read_u32(&mut self.stream)?;
+        let returned = read_u32(&mut self.stream)?;
+        let rows = read_download_rows(&mut self.stream, returned, true, true, LIST_PAGE_MAX)?;
+        Ok(Page { total, rows })
+    }
+
+    /// `MSG_CATEGORY_LIST_V1` (protocol v7+).
+    pub fn categories(&mut self) -> Result<Vec<CategoryRecord>> {
+        if self.version < 7 {
+            return Err(IpcError::Unsupported {
+                feature: "category_list",
+                required: 7,
+                daemon: self.version,
+            });
+        }
+        self.send(&encode_category_list_v1())?;
+        let count = read_u32(&mut self.stream)?;
+        if count > MAX_CATEGORIES {
+            return Err(IpcError::Protocol(format!(
+                "response has {count} categories, limit is {MAX_CATEGORIES}"
+            )));
+        }
+        let mut bytes = vec![0u8; count as usize * CATEGORY_V1_SIZE];
+        self.stream.read_exact(&mut bytes)?;
+        decode_category_records(count, &bytes)
+    }
+
+    /// Send `MSG_SUBSCRIBE_V2` (v2+) or `MSG_SUBSCRIBE` (v1). The daemon does
+    /// not reply; subsequent event frames arrive on the same socket.
+    pub fn subscribe(&mut self) -> Result<()> {
+        let frame = if self.version >= 2 {
+            encode_subscribe_v2()
+        } else {
+            encode_subscribe()
+        };
+        self.send(&frame)
+    }
+
+    /// Read the next event frame from a subscribed socket. This blocks until
+    /// an event arrives or the daemon closes the connection.
+    pub fn next_event(&mut self) -> Result<EventRead> {
+        let mut header_bytes = [0u8; 8];
+        self.stream.read_exact(&mut header_bytes)?;
+        let header = decode_header(&header_bytes)?;
+        let mut payload = vec![0u8; header.length as usize];
+        self.stream.read_exact(&mut payload)?;
+        match decode_event(header, &payload)? {
+            Some(event) => Ok(EventRead::Event(event)),
+            None => Ok(EventRead::Ignored),
+        }
+    }
+
+    /// Queue a download. The reply's `result` distinguishes success, a
+    /// duplicate (`Rejected` with the existing ID), and a hard failure.
+    pub fn add_download(
+        &mut self,
+        url: &str,
+        dest_path: &str,
+        options: &AddOptions,
+        auto_filename: bool,
+    ) -> Result<AddOutcome> {
+        let request = encode_add_download(self.version, url, dest_path, options, auto_filename)?;
+        self.send(&request)?;
+
+        if self.version >= 3 {
+            let result = IpcResult::try_from(read_u32(&mut self.stream)?)?;
+            let id = read_u32(&mut self.stream)?;
+            Ok(AddOutcome { result, id })
+        } else {
+            let id = read_u32(&mut self.stream)?;
+            let result = if id != 0 {
+                IpcResult::Ok
+            } else {
+                IpcResult::Error
+            };
+            Ok(AddOutcome { result, id })
+        }
+    }
+
+    /// Ask the daemon to reload the saved configuration.
+    pub fn reload_config(&mut self) -> Result<IpcResult> {
+        self.command(&encode_reload_config())
+    }
+
+    /// `MSG_PAUSE`.
+    pub fn pause(&mut self, id: u32) -> Result<IpcResult> {
+        self.command(&encode_pause(id))
+    }
+
+    /// `MSG_RESUME`.
+    pub fn resume(&mut self, id: u32) -> Result<IpcResult> {
+        self.command(&encode_resume(id))
+    }
+
+    /// `MSG_CANCEL`.
+    pub fn cancel(&mut self, id: u32) -> Result<IpcResult> {
+        self.command(&encode_cancel(id))
+    }
+
+    /// `MSG_REMOVE_DOWNLOAD` (protocol v4+).
+    pub fn remove_download(&mut self, id: u32, delete_file: bool) -> Result<IpcResult> {
+        if self.version < 4 {
+            return Err(IpcError::Unsupported {
+                feature: "remove_download",
+                required: 4,
+                daemon: self.version,
+            });
+        }
+        self.command(&encode_remove_download(id, delete_file))
+    }
+
+    /// `MSG_REFRESH_URL` (protocol v9+): re-probe the source URL and persist
+    /// its final URL, size, ETag, and Last-Modified. Changed validators force
+    /// the partial file to be re-downloaded.
+    pub fn refresh_url(&mut self, id: u32) -> Result<IpcResult> {
+        if self.version < 9 {
+            return Err(IpcError::Unsupported {
+                feature: "refresh_url",
+                required: 9,
+                daemon: self.version,
+            });
+        }
+        self.command(&encode_refresh_url(id))
+    }
+
+    /// cdm has no separate "redownload" message. Refreshing the URL is the
+    /// daemon-supported equivalent: it re-probes the resource and lets the
+    /// daemon discard and re-fetch partial data when the validators changed.
+    pub fn redownload(&mut self, id: u32) -> Result<IpcResult> {
+        self.refresh_url(id)
+    }
+
+    /// `MSG_GET_DETAILS_V2` on v2+ daemons, legacy `MSG_GET_DETAILS` on v1.
+    /// Returns `None` when the daemon no longer has the row.
+    pub fn get_details(&mut self, id: u32) -> Result<Option<DownloadDetails>> {
+        let include_auth = self.version >= 2;
+        let request = if include_auth {
+            encode_get_details_v2(id)
+        } else {
+            encode_get_details(id)
+        };
+        self.send(&request)?;
+        if read_u8(&mut self.stream)? == 0 {
+            return Ok(None);
+        }
+        let mut details = DownloadDetails {
+            cookie: read_string(&mut self.stream, 1024)?,
+            referrer: read_string(&mut self.stream, 2048)?,
+            extra_headers: read_string(&mut self.stream, 4096)?,
+            expected_sha256: read_string(&mut self.stream, 65)?,
+            speed_limit_bps: read_u64(&mut self.stream)?,
+            ..DownloadDetails::default()
+        };
+        if include_auth {
+            details.auth_user = read_string(&mut self.stream, 128)?;
+            details.has_password = read_u8(&mut self.stream)? != 0;
+        }
+        Ok(Some(details))
+    }
+
+    fn send(&mut self, frame: &[u8]) -> Result<()> {
+        self.stream.write_all(frame).map_err(IpcError::Io)
+    }
+
+    /// Send an id-only command and read its one-byte `IpcResult`.
+    fn command(&mut self, frame: &[u8]) -> Result<IpcResult> {
+        self.send(frame)?;
+        IpcResult::try_from(u32::from(read_u8(&mut self.stream)?))
+    }
+}
+
+fn open_stream(path: &PathBuf, timeout: Duration) -> Result<UnixStream> {
+    let stream = UnixStream::connect(path).map_err(IpcError::Io)?;
+    if !timeout.is_zero() {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+    }
+    Ok(stream)
+}
+
+/// Connect and exchange `MSG_HELLO`. On failure, reconnect once and assume
+/// protocol v1, matching `ipc_client_connect_compatible()`.
+fn open_and_negotiate(path: &PathBuf, timeout: Duration) -> Result<(UnixStream, u16)> {
+    let mut stream = open_stream(path, timeout)?;
+    if stream.write_all(&encode_hello()).is_ok()
+        && let Ok(version) = read_u16(&mut stream)
+    {
+        return Ok((stream, version));
+    }
+
+    // An old daemon closes the connection instead of answering HELLO.
+    let stream = open_stream(path, timeout)?;
+    Ok((stream, 1))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    use std::thread;
+
+    fn push_row(
+        out: &mut Vec<u8>,
+        id: u32,
+        url: &str,
+        dest: &str,
+        status: &str,
+        progress: f32,
+        total_size: Option<u64>,
+    ) {
+        push_u32(out, id);
+        push_string(out, url);
+        push_string(out, dest);
+        push_string(out, status);
+        push_f32(out, progress);
+        if let Some(size) = total_size {
+            push_u64(out, size);
+        }
+    }
+
+    #[test]
+    fn header_encodes_native_layout() {
+        let frame = encode_hello();
+        assert_eq!(frame.len(), 8);
+        assert_eq!(&frame[..4], &0u32.to_ne_bytes());
+        assert_eq!(&frame[4..8], &(MsgType::Hello as u32).to_ne_bytes());
+
+        let header = decode_header(&frame).unwrap();
+        assert_eq!(
+            header,
+            MsgHeader {
+                length: 0,
+                msg_type: MsgType::Hello
+            }
+        );
+    }
+
+    #[test]
+    fn decode_header_rejects_short_unknown_and_oversized() {
+        assert!(decode_header(&[0u8; 7]).is_err());
+
+        let mut unknown = [0u8; 8];
+        unknown[4..].copy_from_slice(&99u32.to_ne_bytes());
+        assert!(matches!(
+            decode_header(&unknown),
+            Err(IpcError::Protocol(_))
+        ));
+
+        let mut oversized = [0u8; 8];
+        oversized[..4].copy_from_slice(&(MAX_FRAME_SIZE + 1).to_ne_bytes());
+        oversized[4..].copy_from_slice(&(MsgType::Hello as u32).to_ne_bytes());
+        assert!(matches!(
+            decode_header(&oversized),
+            Err(IpcError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn id_commands_have_expected_layout() {
+        for (frame, msg_type) in [
+            (encode_pause(0x0102_0304), MsgType::Pause),
+            (encode_resume(0x0102_0304), MsgType::Resume),
+            (encode_cancel(0x0102_0304), MsgType::Cancel),
+            (encode_refresh_url(0x0102_0304), MsgType::RefreshUrl),
+        ] {
+            assert_eq!(frame.len(), 12);
+            assert_eq!(&frame[..4], &4u32.to_ne_bytes());
+            assert_eq!(&frame[4..8], &(msg_type as u32).to_ne_bytes());
+            assert_eq!(&frame[8..], &0x0102_0304u32.to_ne_bytes());
+        }
+    }
+
+    #[test]
+    fn remove_download_has_flag_byte() {
+        let frame = encode_remove_download(9, true);
+        assert_eq!(frame.len(), 13);
+        assert_eq!(&frame[..4], &5u32.to_ne_bytes());
+        assert_eq!(
+            &frame[4..8],
+            &(MsgType::RemoveDownload as u32).to_ne_bytes()
+        );
+        assert_eq!(&frame[8..12], &9u32.to_ne_bytes());
+        assert_eq!(frame[12], 1);
+
+        let frame = encode_remove_download(9, false);
+        assert_eq!(frame[12], 0);
+    }
+
+    #[test]
+    fn list_requests_have_expected_layout() {
+        let all = encode_list_all();
+        assert_eq!(all.len(), 8);
+        assert_eq!(&all[4..8], &(MsgType::ListAll as u32).to_ne_bytes());
+
+        let page = encode_list_page_with_size(40, 25);
+        assert_eq!(page.len(), 16);
+        assert_eq!(&page[..4], &8u32.to_ne_bytes());
+        assert_eq!(
+            &page[4..8],
+            &(MsgType::ListPageWithSize as u32).to_ne_bytes()
+        );
+        assert_eq!(&page[8..12], &40u32.to_ne_bytes());
+        assert_eq!(&page[12..], &25u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn add_download_v3_serializes_options_json() {
+        let options = AddOptions {
+            cookie: Some("session=abc".into()),
+            referrer: Some("https://example.com/".into()),
+            extra_headers: Some("X-Test: 1\nX-Other: 2".into()),
+            expected_sha256: Some("deadbeef".into()),
+            speed_limit_bps: 4096,
+            auth_user: Some("user".into()),
+            auth_password: Some("secret".into()),
+            queue_id: 2,
+            auto_directory: true,
+        };
+        let frame = encode_add_download(
+            PROTOCOL_VERSION,
+            "https://example.com/file.bin",
+            "/tmp/file.bin",
+            &options,
+            true,
+        )
+        .unwrap();
+
+        let header = decode_header(&frame[..8]).unwrap();
+        assert_eq!(header.msg_type, MsgType::AddDownloadV3);
+        assert_eq!(header.length as usize, frame.len() - 8);
+
+        let mut reader = WireReader::new(&frame[8..]);
+        assert_eq!(
+            read_string(&mut reader, MAX_URL_LEN).unwrap(),
+            "https://example.com/file.bin"
+        );
+        assert_eq!(
+            read_string(&mut reader, MAX_PATH_LEN).unwrap(),
+            "/tmp/file.bin"
+        );
+        let json_text = read_string(&mut reader, MAX_OPTIONS_JSON).unwrap();
+        reader.finish().unwrap();
+
+        let json: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(json["auto_filename"], Value::Bool(true));
+        assert_eq!(json["auto_directory"], Value::Bool(true));
+        assert_eq!(json["queue_id"].as_u64(), Some(2));
+        assert_eq!(json["cookie"], "session=abc");
+        assert_eq!(json["referrer"], "https://example.com/");
+        assert_eq!(json["extra_headers"], "X-Test: 1\nX-Other: 2");
+        assert_eq!(json["expected_sha256"], "deadbeef");
+        assert_eq!(json["speed_limit_bps"].as_u64(), Some(4096));
+        assert_eq!(json["auth_user"], "user");
+        assert_eq!(json["auth_password"], "secret");
+    }
+
+    #[test]
+    fn add_download_selects_message_by_version() {
+        let options = AddOptions::default();
+
+        // v1/v2: auto naming is carried by the message type.
+        let legacy = encode_add_download(1, "https://a", "/tmp/a", &options, false).unwrap();
+        assert_eq!(
+            decode_header(&legacy[..8]).unwrap().msg_type,
+            MsgType::AddDownload
+        );
+        let auto = encode_add_download(2, "https://a", "/tmp/a", &options, true).unwrap();
+        assert_eq!(
+            decode_header(&auto[..8]).unwrap().msg_type,
+            MsgType::AddDownloadAuto
+        );
+
+        // v3-v5: type 42 with auto_filename, no auto_directory.
+        let v2 = encode_add_download(3, "https://a", "/tmp/a", &options, true).unwrap();
+        assert_eq!(
+            decode_header(&v2[..8]).unwrap().msg_type,
+            MsgType::AddDownloadV2
+        );
+        let mut reader = WireReader::new(&v2[8..]);
+        read_string(&mut reader, MAX_URL_LEN).unwrap();
+        read_string(&mut reader, MAX_PATH_LEN).unwrap();
+        let json: Value =
+            serde_json::from_str(&read_string(&mut reader, MAX_OPTIONS_JSON).unwrap()).unwrap();
+        assert_eq!(json["auto_filename"], Value::Bool(true));
+        assert!(json.get("auto_directory").is_none());
+
+        // v6+: type 50 with auto_directory.
+        let v3 = encode_add_download(6, "https://a", "/tmp/a", &options, false).unwrap();
+        assert_eq!(
+            decode_header(&v3[..8]).unwrap().msg_type,
+            MsgType::AddDownloadV3
+        );
+        let mut reader = WireReader::new(&v3[8..]);
+        read_string(&mut reader, MAX_URL_LEN).unwrap();
+        read_string(&mut reader, MAX_PATH_LEN).unwrap();
+        let json: Value =
+            serde_json::from_str(&read_string(&mut reader, MAX_OPTIONS_JSON).unwrap()).unwrap();
+        assert_eq!(json["auto_filename"], Value::Bool(false));
+        assert_eq!(json["auto_directory"], Value::Bool(false));
+    }
+
+    #[test]
+    fn add_download_validates_bounds_and_versions() {
+        let options = AddOptions::default();
+
+        let long_url = "a".repeat(MAX_URL_LEN);
+        assert!(matches!(
+            encode_add_download(17, &long_url, "/tmp/a", &options, false),
+            Err(IpcError::Protocol(_))
+        ));
+
+        let long_dest = "a".repeat(MAX_PATH_LEN);
+        assert!(matches!(
+            encode_add_download(17, "https://a", &long_dest, &options, false),
+            Err(IpcError::Protocol(_))
+        ));
+
+        let queued = AddOptions {
+            queue_id: 2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            encode_add_download(4, "https://a", "/tmp/a", &queued, false),
+            Err(IpcError::Unsupported {
+                feature: "queue_id",
+                required: 5,
+                daemon: 4
+            })
+        ));
+        assert!(encode_add_download(5, "https://a", "/tmp/a", &queued, false).is_ok());
+    }
+
+    #[test]
+    fn add_download_rejects_oversized_frame() {
+        let payload = vec![0u8; MAX_FRAME_SIZE as usize + 1];
+        assert!(matches!(
+            frame(MsgType::Hello, payload),
+            Err(IpcError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn add_response_decodes_result_and_id() {
+        let mut bytes = Vec::new();
+        push_u32(&mut bytes, IpcResult::Ok as u32);
+        push_u32(&mut bytes, 7);
+        let outcome = decode_add_response(&bytes).unwrap();
+        assert_eq!(
+            outcome,
+            AddOutcome {
+                result: IpcResult::Ok,
+                id: 7
+            }
+        );
+        assert!(!outcome.is_duplicate());
+
+        let mut duplicate = Vec::new();
+        push_u32(&mut duplicate, IpcResult::Rejected as u32);
+        push_u32(&mut duplicate, 12);
+        let outcome = decode_add_response(&duplicate).unwrap();
+        assert!(outcome.is_duplicate());
+
+        assert!(decode_add_response(&[0u8; 4]).is_err());
+
+        let mut unknown = Vec::new();
+        push_u32(&mut unknown, 9);
+        push_u32(&mut unknown, 1);
+        assert!(matches!(
+            decode_add_response(&unknown),
+            Err(IpcError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn list_all_response_decodes_rows() {
+        let mut response = Vec::new();
+        push_u32(&mut response, 2);
+        push_row(
+            &mut response,
+            1,
+            "https://example.com/ü.bin",
+            "/tmp/ü.bin",
+            "ACTIVE",
+            0.5,
+            None,
+        );
+        push_row(
+            &mut response,
+            2,
+            "https://example.com/b.bin",
+            "/tmp/b.bin",
+            "DONE",
+            1.0,
+            None,
+        );
+
+        let rows = decode_list_all_response(&response).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, 1);
+        assert_eq!(rows[0].url, "https://example.com/ü.bin");
+        assert_eq!(rows[0].dest_path, "/tmp/ü.bin");
+        assert_eq!(rows[0].status, "ACTIVE");
+        assert_eq!(rows[0].progress, 0.5);
+        assert_eq!(rows[0].total_size, None);
+        assert_eq!(rows[1].status, "DONE");
+    }
+
+    #[test]
+    fn list_all_response_rejects_excess_and_truncation() {
+        let mut too_many = Vec::new();
+        push_u32(&mut too_many, LIST_ALL_MAX + 1);
+        assert!(matches!(
+            decode_list_all_response(&too_many),
+            Err(IpcError::Protocol(_))
+        ));
+
+        let mut truncated = Vec::new();
+        push_u32(&mut truncated, 1);
+        push_u32(&mut truncated, 5);
+        assert!(decode_list_all_response(&truncated).is_err());
+
+        let mut trailing = Vec::new();
+        push_u32(&mut trailing, 0);
+        trailing.push(0xff);
+        assert!(matches!(
+            decode_list_all_response(&trailing),
+            Err(IpcError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn page_response_decodes_sizes() {
+        let mut response = Vec::new();
+        push_u32(&mut response, 42);
+        push_u32(&mut response, 2);
+        push_row(
+            &mut response,
+            3,
+            "https://example.com/c.bin",
+            "/tmp/c.bin",
+            "PAUSED",
+            0.25,
+            Some(1234),
+        );
+        push_row(
+            &mut response,
+            4,
+            "https://example.com/d.bin",
+            "/tmp/d.bin",
+            "DONE",
+            1.0,
+            Some(0),
+        );
+
+        let page = decode_page_response(&response).unwrap();
+        assert_eq!(page.total, 42);
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].total_size, Some(1234));
+        assert_eq!(page.rows[1].total_size, Some(0));
+    }
+
+    #[test]
+    fn string_decoder_rejects_overlong_and_invalid_utf8() {
+        let mut overlong = Vec::new();
+        push_u32(&mut overlong, MAX_URL_LEN as u32);
+        overlong.extend(std::iter::repeat_n(b'a', MAX_URL_LEN));
+        let mut reader = WireReader::new(&overlong);
+        assert!(matches!(
+            read_string(&mut reader, MAX_URL_LEN),
+            Err(IpcError::Protocol(_))
+        ));
+
+        let mut invalid = Vec::new();
+        push_u32(&mut invalid, 1);
+        invalid.push(0xff);
+        let mut reader = WireReader::new(&invalid);
+        assert!(matches!(
+            read_string(&mut reader, MAX_URL_LEN),
+            Err(IpcError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn empty_string_is_valid() {
+        let mut bytes = Vec::new();
+        push_u32(&mut bytes, 0);
+        let mut reader = WireReader::new(&bytes);
+        assert_eq!(read_string(&mut reader, MAX_URL_LEN).unwrap(), "");
+    }
+
+    #[test]
+    fn list_all_round_trips_over_socketpair() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let mut header = [0u8; 8];
+            server.read_exact(&mut header).unwrap();
+            assert_eq!(
+                decode_header(&header).unwrap(),
+                MsgHeader {
+                    length: 0,
+                    msg_type: MsgType::ListAll
+                }
+            );
+
+            let mut response = Vec::new();
+            push_u32(&mut response, 1);
+            push_row(
+                &mut response,
+                8,
+                "https://example.com/e.bin",
+                "/tmp/e.bin",
+                "QUEUED",
+                0.0,
+                None,
+            );
+            server.write_all(&response).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 1,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        let rows = ipc.list_all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 8);
+        assert_eq!(rows[0].status, "QUEUED");
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn pause_round_trips_over_socketpair() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let mut request = [0u8; 12];
+            server.read_exact(&mut request).unwrap();
+            assert_eq!(
+                decode_header(&request[..8]).unwrap(),
+                MsgHeader {
+                    length: 4,
+                    msg_type: MsgType::Pause
+                }
+            );
+            assert_eq!(&request[8..], &77u32.to_ne_bytes());
+            server.write_all(&[IpcResult::Ok as u8]).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 1,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        assert_eq!(ipc.pause(77).unwrap(), IpcResult::Ok);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn commands_gate_on_daemon_version() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 3,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+
+        assert!(matches!(
+            ipc.remove_download(1, false),
+            Err(IpcError::Unsupported {
+                feature: "remove_download",
+                required: 4,
+                daemon: 3
+            })
+        ));
+        assert!(matches!(
+            ipc.redownload(1),
+            Err(IpcError::Unsupported {
+                feature: "refresh_url",
+                required: 9,
+                daemon: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn subscribe_frames_name_the_right_message_type() {
+        let v1 = encode_subscribe();
+        assert_eq!(v1.len(), 8);
+        assert_eq!(decode_header(&v1).unwrap().msg_type, MsgType::Subscribe);
+
+        let v2 = encode_subscribe_v2();
+        assert_eq!(v2.len(), 8);
+        assert_eq!(decode_header(&v2).unwrap().msg_type, MsgType::SubscribeV2);
+    }
+
+    fn progress_v2_payload() -> Vec<u8> {
+        let mut payload = vec![0u8; PROGRESS_V2_SIZE];
+        payload[0..4].copy_from_slice(&7u32.to_ne_bytes());
+        payload[8..16].copy_from_slice(&1234u64.to_ne_bytes());
+        payload[16..24].copy_from_slice(&4096u64.to_ne_bytes());
+        payload[24..32].copy_from_slice(&512u64.to_ne_bytes());
+        payload[32..40].copy_from_slice(&42u64.to_ne_bytes());
+        payload[40..44].copy_from_slice(&0.5f32.to_ne_bytes());
+        payload[44..50].copy_from_slice(b"ACTIVE");
+        payload[68..72].copy_from_slice(b"boom");
+        payload
+    }
+
+    #[test]
+    fn progress_v2_uses_native_offsets_and_padding() {
+        let event = decode_progress_v2(&progress_v2_payload()).unwrap();
+        assert_eq!(
+            event,
+            EventProgressV2 {
+                download_id: 7,
+                bytes_received: 1234,
+                total_bytes: 4096,
+                speed_bps: 512,
+                eta_seconds: 42,
+                progress: 0.5,
+                status: "ACTIVE".to_string(),
+                error: "boom".to_string(),
+            }
+        );
+        assert_eq!(PROGRESS_V2_SIZE, 328);
+        assert!(decode_progress_v2(&[0u8; 16]).is_err());
+    }
+
+    #[test]
+    fn decode_event_reads_v1_and_v2_frames() {
+        let mut v1 = Vec::new();
+        push_u32(&mut v1, 11);
+        push_f32(&mut v1, 0.25);
+        push_string(&mut v1, "PAUSED");
+        let header = MsgHeader {
+            length: v1.len() as u32,
+            msg_type: MsgType::StatusEvent,
+        };
+        assert_eq!(
+            decode_event(header, &v1).unwrap(),
+            Some(IpcEvent::Status(StatusEvent {
+                id: 11,
+                progress: 0.25,
+                status: Some("PAUSED".to_string()),
+            }))
+        );
+
+        let payload = progress_v2_payload();
+        let header = MsgHeader {
+            length: payload.len() as u32,
+            msg_type: MsgType::StatusEventV2,
+        };
+        match decode_event(header, &payload).unwrap() {
+            Some(IpcEvent::ProgressV2(event)) => assert_eq!(event.download_id, 7),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // A v2 frame with the wrong size is ignored rather than decoded.
+        let short = MsgHeader {
+            length: 4,
+            msg_type: MsgType::StatusEventV2,
+        };
+        assert_eq!(decode_event(short, &[0u8; 4]).unwrap(), None);
+
+        // Non-event frames are ignored.
+        let ignored = MsgHeader {
+            length: 0,
+            msg_type: MsgType::Hello,
+        };
+        assert_eq!(decode_event(ignored, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn page_with_category_decodes_category_ids() {
+        let mut response = Vec::new();
+        push_u32(&mut response, 5);
+        push_u32(&mut response, 1);
+        push_u32(&mut response, 3);
+        push_string(&mut response, "https://example.com/c.bin");
+        push_string(&mut response, "/tmp/c.bin");
+        push_string(&mut response, "ACTIVE");
+        push_f32(&mut response, 0.5);
+        push_u64(&mut response, 999);
+        push_u32(&mut response, 4);
+
+        let page = decode_page_with_category_response(&response).unwrap();
+        assert_eq!(page.total, 5);
+        assert_eq!(page.rows[0].category_id, 4);
+        assert_eq!(page.rows[0].total_size, Some(999));
+    }
+
+    #[test]
+    fn category_records_use_native_layout() {
+        let mut record = vec![0u8; CATEGORY_V1_SIZE];
+        record[0..4].copy_from_slice(&3u32.to_ne_bytes());
+        record[4..9].copy_from_slice(b"Video");
+        record[132..139].copy_from_slice(b"mp4,mkv");
+        record[644..657].copy_from_slice(b"/home/me/Vids");
+        record[1672..1680].copy_from_slice(&1700000000i64.to_ne_bytes());
+
+        let categories = decode_category_records(1, &record).unwrap();
+        assert_eq!(
+            categories,
+            vec![CategoryRecord {
+                id: 3,
+                name: "Video".to_string(),
+                extensions: "mp4,mkv".to_string(),
+                default_dir: "/home/me/Vids".to_string(),
+                created_at: 1_700_000_000,
+            }]
+        );
+
+        assert!(decode_category_records(MAX_CATEGORIES + 1, &[]).is_err());
+        assert!(decode_category_records(1, &record[..10]).is_err());
+    }
+
+    #[test]
+    fn next_event_reads_one_framed_event() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let payload = progress_v2_payload();
+        let server_thread = thread::spawn(move || {
+            server
+                .write_all(&encode_header(MsgType::StatusEventV2, payload.len() as u32))
+                .unwrap();
+            server.write_all(&payload).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 2,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        match ipc.next_event().unwrap() {
+            EventRead::Event(IpcEvent::ProgressV2(event)) => {
+                assert_eq!(event.download_id, 7)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn get_details_decodes_v2_options() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let mut request = [0u8; 12];
+            server.read_exact(&mut request).unwrap();
+            assert_eq!(
+                &request[4..8],
+                &(MsgType::GetDetailsV2 as u32).to_ne_bytes()
+            );
+
+            let mut response = vec![1u8];
+            push_string(&mut response, "session=abc");
+            push_string(&mut response, "https://example.com/");
+            push_string(&mut response, "X-Test: 1");
+            push_string(&mut response, "deadbeef");
+            push_u64(&mut response, 4096);
+            push_string(&mut response, "alice");
+            response.push(1);
+            server.write_all(&response).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 2,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        let details = ipc.get_details(7).unwrap().expect("details exist");
+        assert_eq!(details.cookie, "session=abc");
+        assert_eq!(details.referrer, "https://example.com/");
+        assert_eq!(details.extra_headers, "X-Test: 1");
+        assert_eq!(details.expected_sha256, "deadbeef");
+        assert_eq!(details.speed_limit_bps, 4096);
+        assert_eq!(details.auth_user, "alice");
+        assert!(details.has_password);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn get_details_reports_a_missing_row() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server_thread = thread::spawn(move || {
+            let mut request = [0u8; 12];
+            server.read_exact(&mut request).unwrap();
+            server.write_all(&[0u8]).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 2,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        assert_eq!(ipc.get_details(99).unwrap(), None);
+        server_thread.join().unwrap();
+    }
+}

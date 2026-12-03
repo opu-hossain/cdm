@@ -5,6 +5,7 @@ set(TEST_SOURCES
     test_db.c
     test_file_io.c
     test_finalize.c
+    test_format.c
     test_ipc.c
     test_curl_client.c
     test_log.c
@@ -16,8 +17,6 @@ set(TEST_SOURCES
     test_engine_runner.c
     test_worker_pool.c
     test_path.c
-    test_gui_controller.c
-    test_gui_popup.c
     test_config.c
     test_i18n.c
     test_url.c
@@ -32,16 +31,6 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
     if(TEST_NAME STREQUAL test_engine_runner)
         target_sources(${TEST_NAME} PRIVATE
             ${CMAKE_SOURCE_DIR}/src/engine/engine_runner.c
-        )
-    elseif(TEST_NAME STREQUAL test_gui_controller)
-        target_sources(${TEST_NAME} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_controller.c
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_client.c
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_model.c
-        )
-    elseif(TEST_NAME STREQUAL test_gui_popup)
-        target_sources(${TEST_NAME} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_popup.c
         )
     elseif(TEST_NAME STREQUAL test_tray AND DOWNLOADMGR_ENABLE_TRAY
            AND CMAKE_SYSTEM_NAME STREQUAL "Linux"

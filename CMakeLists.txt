@@ -153,6 +153,7 @@ set(PLATFORM_SOURCES
 
 set(UTILS_SOURCES
     src/utils/config.c
+    src/utils/format.c
     src/utils/i18n.c
     src/utils/log.c
     src/utils/notify.c
@@ -239,7 +240,9 @@ add_custom_command(
     VERBATIM
 )
 
-# Main executable (CLI / GUI / daemon)
+# Main executable (CLI / daemon / browser popup).
+# The desktop UI lives in cdm-gui; the remaining SDL/Nuklear code renders only
+# the browser download confirmation popup.
 add_executable(cdm
     "${GUI_FONT_HEADER}"
     src/main.c
@@ -247,12 +250,6 @@ add_executable(cdm
     src/gui/gui_backend_sdl.c
     src/gui/browser_popup.c
     src/native_host/browser_install.c
-    src/gui/gui_controller.c
-    src/gui/gui_nuklear.c
-    src/gui/gui_popup.c
-    src/gui/theme.c
-    src/gui/gui_client.c
-    src/gui/gui_model.c
     src/daemon/daemon.c
 )
 downloadmgr_enable_warnings(cdm)
@@ -275,6 +272,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(UNIX)
     target_link_libraries(cdm PRIVATE m)
+endif()
+
+# Rust/GPUI frontend. `cdm gui` execs a sibling `cdm-gui` binary; there is no
+# C desktop fallback. Keep this opt-in so the daemon/CLI-only build still works
+# without a cargo toolchain, and install `cdm-gui` separately when disabled.
+option(DOWNLOADMGR_BUILD_RUST_GUI
+       "Build the Rust/GPUI frontend (cdm-gui) with cargo" OFF)
+if(DOWNLOADMGR_BUILD_RUST_GUI)
+    find_program(CARGO_EXECUTABLE cargo REQUIRED)
+    set(CDM_GUI_BINARY "${CMAKE_CURRENT_BINARY_DIR}/cdm-gui")
+    add_custom_target(cdm_gui ALL
+        COMMAND "${CARGO_EXECUTABLE}" build --release
+                --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/Cargo.toml"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target/release/cdm-gui"
+                "${CDM_GUI_BINARY}"
+        COMMENT "Building Rust/GPUI frontend (cdm-gui)"
+        VERBATIM
+    )
+    install(PROGRAMS "${CDM_GUI_BINARY}" DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 # Browser native host executable
@@ -387,7 +404,7 @@ set(CPACK_PACKAGE_NAME "cdm")
 set(CPACK_PACKAGE_VENDOR "Core Download Manager")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Core Download Manager")
 set(CPACK_PACKAGE_DESCRIPTION
-    "Core Download Manager (cdm) is a segmented download manager with a CLI, an SDL2/Nuklear GUI, a resident daemon, and optional Chromium/Firefox browser integration.")
+    "Core Download Manager (cdm) is a segmented download manager with a Rust/GPUI desktop client, a CLI, a resident daemon, and optional Chromium/Firefox browser integration.")
 set(CPACK_PACKAGE_CONTACT "Core Download Manager maintainers")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/opu-hossain/cdm")
 

@@ -5,6 +5,7 @@ build-asan/
 build-deb/
 build-rpm/
 _CPack_Packages/
+cdm-gui/target
 
 # Package artifacts
 *.deb

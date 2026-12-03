@@ -16,11 +16,51 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Forward declarations for the three entry points */
 int run_daemon(void);
-int run_gui(void);
 int run_cli(int argc, char **argv);
+
+/**
+ * Replace this process with the Rust/GPUI frontend.
+ * Look at $CDM_GUI_BINARY, then next to the current executable, then $PATH.
+ * Returns only when cdm-gui cannot be executed.
+ */
+static void exec_rust_gui(void) {
+  char exe_path[1024] = {0};
+  get_self_exe_path(exe_path, sizeof(exe_path));
+
+  char candidate[1024] = {0};
+  const char *override = getenv("CDM_GUI_BINARY");
+  if (override && override[0] != '\0')
+    snprintf(candidate, sizeof(candidate), "%s", override);
+
+  if (candidate[0] == '\0' && exe_path[0] != '\0') {
+    char *slash = strrchr(exe_path, '/');
+    if (slash) {
+      size_t dir_len = (size_t)(slash - exe_path) + 1;
+      if (dir_len + strlen("cdm-gui") < sizeof(candidate)) {
+        memcpy(candidate, exe_path, dir_len);
+        strcpy(candidate + dir_len, "cdm-gui");
+      }
+    }
+  }
+
+  char *const gui_argv[] = {(char *)"cdm-gui", NULL};
+  if (candidate[0] != '\0')
+    execv(candidate, gui_argv);
+  execvp("cdm-gui", gui_argv);
+}
+
+/** Report that the desktop client is built/installed separately from `cdm`. */
+static int gui_unavailable(void) {
+  fprintf(stderr,
+          "cdm: cdm-gui was not found. Build it with "
+          "`cmake -DDOWNLOADMGR_BUILD_RUST_GUI=ON`, or install cdm-gui "
+          "next to cdm or on PATH.\n");
+  return 1;
+}
 
 /**
  * Make sure the daemon is running.
@@ -63,7 +103,8 @@ int main(int argc, char **argv) {
   log_init(NULL, LOG_INFO);
 
   /* Lifecycle commands do not need configuration; run_daemon loads it. */
-  if (argc >= 2 && strcmp(argv[1], "daemon") == 0) {
+  if (argc >= 2 &&
+      (strcmp(argv[1], "daemon") == 0 || strcmp(argv[1], "--daemon") == 0)) {
     if (argc == 2)
       return run_daemon();
     if (argc == 3 && (strcmp(argv[2], "enable") == 0 ||
@@ -83,7 +124,8 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     if (ensure_daemon_running() != 0)
       return 1;
-    return run_gui();
+    exec_rust_gui();
+    return gui_unavailable();
   }
 
   const char *mode = argv[1];
@@ -91,7 +133,8 @@ int main(int argc, char **argv) {
   if (strcmp(mode, "gui") == 0 || strcmp(mode, "ui") == 0) {
     if (ensure_daemon_running() != 0)
       return 1;
-    return run_gui();
+    exec_rust_gui();
+    return gui_unavailable();
   }
 
   if (strcmp(mode, "cli") == 0) {
@@ -116,7 +159,7 @@ int main(int argc, char **argv) {
   /* User-friendly usage (not a log message). */
   fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli]\n", argv[0]);
   fprintf(stderr, "  daemon  — Run in background or manage login autostart\n");
-  fprintf(stderr, "  gui     — Open the graphical interface (default)\n");
+  fprintf(stderr, "  gui     — Open the Rust graphical client (default)\n");
   fprintf(stderr, "  cli     — Command-line interface\n");
   return 1;
 }

@@ -4,11 +4,11 @@
 #include "browser_popup.h"
 
 #include "gui_backend_sdl.h"
-#include "gui_model.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
 #include "../platform/open_path.h"
 #include "../utils/config.h"
+#include "../utils/format.h"
 #include "../utils/i18n.h"
 #include "../utils/path.h"
 #include "../vendor/tinyfiledialogs.h"
@@ -395,13 +395,13 @@ static void draw_progress(struct nk_context *ctx, PopupState *state,
   char speed[80], eta[80];
   if (state->has_v2) {
     char amount_per_second[32], formatted_eta[32];
-    gui_format_bytes(state->rich_progress.speed_bps, amount_per_second,
+    format_bytes(state->rich_progress.speed_bps, amount_per_second,
                      sizeof(amount_per_second));
     int written = snprintf(speed, sizeof(speed), "%s: %s/s",
                            tr("gui.speed"), amount_per_second);
     if (written < 0 || (size_t)written >= sizeof(speed))
       speed[0] = '\0';
-    gui_format_eta(state->rich_progress.eta_seconds, formatted_eta,
+    format_eta(state->rich_progress.eta_seconds, formatted_eta,
                    sizeof(formatted_eta));
     written = snprintf(eta, sizeof(eta), "%s: %s",
                        tr("gui.time_remaining"),

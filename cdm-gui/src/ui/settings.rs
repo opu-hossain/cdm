@@ -1,0 +1,712 @@
+use crate::config::UiSettings;
+use crate::ipc::IpcResult;
+use crate::theme::ThemePalette;
+use gpui::{
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Stateful, Window, div,
+    prelude::*, px, relative,
+};
+
+use super::editing::{EditResult, EditState, TextTarget};
+use super::{RootView, color, colors, dialogs};
+
+#[derive(Clone, Copy)]
+enum SettingsField {
+    Directory,
+    ProxyUrl,
+    ProxyUser,
+    ProxyPassword,
+    UserAgent,
+    MaxConcurrent,
+    RetryAttempts,
+    RetryBase,
+    RetryMax,
+    MaxSpeed,
+    MaxConnections,
+    ConnectTimeout,
+    TransferTimeout,
+}
+
+impl SettingsField {
+    fn target(self) -> TextTarget {
+        match self {
+            Self::Directory => TextTarget::SettingsDirectory,
+            Self::ProxyUrl => TextTarget::SettingsProxyUrl,
+            Self::ProxyUser => TextTarget::SettingsProxyUser,
+            Self::ProxyPassword => TextTarget::SettingsProxyPassword,
+            Self::UserAgent => TextTarget::SettingsUserAgent,
+            Self::MaxConcurrent => TextTarget::SettingsMaxConcurrent,
+            Self::RetryAttempts => TextTarget::SettingsRetryAttempts,
+            Self::RetryBase => TextTarget::SettingsRetryBase,
+            Self::RetryMax => TextTarget::SettingsRetryMax,
+            Self::MaxSpeed => TextTarget::SettingsMaxSpeed,
+            Self::MaxConnections => TextTarget::SettingsMaxConnections,
+            Self::ConnectTimeout => TextTarget::SettingsConnectTimeout,
+            Self::TransferTimeout => TextTarget::SettingsTransferTimeout,
+        }
+    }
+
+    fn value(self, settings: &UiSettings) -> &str {
+        match self {
+            Self::Directory => &settings.default_directory,
+            Self::ProxyUrl => &settings.proxy_url,
+            Self::ProxyUser => &settings.proxy_username,
+            Self::ProxyPassword => &settings.proxy_password,
+            Self::UserAgent => &settings.user_agent,
+            Self::MaxConcurrent => &settings.max_concurrent,
+            Self::RetryAttempts => &settings.retry_attempts,
+            Self::RetryBase => &settings.retry_base_delay,
+            Self::RetryMax => &settings.retry_max_delay,
+            Self::MaxSpeed => &settings.max_speed,
+            Self::MaxConnections => &settings.max_connections,
+            Self::ConnectTimeout => &settings.connect_timeout,
+            Self::TransferTimeout => &settings.transfer_timeout,
+        }
+    }
+
+    fn set(self, settings: &mut UiSettings, value: String) {
+        match self {
+            Self::Directory => settings.default_directory = value,
+            Self::ProxyUrl => settings.proxy_url = value,
+            Self::ProxyUser => settings.proxy_username = value,
+            Self::ProxyPassword => settings.proxy_password = value,
+            Self::UserAgent => settings.user_agent = value,
+            Self::MaxConcurrent => settings.max_concurrent = value,
+            Self::RetryAttempts => settings.retry_attempts = value,
+            Self::RetryBase => settings.retry_base_delay = value,
+            Self::RetryMax => settings.retry_max_delay = value,
+            Self::MaxSpeed => settings.max_speed = value,
+            Self::MaxConnections => settings.max_connections = value,
+            Self::ConnectTimeout => settings.connect_timeout = value,
+            Self::TransferTimeout => settings.transfer_timeout = value,
+        }
+    }
+}
+
+impl RootView {
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live {
+            self.settings = UiSettings::load();
+        }
+        self.settings_open = true;
+        self.settings_message = None;
+        let directory = self.settings.default_directory.clone();
+        self.begin_text_edit(TextTarget::SettingsDirectory, &directory);
+        window.focus(&self.dialog_focus.settings_directory, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_message = None;
+        cx.notify();
+    }
+
+    fn edit_settings_field(
+        &mut self,
+        field: SettingsField,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let target = field.target();
+        let current = field.value(&self.settings).to_string();
+        if let EditResult::Changed(value) =
+            self.edit_text(target, &current, target.capacity(), event, cx)
+        {
+            field.set(&mut self.settings, value);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_proxy_mode(&mut self, cx: &mut Context<Self>) {
+        self.settings.proxy_mode = (self.settings.proxy_mode + 1) % 3;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_clipboard_monitor(&mut self, cx: &mut Context<Self>) {
+        self.settings.clipboard_monitor = !self.settings.clipboard_monitor;
+        cx.notify();
+    }
+
+    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.settings.save() {
+            self.settings_message = Some(error);
+            cx.notify();
+            return;
+        }
+
+        let reload = self.daemon.as_mut().map(|daemon| daemon.reload_config());
+        self.model.default_folder = self.settings.default_directory.clone();
+        // `draw_settings()` adopts the saved directory for the next Add and
+        // clears the explicit-folder flag.
+        let add = &mut self.model.downloads.dialogs.add;
+        add.folder = self.settings.default_directory.clone();
+        add.folder_explicit = false;
+        match reload {
+            Some(Ok(IpcResult::Ok)) => {
+                self.settings_open = false;
+                self.settings_message = None;
+            }
+            Some(Ok(result)) => {
+                self.settings_message = Some(format!(
+                    "Saved, but the daemon did not apply the settings ({result})."
+                ));
+            }
+            Some(Err(error)) => {
+                self.settings_message = Some(format!(
+                    "Saved, but could not reload settings in the daemon: {error}"
+                ));
+            }
+            None => {
+                self.settings_message = Some(
+                    "Saved, but the daemon is not connected; settings will apply when it starts."
+                        .to_string(),
+                );
+            }
+        }
+        cx.notify();
+    }
+}
+
+pub(super) fn dialog(
+    settings: &UiSettings,
+    open: bool,
+    message: Option<&str>,
+    focus: &dialogs::DialogFocus,
+    edit: &EditState,
+    window: &Window,
+    cx: &mut Context<RootView>,
+) -> Option<Stateful<Div>> {
+    if !open {
+        return None;
+    }
+    let palette = colors();
+    let body = div()
+        .id("settings-fields")
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .flex_1()
+        .min_h(px(0.))
+        .px(px(20.))
+        .py(px(16.))
+        .overflow_y_scroll()
+        .child(section("General", palette))
+        .child(field_label("Monitor clipboard for URLs", palette))
+        .child(settings_button(
+            "settings-clipboard",
+            if settings.clipboard_monitor {
+                "On"
+            } else {
+                "Off"
+            },
+            false,
+            palette,
+            cx,
+            |this, cx| this.toggle_clipboard_monitor(cx),
+        ))
+        .child(directory_setting(
+            settings,
+            &focus.settings_directory,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-max-concurrent",
+            "Maximum concurrent downloads (1-64)",
+            SettingsField::MaxConcurrent,
+            &settings.max_concurrent,
+            "3",
+            &focus.settings_max_concurrent,
+            edit,
+            window,
+            cx,
+        ))
+        .child(section("Connections", palette))
+        .child(text_setting(
+            "settings-max-connections",
+            "Connections per download (1-16)",
+            SettingsField::MaxConnections,
+            &settings.max_connections,
+            "8",
+            &focus.settings_max_connections,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-connect-timeout",
+            "Connect timeout (seconds)",
+            SettingsField::ConnectTimeout,
+            &settings.connect_timeout,
+            "10",
+            &focus.settings_connect_timeout,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-transfer-timeout",
+            "Transfer timeout (seconds)",
+            SettingsField::TransferTimeout,
+            &settings.transfer_timeout,
+            "30",
+            &focus.settings_transfer_timeout,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-user-agent",
+            "User agent",
+            SettingsField::UserAgent,
+            &settings.user_agent,
+            "cdm/0.1",
+            &focus.settings_user_agent,
+            edit,
+            window,
+            cx,
+        ))
+        .child(section("Retries", palette))
+        .child(text_setting(
+            "settings-retry-attempts",
+            "Maximum retry attempts (0-100)",
+            SettingsField::RetryAttempts,
+            &settings.retry_attempts,
+            "5",
+            &focus.settings_retry_attempts,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-retry-base",
+            "Retry base delay (seconds)",
+            SettingsField::RetryBase,
+            &settings.retry_base_delay,
+            "2",
+            &focus.settings_retry_base,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-retry-max",
+            "Retry maximum delay (seconds)",
+            SettingsField::RetryMax,
+            &settings.retry_max_delay,
+            "60",
+            &focus.settings_retry_max,
+            edit,
+            window,
+            cx,
+        ))
+        .child(section("Bandwidth", palette))
+        .child(text_setting(
+            "settings-max-speed",
+            "Global speed limit (bytes/sec)",
+            SettingsField::MaxSpeed,
+            &settings.max_speed,
+            "0",
+            &focus.settings_max_speed,
+            edit,
+            window,
+            cx,
+        ))
+        .child(caption("0 disables the limit entirely.", palette))
+        .child(section("Proxy", palette))
+        .child(field_label("Mode", palette))
+        .child(settings_button(
+            "settings-proxy-mode",
+            proxy_mode_label(settings.proxy_mode),
+            false,
+            palette,
+            cx,
+            |this, cx| this.cycle_proxy_mode(cx),
+        ))
+        .child(text_setting(
+            "settings-proxy-url",
+            "Proxy URL",
+            SettingsField::ProxyUrl,
+            &settings.proxy_url,
+            "http://proxy.example:8080",
+            &focus.settings_proxy_url,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-proxy-user",
+            "Username",
+            SettingsField::ProxyUser,
+            &settings.proxy_username,
+            "",
+            &focus.settings_proxy_user,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-proxy-password",
+            "Password",
+            SettingsField::ProxyPassword,
+            &settings.proxy_password,
+            "",
+            &focus.settings_proxy_password,
+            edit,
+            window,
+            cx,
+        ))
+        .child(caption(
+            "Settings are saved to ~/.local/share/cdm/config.toml and reloaded by the daemon.",
+            palette,
+        ));
+
+    let footer = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(20.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(color(palette.border))
+        .child(div().flex_1())
+        .child(settings_button(
+            "settings-cancel",
+            "Cancel",
+            false,
+            palette,
+            cx,
+            |this, cx| {
+                this.close_settings(cx);
+            },
+        ))
+        .child(settings_button(
+            "settings-save",
+            "Save settings",
+            true,
+            palette,
+            cx,
+            |this, cx| {
+                this.save_settings(cx);
+            },
+        ));
+
+    Some(
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(color(palette.modal_shade))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_settings(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-dialog")
+                    .w(px(520.))
+                    .max_h(relative(0.85))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(10.))
+                    .bg(color(palette.surface))
+                    .border_1()
+                    .border_color(color(palette.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(dialog_header(palette, cx))
+                    .child(body)
+                    .child(settings_message(message, palette))
+                    .child(footer),
+            ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn directory_setting(
+    settings: &UiSettings,
+    focus: &FocusHandle,
+    edit: &EditState,
+    window: &Window,
+    cx: &mut Context<RootView>,
+) -> Div {
+    let palette = colors();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(field_label("Default download directory", palette))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    dialogs::text_input(
+                        "settings-directory",
+                        TextTarget::SettingsDirectory,
+                        &settings.default_directory,
+                        "/home/user/Downloads",
+                        focus,
+                        edit,
+                        window,
+                        move |this, event, cx| {
+                            this.edit_settings_field(SettingsField::Directory, event, cx)
+                        },
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w(px(0.)),
+                )
+                .child(browse_button(cx)),
+        )
+}
+
+fn browse_button(cx: &mut Context<RootView>) -> Stateful<Div> {
+    let palette = colors();
+    div()
+        .id("settings-browse")
+        .h(px(34.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(color(palette.surface2))
+        .text_color(color(palette.text))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .hover(|style| style.bg(color(palette.border)))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.pick_settings_directory(window, cx);
+        }))
+        .debug_selector(|| "settings-browse".to_string())
+        .child("Browse")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_setting(
+    id: &'static str,
+    label: &'static str,
+    field: SettingsField,
+    value: &str,
+    placeholder: &str,
+    focus: &FocusHandle,
+    edit: &EditState,
+    window: &Window,
+    cx: &mut Context<RootView>,
+) -> Div {
+    dialogs::text_field(
+        id,
+        field.target(),
+        label,
+        value,
+        placeholder,
+        focus,
+        edit,
+        window,
+        move |this, event, cx| this.edit_settings_field(field, event, cx),
+        cx,
+    )
+}
+
+fn dialog_header(palette: &ThemePalette, cx: &mut Context<RootView>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(48.))
+        .px(px(18.))
+        .border_b_1()
+        .border_color(color(palette.border))
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::BOLD)
+                .child("Settings"),
+        )
+        .child(
+            div()
+                .id("settings-close")
+                .ml_auto()
+                .w(px(26.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .text_size(px(16.))
+                .text_color(color(palette.muted))
+                .cursor_pointer()
+                .debug_selector(|| "settings-close".to_string())
+                .hover(|style| {
+                    style
+                        .bg(color(palette.surface2))
+                        .text_color(color(palette.text))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
+                .child("×"),
+        )
+}
+
+fn section(label: &'static str, palette: &ThemePalette) -> Div {
+    div()
+        .pt(px(6.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color(palette.muted))
+        .child(label.to_uppercase())
+}
+
+fn caption(label: &'static str, palette: &ThemePalette) -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(color(palette.muted))
+        .child(label)
+}
+
+fn field_label(label: &'static str, palette: &ThemePalette) -> Div {
+    div()
+        .text_size(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color(palette.text))
+        .child(label)
+}
+
+fn proxy_mode_label(mode: u8) -> &'static str {
+    match mode {
+        1 => "HTTP proxy",
+        2 => "SOCKS5 proxy",
+        _ => "No proxy",
+    }
+}
+
+fn settings_message(message: Option<&str>, palette: &ThemePalette) -> Div {
+    div()
+        .min_h(px(24.))
+        .px(px(20.))
+        .pb(px(4.))
+        .text_size(px(11.))
+        .text_color(if message.is_some() {
+            color(palette.amber)
+        } else {
+            color(palette.muted)
+        })
+        .child(message.unwrap_or("").to_string())
+}
+
+fn settings_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    palette: &ThemePalette,
+    cx: &mut Context<RootView>,
+    action: impl Fn(&mut RootView, &mut Context<RootView>) + 'static,
+) -> Stateful<Div> {
+    let background = if primary {
+        palette.accent
+    } else {
+        palette.surface2
+    };
+    let foreground = if primary { palette.bg } else { palette.text };
+    div()
+        .id(id)
+        .h(px(34.))
+        .min_w(px(88.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(color(background))
+        .text_color(color(foreground))
+        .text_size(px(12.))
+        .when(primary, |element| element.font_weight(FontWeight::BOLD))
+        .cursor_pointer()
+        .hover(|style| style.bg(color(palette.border)))
+        .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+        .debug_selector(move || id.to_string())
+        .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ClipboardItem, Modifiers, TestAppContext};
+
+    #[gpui::test]
+    fn settings_fields_accept_typing_and_paste(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx
+            .debug_bounds("action-settings")
+            .expect("settings button is rendered");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("settings-max-concurrent").is_some());
+        assert!(cx.debug_bounds("settings-proxy-user").is_some());
+        assert!(cx.debug_bounds("settings-proxy-password").is_some());
+        assert!(cx.debug_bounds("settings-browse").is_some());
+
+        let field = cx
+            .debug_bounds("settings-max-concurrent")
+            .expect("numeric field is rendered");
+        cx.simulate_click(field.center(), Modifiers::none());
+        cx.write_to_clipboard(ClipboardItem::new_string("12".to_string()));
+        cx.simulate_keystrokes("ctrl-v");
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.settings.max_concurrent.clone()),
+            "312"
+        );
+    }
+
+    #[gpui::test]
+    fn close_button_dismisses_settings(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx
+            .debug_bounds("action-settings")
+            .expect("settings button is rendered");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let close = cx
+            .debug_bounds("settings-close")
+            .expect("close button is rendered");
+        cx.simulate_click(close.center(), Modifiers::none());
+        assert!(!view.read_with(cx, |view, _| view.settings_open));
+    }
+
+    #[gpui::test]
+    fn clipboard_toggle_flips_the_saved_value(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx
+            .debug_bounds("action-settings")
+            .expect("settings button is rendered");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let toggle = cx
+            .debug_bounds("settings-clipboard")
+            .expect("clipboard toggle is rendered");
+        let before = view.read_with(cx, |view, _| view.settings.clipboard_monitor);
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.settings.clipboard_monitor),
+            !before
+        );
+    }
+}
