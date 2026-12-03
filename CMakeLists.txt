@@ -302,11 +302,13 @@ if(DOWNLOADMGR_BUILD_RUST_GUI)
     find_program(CARGO_EXECUTABLE cargo REQUIRED)
     set(CDM_GUI_BINARY "${CMAKE_CURRENT_BINARY_DIR}/cdm-gui")
     add_custom_target(cdm_gui ALL
-        COMMAND "${CARGO_EXECUTABLE}" build --release
-                --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/Cargo.toml"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target/release/cdm-gui"
-                "${CDM_GUI_BINARY}"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DCARGO_EXECUTABLE=${CARGO_EXECUTABLE}"
+                "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/Cargo.toml"
+                "-DSOURCE_BINARY=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target/release/cdm-gui"
+                "-DDESTINATION=${CDM_GUI_BINARY}"
+                "-DLOG_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildRustGui.cmake"
         COMMENT "Building Rust/GPUI frontend (cdm-gui)"
         VERBATIM
     )
@@ -490,7 +492,20 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS "libnotify4, libsdl2-2.0-0, libepoxy0, libgl1, 
 set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
-set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+
+# Map CMake's processor name onto Debian's architecture names instead of
+# hard-coding amd64, so arm64 and 32-bit package builds are labelled correctly.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "arm64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(armv7l|armv6l|armhf)$")
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "armhf")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x86)$")
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "i386")
+else()
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
 set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/opu-hossain/cdm")
 set(CPACK_DEBIAN_PACKAGE_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA

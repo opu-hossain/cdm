@@ -5,6 +5,7 @@ build-asan/
 build-deb/
 build-rpm/
 _CPack_Packages/
+dist/
 cdm-gui/target
 
 # Package artifacts

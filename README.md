@@ -1,6 +1,6 @@
 # Core Download Manager (cdm)
 
-cdm is a cross-platform download manager written in pure C11, with a CLI, a background daemon, an SDL2/Nuklear GUI, and optional browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.3.1-rc1` release is Linux-only (DEB and RPM assets plus an in-repo Arch PKGBUILD), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
+cdm is a Linux download manager with a C11 core (download engine, SQLite persistence, daemon, CLI, and browser native host) and a Rust/GPUI desktop client. It offers optional Chromium and Firefox browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.3.1-rc1` release is Linux-only (DEB and RPM assets plus an in-repo Arch PKGBUILD), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
 
 ## Status
 
@@ -12,7 +12,7 @@ The cross-platform goal is architectural rather than shipped: the download engin
 
 - **Reliable downloads:** HTTP(S), segmented transfer, resume with ETag/Last-Modified checks, retries, SHA-256 verification, speed limits, and HTTP/SOCKS5 proxies.
 - **Organization:** SQLite history, named queues with schedules and optional completion actions, and categories that route files into folders.
-- **Desktop GUI:** Add single or multiple URLs, manage downloads and queues, see speed and ETA, search history, choose Light/Dark/System theme, and switch between English and Spanish.
+- **Desktop GUI:** A Rust/GPUI client (`cdm-gui`) for adding single or multiple URLs, managing downloads and queues, viewing speed and ETA, searching history, choosing Light/Dark/System theme, and switching between English and Spanish. `cdm gui` execs the sibling `cdm-gui` binary.
 - **CLI:** Add, pause, resume, cancel, list, and export/import settings and history as JSON.
 - **Browser handoff:** Optional Chrome/Chromium and Firefox extensions offer supported downloads for confirmation; filters, context menus, and optional site-specific browser-session sharing are available.
 - **Video:** Download videos from the in-page control, including available YouTube resolutions and supported streaming video. See [video downloads](#video-downloads).
@@ -20,12 +20,12 @@ The cross-platform goal is architectural rather than shipped: the download engin
 
 ## Install a locally built package
 
-Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.3.1-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.3.1-rc1-linux-amd64.deb` and `cdm-0.3.1-rc1-linux-x86_64.rpm`.
+Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB and RPM packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). The in-repo Arch PKGBUILD currently builds the C core (daemon, CLI, browser host); build `cdm-gui` from source with the option below if you need the desktop client on Arch. Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.3.1-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.3.1-rc1-linux-amd64.deb` and `cdm-0.3.1-rc1-linux-x86_64.rpm`.
 
 ### Debian or Ubuntu
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G DEB
 sudo apt install ./cdm-0.3.1-rc1-Linux.deb
 ```
@@ -33,7 +33,7 @@ sudo apt install ./cdm-0.3.1-rc1-Linux.deb
 ### Fedora or RHEL
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G RPM
 sudo dnf install ./cdm-0.3.1-rc1-Linux.rpm
 ```
@@ -57,7 +57,7 @@ writes `/etc/xdg/autostart/cdm-daemon.desktop`, so it needs administrator access
 ```sh
 git clone https://github.com/opu-hossain/cdm.git
 cd cdm
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build -j
 sudo cmake --install build
 /usr/local/bin/cdm daemon status

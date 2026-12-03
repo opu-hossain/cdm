@@ -2,6 +2,14 @@
 
 These notes describe the current source and packaging configuration. This draft does not state that a tag or downloadable package has been published.
 
+## Unreleased — Rust/GPUI desktop client
+
+- The desktop client moved from the in-tree C/Nuklear implementation to a separate Rust/GPUI binary, `cdm-gui`. The C binary still dispatches `cdm gui`/`cdm ui` by executing a sibling `cdm-gui`, and reports an actionable error when the client is not installed. The browser confirmation popup remains C/SDL2.
+- `cdm-gui` holds IPC framing, daemon state, filtering/search, settings parsing, logging, and theme selection in pure Rust modules with unit tests; GPUI views stay declarative. `cargo fmt --check`, `cargo clippy --all-targets --locked`, and `cargo test --locked` (148 tests, 2 ignored) pass locally.
+- CMake keeps the Rust client opt-in with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`. The DEB and RPM packages enable it, install `cdm-gui` beside `cdm`, and add the Rust toolchain and X11/Wayland build dependencies to the dependency scripts and CI. The Arch PKGBUILD currently builds the C core only; the dependency script still installs the Rust GUI build prerequisites for source builds.
+- Added a CI Rust GUI job (format, lint, tests) and enabled the GUI in the Fedora RPM dry run and both release package jobs. The release workflows now target Fedora 44 instead of the end-of-life Fedora 41 image.
+- Distro packaging now validates that DEB/RPM artifacts contain `cdm-gui`, and Debian package architecture names are mapped from the build processor instead of being hard-coded to `amd64`.
+
 ## Unreleased — settings phase 4 (polish)
 
 - The Rust client now applies `ui.theme` (System/Light/Dark) live, follows the OS dark-mode appearance, previews changes in the Settings dialog, and restores the saved theme on cancel. `ui.locale` stays hidden until the GPUI client has a translated catalog.
@@ -20,7 +28,7 @@ These notes describe the current source and packaging configuration. This draft 
 - Added System/Light/Dark GUI palettes and a settings selector. On Linux, System reads the XDG Settings portal; unavailable preference falls back to light. Added stable `tr()` keys with built-in English and an installed Spanish catalog. `[ui] locale` takes effect after restart.
 - Added disabled-by-default `[security] scanner_command` and quoted `scanner_args`. Every published HTTP, HLS and DASH output is scanned before scheduler completion, including DASH companion audio. A nonzero exit, launch failure or 120-second timeout attempts a private `.quarantine` move and records nonretryable `Blocked by scanner`; a failed move can leave the original path under ERROR. Scanner command/args are included in JSON only with `--include-secrets`.
 - Added a [Windows/macOS port plan](platform-port.md) covering local IPC, daemon/process/file primitives, desktop integration, browser registration and packaging. Neither platform is supported yet.
-- On 2026-09-28, full Debug, Release and ASan builds each passed 41/41 CTest targets. The TSan build succeeded, but 24 Criterion targets aborted before assertions; a standalone one-assertion reproduction has the same runner failure. The user accepted this tooling exception for wrap-up, without a claim of race-free Criterion coverage. Staged daemon-status and native-host protocol smoke passed; the GUI started with SDL's offscreen driver. Loopback HLS/DASH downloads produced playable video and audio. Release-desktop visual checks, installed Chromium/Firefox offers, and target-distro package installation remain on the [release checklist](RELEASE_CHECKLIST.md).
+- On 2026-09-28, full Debug, Release and ASan builds each passed 41/41 CTest targets. The TSan build succeeded, but 24 Criterion targets aborted before assertions; a standalone one-assertion reproduction has the same runner failure. The user accepted this tooling exception for wrap-up, without a claim of race-free Criterion coverage. Staged daemon-status and native-host protocol smoke passed. Loopback HLS/DASH downloads produced playable video and audio. Release-desktop visual checks, installed Chromium/Firefox offers, and target-distro package installation remain on the [release checklist](RELEASE_CHECKLIST.md).
 
 ## Unreleased — phase 4 media (implementation complete; release gates open)
 
@@ -70,7 +78,7 @@ These notes describe the current source and packaging configuration. This draft 
 
 ## Linux scope
 
-cdm provides a command-line interface, a background daemon, and an SDL2/Nuklear GUI. It downloads HTTP(S) URLs with segmented transfer and resume, stores its queue in SQLite, and supports per-user XDG login autostart. The CLI offers `add`, `pause`, `resume`, `cancel`, and paginated `list` commands.
+cdm provides a command-line interface, a background daemon, and a Rust/GPUI desktop client (`cdm-gui`). It downloads HTTP(S) URLs with segmented transfer and resume, stores its queue in SQLite, and supports per-user XDG login autostart. The CLI offers `add`, `pause`, `resume`, `cancel`, and paginated `list` commands.
 
 Chrome, Chromium, and Firefox extensions can hand supported URL-only GET downloads to cdm through a native messaging host. The extensions require manual installation and per-user host registration. Browser cancellation is best effort; authenticated, POST, Blob, and data URL downloads are outside this integration's current scope. See [browser integration](browser-integration.md).
 
@@ -78,9 +86,9 @@ Windows and macOS are not yet supported.
 
 ## Packaging
 
-CMake can build DEB and RPM packages. The Arch PKGBUILD and local release helper can build an Arch package. All package targets install `cdm`, `cdm_native_host`, the desktop launcher, browser extension files, and an XDG autostart entry. The autostart entry starts the daemon at the next graphical login; it does not start it during package installation. See [daemon startup](daemon-autostart.md).
+CMake can build DEB and RPM packages. The Arch PKGBUILD and local release helper can build an Arch package. The DEB/RPM targets install `cdm`, `cdm-gui`, `cdm_native_host`, the desktop launcher, browser extension files, and an XDG autostart entry. The Arch package installs the same files without `cdm-gui`. The autostart entry starts the daemon at the next graphical login; it does not start it during package installation. See [daemon startup](daemon-autostart.md).
 
-Local Arch-host CPack generation produced DEB and RPM files with the expected installed file list. These are smoke artifacts, not target-distro release validation: the Arch-host DEB lacks automatically discovered non-GUI runtime dependencies, and the RPM auto-requires this host's glibc/libxml versions. The release workflows build on Ubuntu 24.04 and Fedora 41 respectively; inspect and install those outputs on their target systems before publishing.
+Local Arch-host CPack generation produced DEB and RPM files with the expected installed file list, including `cdm-gui`. These are smoke artifacts, not target-distro release validation: the Arch-host DEB lacks automatically discovered non-GUI runtime dependencies, and the RPM auto-requires this host's glibc/libxml versions. The release workflows build on Ubuntu 24.04 and Fedora 44 respectively; inspect and install those outputs on their target systems before publishing.
 
 The configured version is `0.3.1-rc1` (CPack package version `0.3.1~rc1`). Local CPack artifacts use names such as `cdm-0.3.1-rc1-Linux.deb` and `cdm-0.3.1-rc1-Linux.rpm`. Release workflows copy them to architecture-specific names before upload. These names describe build output, not a published download URL.
 

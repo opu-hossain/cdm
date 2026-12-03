@@ -141,12 +141,16 @@ jobs:
       - name: Install build dependencies
         run: ./packaging/deps/deb.sh
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Configure build
         run: >
           cmake -S . -B build
           -DBUILD_TESTING=ON
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_INSTALL_PREFIX=/usr
+          -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 
       - name: Build and test
         run: |
@@ -179,6 +183,7 @@ jobs:
           package_path="${{ steps.package.outputs.path }}"
           dpkg-deb --info "$package_path" >/dev/null
           dpkg-deb --contents "$package_path" | grep -q './usr/bin/cdm$'
+          dpkg-deb --contents "$package_path" | grep -q './usr/bin/cdm-gui$'
           dpkg-deb --contents "$package_path" | grep -q './usr/bin/cdm_native_host$'
 
       - name: Upload DEB artifact
@@ -194,8 +199,8 @@ jobs:
     needs: validate
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    container: fedora:41
-    timeout-minutes: 45
+    container: fedora:44
+    timeout-minutes: 60
     steps:
       - name: Bootstrap container tools
         run: dnf install -y git tar curl which findutils
@@ -215,6 +220,7 @@ jobs:
           -DBUILD_TESTING=OFF
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_INSTALL_PREFIX=/usr
+          -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 
       - name: Build
         run: cmake --build build-rpm --parallel "$(nproc)"
@@ -245,6 +251,7 @@ jobs:
           package_path="${{ steps.package.outputs.path }}"
           rpm -qpi "$package_path" >/dev/null
           rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm'
+          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm-gui'
           rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm_native_host'
           rpm -qpR "$package_path" >/dev/null
 

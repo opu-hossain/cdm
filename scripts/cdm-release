@@ -68,8 +68,10 @@ make_source_tarball() {
     mkdir -p "$stage/cdm-${version}"
     rsync -a \
         --exclude='.git' \
-        --exclude='build*' \
-        --exclude='_CPack_Packages' \
+        --exclude='/build*/' \
+        --exclude='/_CPack_Packages/' \
+        --exclude='/dist/' \
+        --exclude='/cdm-gui/target/' \
         --exclude='*.deb' \
         --exclude='*.rpm' \
         --exclude='*.pkg.tar.zst' \
@@ -77,6 +79,7 @@ make_source_tarball() {
         --exclude='packaging/arch/src' \
         --exclude='packaging/arch/cdm-*.tar.gz' \
         --exclude='.cache' \
+        --exclude='opencode.json' \
         --exclude='PLAN.md' \
         --exclude='PROJECT_CONTEXT.md' \
         --exclude='docs/agent-log.md' \
@@ -104,6 +107,7 @@ build_deb() {
     compute_versions
     has dpkg-deb || die "install dpkg (Arch: sudo pacman -S dpkg)"
     has dpkg-shlibdeps || warn "dpkg-shlibdeps missing — Depends will be incomplete; install dpkg"
+    has file || warn "file utility missing — CPack cannot generate DEB dependencies"
 
     info "Building DEB (${PKG_VERSION})"
     rm -rf build-deb _CPack_Packages
@@ -111,7 +115,9 @@ build_deb() {
 
     cmake -S . -B build-deb \
         -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_TESTING=OFF
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DDOWNLOADMGR_BUILD_RUST_GUI=ON
     cmake --build build-deb -j"$(nproc)"
     cpack --config build-deb/CPackConfig.cmake -G DEB
 
@@ -138,13 +144,15 @@ build_rpm() {
     rm -rf build-rpm _CPack_Packages
     find . -maxdepth 1 -name '*.rpm' -delete
 
-    podman run --rm -v "$ROOT:/src:Z" -w /src fedora:41 bash -lc '
+    local fedora_image="${CDM_FEDORA_IMAGE:-fedora:44}"
+    podman run --rm -v "$ROOT:/src:Z" -w /src "$fedora_image" bash -lc '
         set -euo pipefail
         ./packaging/deps/rpm.sh >/dev/null
         cmake -S . -B build-rpm \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
-            -DCMAKE_INSTALL_PREFIX=/usr
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DDOWNLOADMGR_BUILD_RUST_GUI=ON
         cmake --build build-rpm -j"$(nproc)"
         cpack --config build-rpm/CPackConfig.cmake -G RPM
     '
@@ -286,7 +294,7 @@ make_tag() {
 # Housekeeping.
 clean_all() {
     info "Cleaning build trees and artifacts"
-    rm -rf build build-asan build-deb build-rpm _CPack_Packages
+    rm -rf build build-* _CPack_Packages dist
     rm -rf packaging/arch/src packaging/arch/pkg packaging/arch/PKGBUILD.bak
     find . -maxdepth 1 -name '*.deb' -delete
     find . -maxdepth 1 -name '*.rpm' -delete
@@ -312,9 +320,10 @@ doctor() {
 
     info "Required tools"
     local t
-    for t in git cmake cpack rsync; do
+    for t in git cmake cpack rsync file; do
         if has "$t"; then ok "  $t"; else warn "  missing: $t"; fail=1; fi
     done
+    if has cargo; then ok "  cargo"; else warn "  missing: cargo (needed for: cdm-gui / packaged GUI)"; fi
     for t in makepkg updpkgsums; do
         if has "$t"; then ok "  $t"; else warn "  missing: $t (needed for: cdm-release arch)"; fi
     done

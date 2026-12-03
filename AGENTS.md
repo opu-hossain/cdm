@@ -12,7 +12,7 @@ ctest --test-dir build --output-on-failure
 
 - `BUILD_TESTING=ON` requires Criterion. A fresh configure builds tests by default; an existing `build/` may have it cached `OFF`, so reconfigure or use a new directory.
 - Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. ffmpeg and yt-dlp are optional runtime tools, never bundled.
-- The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo. Without it, `cdm gui` reports that `cdm-gui` is missing; there is no C GUI fallback.
+- The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB and RPM packages enable it and install `cdm-gui`; the Arch PKGBUILD currently builds the C core only. Without it, `cdm gui` reports that `cdm-gui` is missing. There is no C GUI fallback.
 - Single test: `ctest --test-dir build -R test_db --output-on-failure`. For Criterion filtering, run the binary directly: `build/tests/test_db --filter 'pattern'` (note `test_dash`/`test_hls` are built at `build/`, not `build/tests/`).
 - Run one Python integration test directly with the binary: `python3 tests/test_cli_list.py build/cdm`.
 - Sanitizers: `-DDOWNLOADMGR_SANITIZER=address|undefined|thread` (GCC/Clang only).
@@ -21,7 +21,7 @@ ctest --test-dir build --output-on-failure
 
 ## Tests
 
-- Full suite is 42 tests and about a minute locally; all C/Python/JS tests use loopback or mocks, no external network.
+- Full suite is 51 tests and about 90 seconds locally; all C/Python/JS tests use loopback or mocks, no external network.
 - Integration tests isolate state with temp `HOME`, `XDG_RUNTIME_DIR`, and `DOWNLOADMGR_ROOT`, and start the daemon with a pty. This matters: `cdm daemon` double-forks and detaches when stdin is not a TTY, so a plain background launch from a script will lose the process.
 - New C tests go in `tests/CMakeLists.txt` `TEST_SOURCES`; Python/Node tests are registered there too and skipped when the interpreter is absent. Some tests compile extra source files or use linker wrapping (`test_scheduler`), so follow the existing per-test branches.
 

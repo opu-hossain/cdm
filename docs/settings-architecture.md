@@ -32,9 +32,9 @@ global preferences into SQLite.
 | GUI read/write | Rust parses and writes the file directly | `cdm-gui/src/config.rs` |
 | Export/import | C reads/writes settings inside the JSON bundle | `src/persistence/export.c` |
 
-Both the C GUI and the Rust GUI use the file. The Rust GUI writes TOML itself,
-then asks the daemon to reload. The daemon also rewrites the file during a
-replace-import.
+The Rust GUI uses the file directly; the CLI goes through the daemon. The GUI
+writes TOML itself, then asks the daemon to reload. The daemon also rewrites
+the file during a replace-import.
 
 ## 2. Problems found in the current implementation
 
