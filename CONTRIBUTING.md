@@ -6,7 +6,7 @@ cdm currently builds and packages for Linux. Windows and macOS are not yet suppo
 
 - A C11 compiler (GCC or Clang), CMake 3.20+, Python 3, and pkg-config.
 - Development files for libcurl 7.60+, SQLite 3.24+, libnotify, SDL2, libepoxy, OpenGL, GLib/GIO, OpenSSL Crypto, and libxml2 2.9+.
-- Rust 1.85+ with Cargo to build the `cdm-gui` desktop client. The DEB and RPM packages include `cdm-gui`; the in-repo Arch PKGBUILD currently builds the C core only. A current toolchain from [rustup](https://rustup.rs/) is the simplest way to get one. The desktop client also needs the X11/Wayland development headers for xkbcommon, xcb, Wayland, fontconfig, and FreeType.
+- Rust 1.85+ with Cargo to build the `cdm-gui` desktop client. The DEB, RPM, and Arch packages include `cdm-gui`. A current toolchain from [rustup](https://rustup.rs/) is the simplest way to get one. The desktop client also needs the X11/Wayland development headers for xkbcommon, xcb, Wayland, fontconfig, and FreeType.
 - Optional: libsecret 0.18+ to store the proxy password in the desktop keyring. Without it, cdm uses `CDM_PROXY_PASSWORD` or the plaintext `0600` config fallback.
 - Criterion when configuring with `-DBUILD_TESTING=ON`.
 - Git and the `file` utility (CPack uses `file` to discover package dependencies).
@@ -25,7 +25,7 @@ ctest --test-dir build --output-on-failure
 
 Use `-DCMAKE_BUILD_TYPE=Debug` for a debug build. Project warnings are on by default and can be disabled with `-DDOWNLOADMGR_ENABLE_WARNINGS=OFF`. GCC and Clang builds accept `-DDOWNLOADMGR_SANITIZER=address`, `undefined`, or `thread`.
 
-The C build produces the daemon, CLI, browser popup, and native messaging host without Cargo. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB and RPM packages enable this option; the Arch PKGBUILD currently does not.
+The C build produces the daemon, CLI, browser popup, and native messaging host without Cargo. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB, RPM, and Arch packages enable this option.
 
 The executable is `build/cdm`; the native messaging host is `build/cdm_native_host`; the desktop client, when enabled, is `build/cdm-gui`. To install from source using the configured prefix:
 
@@ -49,7 +49,7 @@ Keep socket I/O, framing, filtering, and config parsing in the pure Rust modules
 
 ## Build packages
 
-Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM packages include the desktop client. Package output names follow `.release.toml`, currently `0.3.1-rc1`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md).
+Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.3.1-rc1`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). The release workflow also builds the portable tarball (`packaging/tarball/`) and AppImage (`packaging/appimage/`), and publishes the AUR (`packaging/aur/`), APT (`packaging/apt/`), Fedora COPR (`packaging/fedora/`), and Flatpak (`packaging/flatpak/`) metadata.
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
@@ -58,16 +58,26 @@ cpack --config build/CPackConfig.cmake -G DEB
 cpack --config build/CPackConfig.cmake -G RPM
 ```
 
-Build the Arch package from the local checkout with `./scripts/cdm-release arch` on an Arch system with the tools in `packaging/deps/arch.sh`. The public PKGBUILD fetches a tagged source archive and requires that tag to exist. Do not publish a PKGBUILD with `sha256sums=('SKIP')` without generating and reviewing a checksum.
+Build the Arch package from the local checkout with `./scripts/cdm-release arch` on an Arch system with the tools in `packaging/deps/arch.sh`. The public source PKGBUILD fetches a tagged source archive and requires that tag to exist; `packaging/aur/cdm-bin` consumes the published binary Arch asset instead. Do not publish a source PKGBUILD with `sha256sums=('SKIP')` without generating and reviewing a checksum. `./scripts/cdm-release bundle` and `./scripts/cdm-release appimage` build the portable tarball and AppImage into `dist/`; the AppImage needs `linuxdeploy` on `PATH` or `CDM_APPIMAGE_DOWNLOAD_TOOLS=1`.
 
 Use `./scripts/cdm-release bump rc [N]`, `bump rcreset`, `bump stable`, or
 `bump patch|minor|major` to change release versions. The command updates
-`.release.toml`, the Arch PKGBUILD, browser manifest base versions, and current
-version references in the README, contribution guide, release notes and
-checklist. Browser manifests use numeric `MAJOR.MINOR.PATCH`; the RC number is
-carried by package metadata and tags. A version change resets release checklist
-boxes so each candidate is verified separately. Review the resulting diff and
-commit it before tagging.
+`.release.toml`, the Arch and AUR PKGBUILDs, the Fedora spec, the Flatpak
+manifest, `install.sh`, browser manifest versions, the Cargo metadata, current
+version references in the README and contribution guide, and the checklist, and
+adds a section to [CHANGELOG.md](CHANGELOG.md) for the new version. Older
+changelog sections and historical release notes are never rewritten. Browser
+manifests use four numeric components (`MAJOR.MINOR.PATCH.RC`, with `0` for
+stable); package metadata and tags carry the SemVer RC form. A version change
+resets release checklist boxes so each candidate is verified separately. Review
+the resulting diff and commit it before tagging.
+
+`./scripts/cdm-release tag` creates a signed tag when `user.signingkey` or
+`tag.gpgSign` is configured and refuses to create an unsigned stable tag; see
+[key rotation](docs/key-rotation.md). CI verifies the tag with
+`scripts/verify-release-tag.py`. Release builds can be made reproducible with
+`-DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON` and a fixed `SOURCE_DATE_EPOCH`; see
+[reproducible builds](docs/reproducible-builds.md).
 
 ## Submit a change
 

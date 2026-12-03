@@ -62,6 +62,8 @@ pub enum DaemonEvent {
     QueuesChanged,
     /// The daemon's settings changed; adopt the new version and values.
     ConfigChanged(Value),
+    /// A release became available; adopt the daemon's status object.
+    UpdateAvailable(Value),
 }
 
 impl From<EventProgressV2> for ProgressV2 {
@@ -224,6 +226,16 @@ impl DaemonClient {
         self.retry(|client| client.config_set(request))
     }
 
+    /// Fetch the daemon-owned update status (protocol v19+).
+    pub fn update_status(&mut self) -> ipc::Result<Value> {
+        self.retry(IpcClient::update_status)
+    }
+
+    /// Ask the daemon to run an update check (protocol v19+).
+    pub fn update_check(&mut self, force: bool) -> ipc::Result<Value> {
+        self.retry(|client| client.update_check(force))
+    }
+
     pub fn pause(&mut self, id: u32) -> ipc::Result<IpcResult> {
         self.retry(|client| client.pause(id))
     }
@@ -333,6 +345,11 @@ fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
                 }
                 Ok(EventRead::Event(IpcEvent::ConfigChanged(value))) => {
                     if tx.send(DaemonEvent::ConfigChanged(value)).is_err() {
+                        return;
+                    }
+                }
+                Ok(EventRead::Event(IpcEvent::UpdateAvailable(value))) => {
+                    if tx.send(DaemonEvent::UpdateAvailable(value)).is_err() {
                         return;
                     }
                 }

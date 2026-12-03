@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Protocol version advertised by this client's build of the daemon.
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// Maximum request payload accepted by the daemon (`IPC_MAX_FRAME_SIZE`).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024;
@@ -153,6 +153,11 @@ pub enum MsgType {
     ConfigSetV1 = 69,
     ConfigSchemaV1 = 70,
     ConfigChangedV1 = 71,
+    UpdateStatusV1 = 72,
+    UpdateCheckV1 = 73,
+    UpdateDownloadV1 = 74,
+    UpdateApplyV1 = 75,
+    UpdateAvailableV1 = 76,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -216,6 +221,11 @@ impl TryFrom<u32> for MsgType {
             69 => ConfigSetV1,
             70 => ConfigSchemaV1,
             71 => ConfigChangedV1,
+            72 => UpdateStatusV1,
+            73 => UpdateCheckV1,
+            74 => UpdateDownloadV1,
+            75 => UpdateApplyV1,
+            76 => UpdateAvailableV1,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -410,6 +420,8 @@ pub enum IpcEvent {
     ProgressV2(EventProgressV2),
     /// The daemon's configuration changed (protocol v18+).
     ConfigChanged(Value),
+    /// A release became available (protocol v19+).
+    UpdateAvailable(Value),
 }
 
 /// Outcome of reading one frame from a subscribed socket.
@@ -597,6 +609,31 @@ pub fn encode_config_get() -> Vec<u8> {
 /// `MSG_CONFIG_SET_V1`: JSON body, length-prefixed JSON reply.
 pub fn encode_config_set(body: &[u8]) -> Result<Vec<u8>> {
     frame(MsgType::ConfigSetV1, body.to_vec())
+}
+
+/// `MSG_UPDATE_STATUS_V1`: empty request, length-prefixed JSON reply.
+pub fn encode_update_status() -> Vec<u8> {
+    frame(MsgType::UpdateStatusV1, Vec::new()).expect("update status frame is always valid")
+}
+
+/// `MSG_UPDATE_CHECK_V1`: optional `{"force":true}` body.
+pub fn encode_update_check(force: bool) -> Vec<u8> {
+    let payload = if force {
+        br#"{"force":true}"#.to_vec()
+    } else {
+        Vec::new()
+    };
+    frame(MsgType::UpdateCheckV1, payload).expect("update check frame is always valid")
+}
+
+/// `MSG_UPDATE_DOWNLOAD_V1` (reserved for the verified-download phase).
+pub fn encode_update_download() -> Vec<u8> {
+    frame(MsgType::UpdateDownloadV1, Vec::new()).expect("update download frame is always valid")
+}
+
+/// `MSG_UPDATE_APPLY_V1` (reserved for the verified-apply phase).
+pub fn encode_update_apply() -> Vec<u8> {
+    frame(MsgType::UpdateApplyV1, Vec::new()).expect("update apply frame is always valid")
 }
 
 /// `MSG_CATEGORY_LIST_V1` (type 51): empty request, count plus raw rows.
@@ -1025,6 +1062,12 @@ pub fn decode_event(header: MsgHeader, payload: &[u8]) -> Result<Option<IpcEvent
             })?;
             Ok(Some(IpcEvent::ConfigChanged(value)))
         }
+        MsgType::UpdateAvailableV1 => {
+            let value = serde_json::from_slice(payload).map_err(|error| {
+                IpcError::Protocol(format!("invalid update-available JSON: {error}"))
+            })?;
+            Ok(Some(IpcEvent::UpdateAvailable(value)))
+        }
         _ => Ok(None),
     }
 }
@@ -1298,6 +1341,61 @@ impl IpcClient {
         let body = serde_json::to_vec(request)
             .map_err(|error| IpcError::Protocol(format!("config request: {error}")))?;
         self.send(&encode_config_set(&body)?)?;
+        self.read_json_reply()
+    }
+
+    /// `MSG_UPDATE_STATUS_V1` (protocol v19+): the daemon's current update
+    /// status, including the install source and last known release.
+    pub fn update_status(&mut self) -> Result<Value> {
+        if self.version < 19 {
+            return Err(IpcError::Unsupported {
+                feature: "update_status",
+                required: 19,
+                daemon: self.version,
+            });
+        }
+        self.send(&encode_update_status())?;
+        self.read_json_reply()
+    }
+
+    /// `MSG_UPDATE_CHECK_V1` (protocol v19+): ask the daemon to run a check.
+    /// The daemon performs the network request on a worker thread; the reply
+    /// is the same status object as [`Self::update_status`].
+    pub fn update_check(&mut self, force: bool) -> Result<Value> {
+        if self.version < 19 {
+            return Err(IpcError::Unsupported {
+                feature: "update_check",
+                required: 19,
+                daemon: self.version,
+            });
+        }
+        self.send(&encode_update_check(force))?;
+        self.read_json_reply()
+    }
+
+    /// `MSG_UPDATE_DOWNLOAD_V1`: reserved until verified download lands.
+    pub fn update_download(&mut self) -> Result<Value> {
+        if self.version < 19 {
+            return Err(IpcError::Unsupported {
+                feature: "update_download",
+                required: 19,
+                daemon: self.version,
+            });
+        }
+        self.send(&encode_update_download())?;
+        self.read_json_reply()
+    }
+
+    /// `MSG_UPDATE_APPLY_V1`: reserved until verified apply lands.
+    pub fn update_apply(&mut self) -> Result<Value> {
+        if self.version < 19 {
+            return Err(IpcError::Unsupported {
+                feature: "update_apply",
+                required: 19,
+                daemon: self.version,
+            });
+        }
+        self.send(&encode_update_apply())?;
         self.read_json_reply()
     }
 
@@ -2238,6 +2336,97 @@ mod tests {
         match ipc.next_event().unwrap() {
             EventRead::Event(IpcEvent::ConfigChanged(value)) => {
                 assert_eq!(value["version"], 9)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn update_encoders_use_protocol_v19_messages() {
+        let frame = encode_update_status();
+        assert_eq!(&frame[..4], &0u32.to_ne_bytes());
+        assert_eq!(
+            &frame[4..8],
+            &(MsgType::UpdateStatusV1 as u32).to_ne_bytes()
+        );
+
+        let frame = encode_update_check(true);
+        let body = br#"{"force":true}"#;
+        assert_eq!(&frame[..4], &(body.len() as u32).to_ne_bytes());
+        assert_eq!(&frame[4..8], &(MsgType::UpdateCheckV1 as u32).to_ne_bytes());
+        assert_eq!(&frame[8..], body);
+
+        let frame = encode_update_check(false);
+        assert_eq!(&frame[..4], &0u32.to_ne_bytes());
+        assert_eq!(&frame[4..8], &(MsgType::UpdateCheckV1 as u32).to_ne_bytes());
+    }
+
+    #[test]
+    fn update_status_reads_json_and_gates_on_v19() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let reply = br#"{"ok":true,"available":false,"latest_version":""}"#.to_vec();
+        let server_thread = thread::spawn(move || {
+            let mut request = [0u8; 8];
+            server.read_exact(&mut request).unwrap();
+            server
+                .write_all(&(reply.len() as u32).to_ne_bytes())
+                .unwrap();
+            server.write_all(&reply).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 19,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        let value = ipc.update_status().unwrap();
+        assert_eq!(value["available"], false);
+        server_thread.join().unwrap();
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut old = IpcClient {
+            stream: client,
+            version: 18,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        match old.update_status() {
+            Err(IpcError::Unsupported { required, .. }) => assert_eq!(required, 19),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn next_event_decodes_update_available_json() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let payload = br#"{"ok":true,"available":true,"latest_version":"0.4.0"}"#.to_vec();
+        let server_thread = thread::spawn(move || {
+            server
+                .write_all(&encode_header(
+                    MsgType::UpdateAvailableV1,
+                    payload.len() as u32,
+                ))
+                .unwrap();
+            server.write_all(&payload).unwrap();
+        });
+
+        let mut ipc = IpcClient {
+            stream: client,
+            version: 19,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+        };
+        match ipc.next_event().unwrap() {
+            EventRead::Event(IpcEvent::UpdateAvailable(value)) => {
+                assert_eq!(value["latest_version"], "0.4.0")
             }
             other => panic!("unexpected event: {other:?}"),
         }

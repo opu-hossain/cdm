@@ -36,6 +36,11 @@ pub struct UiSettings {
     pub retry_base_delay: String,
     pub retry_max_delay: String,
     pub max_speed: String,
+    pub update_mode: String,
+    pub update_channel: String,
+    pub update_check_interval: String,
+    pub update_base_url: String,
+    pub update_pinned_version: String,
 }
 
 impl Default for UiSettings {
@@ -60,6 +65,11 @@ impl Default for UiSettings {
             retry_base_delay: schema::RETRY_BASE_DELAY_SEC.default.to_string(),
             retry_max_delay: schema::RETRY_MAX_DELAY_SEC.default.to_string(),
             max_speed: schema::THROTTLE_MAX_SPEED_BYTES_PER_SEC.default.to_string(),
+            update_mode: schema::UPDATE_MODE.default.to_string(),
+            update_channel: schema::UPDATE_CHANNEL.default.to_string(),
+            update_check_interval: schema::UPDATE_CHECK_INTERVAL_HOURS.default.to_string(),
+            update_base_url: schema::UPDATE_BASE_URL.default.to_string(),
+            update_pinned_version: schema::UPDATE_PINNED_VERSION.default.to_string(),
         }
     }
 }
@@ -182,6 +192,31 @@ impl UiSettings {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         }
+        if let Some(update) = group(config, "update") {
+            if let Some(mode) = update.get("mode").and_then(Value::as_str)
+                && schema::UPDATE_MODE_CHOICES.contains(&mode)
+            {
+                settings.update_mode = mode.to_string();
+            }
+            if let Some(channel) = update.get("channel").and_then(Value::as_str)
+                && schema::UPDATE_CHANNEL_CHOICES.contains(&channel)
+            {
+                settings.update_channel = channel.to_string();
+            }
+            read_number(
+                update,
+                "check_interval_hours",
+                schema::UPDATE_CHECK_INTERVAL_HOURS.min,
+                schema::UPDATE_CHECK_INTERVAL_HOURS.max,
+                &mut settings.update_check_interval,
+            );
+            if let Some(url) = update.get("base_url").and_then(Value::as_str) {
+                settings.update_base_url = url.to_string();
+            }
+            if let Some(version) = update.get("pinned_version").and_then(Value::as_str) {
+                settings.update_pinned_version = version.to_string();
+            }
+        }
 
         settings
     }
@@ -222,6 +257,13 @@ impl UiSettings {
             "ui": {
                 "clipboard_monitor": self.clipboard_monitor,
                 "theme": self.theme,
+            },
+            "update": {
+                "mode": self.update_mode,
+                "channel": self.update_channel,
+                "check_interval_hours": values.update_check_interval,
+                "base_url": self.update_base_url,
+                "pinned_version": self.update_pinned_version,
             },
             "proxy": proxy,
         }))
@@ -318,6 +360,32 @@ impl UiSettings {
                 field.min, field.max
             )
         })?;
+        if !schema::UPDATE_MODE_CHOICES.contains(&self.update_mode.as_str()) {
+            return Err("Choose a valid update mode.".to_string());
+        }
+        if !schema::UPDATE_CHANNEL_CHOICES.contains(&self.update_channel.as_str()) {
+            return Err("Choose a valid update channel.".to_string());
+        }
+        let field = schema::UPDATE_CHECK_INTERVAL_HOURS;
+        let update_check_interval = parse_range(&self.update_check_interval, field.min, field.max)
+            .ok_or_else(|| {
+                format!(
+                    "Update check interval must be between {} and {} hours.",
+                    field.min, field.max
+                )
+            })?;
+        if self.update_base_url.len() > schema::UPDATE_BASE_URL.max_len {
+            return Err(format!(
+                "Update manifest URL must be at most {} characters.",
+                schema::UPDATE_BASE_URL.max_len
+            ));
+        }
+        if !self.update_pinned_version.is_empty()
+            && (!valid_semver(&self.update_pinned_version)
+                || self.update_pinned_version.len() > schema::UPDATE_PINNED_VERSION.max_len)
+        {
+            return Err("Pinned version must be SemVer, or empty.".to_string());
+        }
         Ok(ValidatedSettings {
             max_concurrent,
             max_connections,
@@ -327,6 +395,7 @@ impl UiSettings {
             retry_base_delay,
             retry_max_delay,
             max_speed,
+            update_check_interval,
         })
     }
 }
@@ -340,6 +409,7 @@ struct ValidatedSettings {
     retry_base_delay: i64,
     retry_max_delay: i64,
     max_speed: i64,
+    update_check_interval: i64,
 }
 
 /// Parse a config reply (`{"ok":true,"version":N,"config":{...}}`) into the
@@ -466,6 +536,50 @@ fn valid_proxy_url(url: &str) -> bool {
     !host.is_empty() && !host.starts_with(':')
 }
 
+/// Minimal SemVer 2.0 validation for the pin field. The daemon performs the
+/// authoritative check; this keeps obvious typos out of the request.
+fn valid_semver(text: &str) -> bool {
+    let (core_and_pre, build) = match text.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (text, None),
+    };
+    if let Some(build) = build
+        && !valid_dot_identifiers(build, false)
+    {
+        return false;
+    }
+    let (core, prerelease) = match core_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (core_and_pre, None),
+    };
+    if let Some(prerelease) = prerelease
+        && !valid_dot_identifiers(prerelease, true)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.chars().all(|character| character.is_ascii_digit())
+                && (part == &"0" || !part.starts_with('0'))
+        })
+}
+
+fn valid_dot_identifiers(text: &str, reject_numeric_leading_zero: bool) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+                && !(reject_numeric_leading_zero
+                    && part.len() > 1
+                    && part.starts_with('0')
+                    && part.chars().all(|character| character.is_ascii_digit()))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +590,18 @@ mod tests {
         assert!(valid_proxy_url("socks5://127.0.0.1:1080"));
         assert!(!valid_proxy_url("localhost:8080"));
         assert!(!valid_proxy_url("http:///path"));
+    }
+
+    #[test]
+    fn pinned_version_validation_accepts_semver_only() {
+        assert!(valid_semver("0.3.1"));
+        assert!(valid_semver("0.3.1-rc1"));
+        assert!(valid_semver("1.0.0-rc.2+build.7"));
+        assert!(!valid_semver(""));
+        assert!(!valid_semver("v1.0.0"));
+        assert!(!valid_semver("1.0"));
+        assert!(!valid_semver("1.0.0-"));
+        assert!(!valid_semver("1.0.0+bad_build"));
     }
 
     #[test]
@@ -554,7 +680,7 @@ mod tests {
 
     #[test]
     fn generated_schema_constants_match_the_reference_defaults() {
-        assert_eq!(schema::SCHEMA_VERSION, 2);
+        assert_eq!(schema::SCHEMA_VERSION, 3);
         assert_eq!(schema::DOWNLOADS_MAX_CONCURRENT.default, 3);
         assert_eq!(schema::DOWNLOADS_MAX_CONCURRENT.min, 1);
         assert_eq!(schema::DOWNLOADS_MAX_CONCURRENT.max, 64);
@@ -618,9 +744,25 @@ mod tests {
         assert_eq!(settings.proxy_username, "fixture-user");
         assert!(settings.has_stored_password);
         assert!(settings.proxy_password.is_empty());
+        assert_eq!(settings.update_mode, "download");
+        assert_eq!(settings.update_channel, "rc");
+        assert_eq!(settings.update_check_interval, "6");
+        assert_eq!(
+            settings.update_base_url,
+            "https://updates.example.test/rc.json"
+        );
+        assert_eq!(settings.update_pinned_version, "0.3.1-rc1");
 
         let request = settings.to_request_config().expect("round-trip request");
-        for group in ["downloads", "retry", "throttle", "timeouts", "ui", "proxy"] {
+        for group in [
+            "downloads",
+            "retry",
+            "throttle",
+            "timeouts",
+            "ui",
+            "update",
+            "proxy",
+        ] {
             let actual = request[group].as_object().expect("request group");
             let expected = golden[group].as_object().expect("golden group");
             for (key, value) in expected {

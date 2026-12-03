@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntField {
@@ -466,6 +466,81 @@ pub const FIELDS: &[FieldMeta] = &[
         computed: false,
         choices: &[],
     },
+    FieldMeta {
+        key: "update.mode",
+        ty: FieldType::String,
+        default: "notify",
+        min: 0,
+        max: 0,
+        max_len: 8,
+        section: "Updates",
+        label: "Update mode (notify, download, auto, off)",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &["notify", "download", "auto", "off"],
+    },
+    FieldMeta {
+        key: "update.channel",
+        ty: FieldType::String,
+        default: "stable",
+        min: 0,
+        max: 0,
+        max_len: 8,
+        section: "Updates",
+        label: "Update channel",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &["stable", "rc"],
+    },
+    FieldMeta {
+        key: "update.check_interval_hours",
+        ty: FieldType::Integer,
+        default: "24",
+        min: 1,
+        max: 168,
+        max_len: 0,
+        section: "Updates",
+        label: "Hours between automatic update checks",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "update.base_url",
+        ty: FieldType::String,
+        default: "",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Updates",
+        label: "Update manifest URL (empty uses the built-in feed)",
+        apply: Apply::Restart,
+        restart_required: true,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "update.pinned_version",
+        ty: FieldType::String,
+        default: "",
+        min: 0,
+        max: 0,
+        max_len: 63,
+        section: "Updates",
+        label: "Pinned product version (empty follows the channel)",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
 ];
 
 /// Look up generated metadata for a dotted settings key.
@@ -637,4 +712,37 @@ pub const LOG_MAX_FILES: IntField = IntField {
     default: 5,
     min: 1,
     max: 20,
+};
+
+/// update.mode
+pub const UPDATE_MODE: StringField = StringField {
+    default: "notify",
+    max_len: 8,
+};
+pub const UPDATE_MODE_CHOICES: &[&str] = &["notify", "download", "auto", "off"];
+
+/// update.channel
+pub const UPDATE_CHANNEL: StringField = StringField {
+    default: "stable",
+    max_len: 8,
+};
+pub const UPDATE_CHANNEL_CHOICES: &[&str] = &["stable", "rc"];
+
+/// update.check_interval_hours
+pub const UPDATE_CHECK_INTERVAL_HOURS: IntField = IntField {
+    default: 24,
+    min: 1,
+    max: 168,
+};
+
+/// update.base_url
+pub const UPDATE_BASE_URL: StringField = StringField {
+    default: "",
+    max_len: 511,
+};
+
+/// update.pinned_version
+pub const UPDATE_PINNED_VERSION: StringField = StringField {
+    default: "",
+    max_len: 63,
 };

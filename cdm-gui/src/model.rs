@@ -378,6 +378,143 @@ impl Default for ProgressV2 {
     }
 }
 
+/// Decoded `MSG_UPDATE_STATUS_V1` / `MSG_UPDATE_CHECK_V1` JSON.
+///
+/// The daemon owns all update policy and network access; this is a read-only
+/// view for the banner and the Settings → Updates section.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateStatus {
+    pub ok: bool,
+    pub checked: bool,
+    pub available: bool,
+    pub managed: bool,
+    pub can_apply: bool,
+    pub install_source: String,
+    pub update_command: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub channel: String,
+    pub mode: String,
+    pub decision: String,
+    pub message: String,
+    pub notes_url: String,
+    pub asset_url: String,
+    pub last_check: i64,
+}
+
+impl UpdateStatus {
+    /// Parse a daemon status object. Returns `None` when the value is not an
+    /// object so a malformed event cannot replace the current state.
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let string = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let boolean = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        Some(Self {
+            ok: boolean("ok"),
+            checked: boolean("checked"),
+            available: boolean("available"),
+            managed: boolean("managed"),
+            can_apply: boolean("can_apply"),
+            install_source: string("install_source"),
+            update_command: string("update_command"),
+            current_version: string("current_version"),
+            latest_version: string("latest_version"),
+            channel: string("channel"),
+            mode: string("mode"),
+            decision: string("decision"),
+            message: string("message"),
+            notes_url: string("notes_url"),
+            asset_url: string("asset_url"),
+            last_check: object
+                .get("last_check")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        })
+    }
+
+    /// The banner only appears for a concrete, newer release.
+    pub fn banner_visible(&self) -> bool {
+        self.available && !self.latest_version.is_empty()
+    }
+
+    /// One-line banner/status sentence.
+    pub fn banner_text(&self) -> String {
+        if self.latest_version.is_empty() {
+            return "No update information yet.".to_string();
+        }
+        if self.available {
+            format!(
+                "cdm {} is available (you have {}).",
+                self.latest_version, self.current_version
+            )
+        } else {
+            format!("cdm {} is up to date.", self.current_version)
+        }
+    }
+
+    /// Update guidance for the current install class.
+    pub fn guidance(&self) -> String {
+        if self.managed && !self.update_command.is_empty() {
+            format!(
+                "Installed by {}; update with: {}",
+                self.install_source, self.update_command
+            )
+        } else if !self.managed && self.can_apply {
+            "This build can install the update itself.".to_string()
+        } else if !self.managed && !self.asset_url.is_empty() {
+            format!("Download: {}", self.asset_url)
+        } else {
+            "Open the release notes for the download link.".to_string()
+        }
+    }
+}
+
+/// Format a Unix timestamp as `YYYY-MM-DD HH:MM UTC`; `0` means "never".
+///
+/// Uses the civil-from-days algorithm so the GUI has no localization or time
+/// zone dependency for this single label.
+pub fn format_epoch_utc(epoch: i64) -> String {
+    if epoch <= 0 {
+        return "never".to_string();
+    }
+    let days = epoch.div_euclid(86_400);
+    let seconds = epoch.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        year,
+        month,
+        day,
+        seconds / 3600,
+        (seconds / 60) % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
@@ -1072,6 +1209,8 @@ pub struct AppModel {
     pub storage_used_percent: f32,
     pub storage_free: String,
     pub default_folder: String,
+    /// Daemon-owned update status; `None` until the first successful query.
+    pub update: Option<UpdateStatus>,
 }
 
 impl Default for AppModel {
@@ -1082,6 +1221,7 @@ impl Default for AppModel {
             storage_used_percent: 0.0,
             storage_free: String::new(),
             default_folder: String::new(),
+            update: None,
         }
     }
 }
@@ -1224,6 +1364,7 @@ impl AppModel {
             storage_used_percent: 62.0,
             storage_free: "128 GB".to_string(),
             default_folder: "/home/walarch/Downloads".to_string(),
+            update: None,
         }
     }
 
@@ -2122,5 +2263,40 @@ mod tests {
                 .to_string()
                 .contains("1000000000")
         );
+    }
+
+    #[test]
+    fn update_status_parses_daemon_json_and_banner_text() {
+        let value = serde_json::json!({
+            "ok": true,
+            "checked": true,
+            "available": true,
+            "managed": true,
+            "install_source": "deb",
+            "update_command": "sudo apt update && sudo apt upgrade cdm",
+            "current_version": "0.3.1-rc1",
+            "latest_version": "0.4.0",
+            "channel": "stable",
+            "mode": "notify",
+            "decision": "update",
+            "message": "a newer release is available",
+            "notes_url": "https://example.test/v0.4.0",
+            "last_check": 1_767_225_600
+        });
+        let status = UpdateStatus::from_json(&value).expect("valid status object");
+        assert!(status.banner_visible());
+        assert_eq!(
+            status.banner_text(),
+            "cdm 0.4.0 is available (you have 0.3.1-rc1)."
+        );
+        assert!(status.guidance().contains("sudo apt"));
+        assert!(!status.can_apply);
+        assert_eq!(UpdateStatus::from_json(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn epoch_formatting_is_utc_and_never_is_zero() {
+        assert_eq!(format_epoch_utc(0), "never");
+        assert_eq!(format_epoch_utc(1_767_225_600), "2026-01-01 00:00 UTC");
     }
 }

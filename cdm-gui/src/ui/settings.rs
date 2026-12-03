@@ -1,4 +1,5 @@
 use crate::config::UiSettings;
+use crate::model::UpdateStatus;
 use crate::theme::ThemePalette;
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Stateful, Window, div,
@@ -23,6 +24,9 @@ enum SettingsField {
     MaxConnections,
     ConnectTimeout,
     TransferTimeout,
+    UpdateInterval,
+    UpdateBaseUrl,
+    UpdatePinnedVersion,
 }
 
 impl SettingsField {
@@ -41,6 +45,9 @@ impl SettingsField {
             Self::MaxConnections => TextTarget::SettingsMaxConnections,
             Self::ConnectTimeout => TextTarget::SettingsConnectTimeout,
             Self::TransferTimeout => TextTarget::SettingsTransferTimeout,
+            Self::UpdateInterval => TextTarget::SettingsUpdateInterval,
+            Self::UpdateBaseUrl => TextTarget::SettingsUpdateBaseUrl,
+            Self::UpdatePinnedVersion => TextTarget::SettingsUpdatePinnedVersion,
         }
     }
 
@@ -59,6 +66,9 @@ impl SettingsField {
             Self::MaxConnections => &settings.max_connections,
             Self::ConnectTimeout => &settings.connect_timeout,
             Self::TransferTimeout => &settings.transfer_timeout,
+            Self::UpdateInterval => &settings.update_check_interval,
+            Self::UpdateBaseUrl => &settings.update_base_url,
+            Self::UpdatePinnedVersion => &settings.update_pinned_version,
         }
     }
 
@@ -77,6 +87,9 @@ impl SettingsField {
             Self::MaxConnections => settings.max_connections = value,
             Self::ConnectTimeout => settings.connect_timeout = value,
             Self::TransferTimeout => settings.transfer_timeout = value,
+            Self::UpdateInterval => settings.update_check_interval = value,
+            Self::UpdateBaseUrl => settings.update_base_url = value,
+            Self::UpdatePinnedVersion => settings.update_pinned_version = value,
         }
     }
 }
@@ -104,6 +117,7 @@ impl RootView {
                     Some("The daemon is not connected; showing last loaded settings.".to_string());
             }
         }
+        self.refresh_update_status();
         self.saved_theme = self.settings.theme.clone();
         let directory = self.settings.default_directory.clone();
         self.begin_text_edit(TextTarget::SettingsDirectory, &directory);
@@ -138,6 +152,26 @@ impl RootView {
 
     pub(crate) fn cycle_proxy_mode(&mut self, cx: &mut Context<Self>) {
         self.settings.proxy_mode = (self.settings.proxy_mode + 1) % 3;
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_update_mode(&mut self, cx: &mut Context<Self>) {
+        let choices = crate::config_schema::UPDATE_MODE_CHOICES;
+        let current = choices
+            .iter()
+            .position(|choice| *choice == self.settings.update_mode)
+            .unwrap_or(0);
+        self.settings.update_mode = choices[(current + 1) % choices.len()].to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_update_channel(&mut self, cx: &mut Context<Self>) {
+        let choices = crate::config_schema::UPDATE_CHANNEL_CHOICES;
+        let current = choices
+            .iter()
+            .position(|choice| *choice == self.settings.update_channel)
+            .unwrap_or(0);
+        self.settings.update_channel = choices[(current + 1) % choices.len()].to_string();
         cx.notify();
     }
 
@@ -200,10 +234,12 @@ impl RootView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dialog(
     settings: &UiSettings,
     open: bool,
     message: Option<&str>,
+    update: Option<&UpdateStatus>,
     focus: &dialogs::DialogFocus,
     edit: &EditState,
     window: &Window,
@@ -282,6 +318,67 @@ pub(super) fn dialog(
             edit,
             window,
             cx,
+        ))
+        .child(section("Updates", palette))
+        .child(field_label("Mode", palette))
+        .child(settings_button(
+            "settings-update-mode",
+            update_mode_label(&settings.update_mode),
+            false,
+            palette,
+            cx,
+            |this, cx| this.cycle_update_mode(cx),
+        ))
+        .child(field_label("Channel", palette))
+        .child(settings_button(
+            "settings-update-channel",
+            update_channel_label(&settings.update_channel),
+            false,
+            palette,
+            cx,
+            |this, cx| this.cycle_update_channel(cx),
+        ))
+        .child(text_setting(
+            "settings-update-interval",
+            &crate::config::field_label("update.check_interval_hours"),
+            SettingsField::UpdateInterval,
+            &settings.update_check_interval,
+            "24",
+            &focus.settings_update_interval,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-update-base-url",
+            &crate::config::field_label("update.base_url"),
+            SettingsField::UpdateBaseUrl,
+            &settings.update_base_url,
+            "https://github.com/.../update-stable.json",
+            &focus.settings_update_base_url,
+            edit,
+            window,
+            cx,
+        ))
+        .child(text_setting(
+            "settings-update-pinned",
+            &crate::config::field_label("update.pinned_version"),
+            SettingsField::UpdatePinnedVersion,
+            &settings.update_pinned_version,
+            "0.4.0",
+            &focus.settings_update_pinned_version,
+            edit,
+            window,
+            cx,
+        ))
+        .child(caption(&update_summary(update), palette))
+        .child(settings_button(
+            "settings-update-check",
+            "Check now",
+            false,
+            palette,
+            cx,
+            |this, cx| this.check_for_updates(true, cx),
         ))
         .child(section("Connections", palette))
         .child(text_setting(
@@ -675,6 +772,34 @@ fn proxy_mode_label(mode: u8) -> &'static str {
     }
 }
 
+fn update_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "download" => "Download in background",
+        "auto" => "Install automatically",
+        "off" => "Off",
+        _ => "Notify only",
+    }
+}
+
+fn update_channel_label(channel: &str) -> &'static str {
+    match channel {
+        "rc" => "Release candidates",
+        _ => "Stable",
+    }
+}
+
+fn update_summary(update: Option<&UpdateStatus>) -> String {
+    match update {
+        Some(status) => format!(
+            "Last check: {} — {} {}",
+            crate::model::format_epoch_utc(status.last_check),
+            status.banner_text(),
+            status.guidance()
+        ),
+        None => "No update status from the daemon yet.".to_string(),
+    }
+}
+
 fn settings_message(message: Option<&str>, palette: &ThemePalette) -> Div {
     div()
         .min_h(px(24.))
@@ -831,5 +956,29 @@ mod tests {
         });
         assert!(!open);
         assert_eq!(theme, "system");
+    }
+
+    #[gpui::test]
+    fn updates_section_exposes_mode_channel_and_manual_check(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx
+            .debug_bounds("action-settings")
+            .expect("settings button is rendered");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("settings-update-mode").is_some());
+        assert!(cx.debug_bounds("settings-update-channel").is_some());
+        assert!(cx.debug_bounds("settings-update-interval").is_some());
+        assert!(cx.debug_bounds("settings-update-check").is_some());
+
+        let mode = cx
+            .debug_bounds("settings-update-mode")
+            .expect("update mode button is rendered");
+        let before = view.read_with(cx, |view, _| view.settings.update_mode.clone());
+        cx.simulate_click(mode.center(), Modifiers::none());
+        let after = view.read_with(cx, |view, _| view.settings.update_mode.clone());
+        assert_ne!(before, after);
     }
 }

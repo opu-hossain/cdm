@@ -1,10 +1,10 @@
 # Core Download Manager (cdm)
 
-cdm is a Linux download manager with a C11 core (download engine, SQLite persistence, daemon, CLI, and browser native host) and a Rust/GPUI desktop client. It offers optional Chromium and Firefox browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.3.1-rc1` release is Linux-only (DEB and RPM assets plus an in-repo Arch PKGBUILD), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
+cdm is a Linux download manager with a C11 core (download engine, SQLite persistence, daemon, CLI, and browser native host) and a Rust/GPUI desktop client. It offers optional Chromium and Firefox browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.3.1-rc1` release is Linux-only (DEB, RPM, Arch, AppImage, and portable tarball assets plus an update feed that is Ed25519-signed when signing is configured), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
 
 ## Status
 
-The current release is [`v0.3.1-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.3.1-rc1) on GitHub Releases. The GitHub release provides Linux DEB and RPM assets, alongside an Arch PKGBUILD maintained in the repository. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
+The current release is [`v0.3.1-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.3.1-rc1) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for what changed in each version. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
 
 The cross-platform goal is architectural rather than shipped: the download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The ordered blocker map and acceptance gates for the remaining ports live in the [platform port plan](docs/platform-port.md). The browser extensions are installed manually as unpacked or temporary extensions.
 
@@ -18,9 +18,56 @@ The cross-platform goal is architectural rather than shipped: the download engin
 - **Video:** Download videos from the in-page control, including available YouTube resolutions and supported streaming video. See [video downloads](#video-downloads).
 - **Desktop extras:** On-demand or login-started daemon, notifications, optional tray and clipboard review, and an optional external antivirus scanner.
 
+## Install a release
+
+### Portable tarball or AppImage
+
+`install.sh` installs the published tarball into a versioned tree and verifies
+its SHA-256 against the release's `SHA256SUMS.txt` before extracting anything:
+
+```sh
+curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.3.1-rc1/install.sh
+chmod +x install.sh
+./install.sh --prefix "$HOME/.local"
+~/.local/bin/cdm gui
+```
+
+The default prefix is `/usr/local`. The version is pinned to the release that
+published the script, and `--version`, `--prefix`, and `--root` override it. The
+resulting `<root>/versions/<version>` + `current` layout supports
+`cdm update apply` and `cdm update rollback`.
+
+Download the AppImage directly if you prefer a single file:
+
+```sh
+curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.3.1-rc1/cdm-0.3.1-rc1-linux-x86_64.AppImage
+chmod +x cdm-0.3.1-rc1-linux-x86_64.AppImage
+./cdm-0.3.1-rc1-linux-x86_64.AppImage
+```
+
+AppImage installs are replaced in place by `cdm update apply` with a
+`.previous` copy retained for rollback.
+
+### Arch Linux
+
+Install the published package directly:
+
+```sh
+sudo pacman -U https://github.com/opu-hossain/cdm/releases/download/v0.3.1-rc1/cdm-0.3.1-rc1-linux-x86_64.pkg.tar.zst
+```
+
+The binary AUR package (`cdm-bin`) and the in-repo `packaging/arch/PKGBUILD`
+track the same release.
+
+### Flatpak
+
+The Flatpak manifest lives in `packaging/flatpak/`. Build and install it with
+`flatpak-builder` from the repository; see
+[`packaging/flatpak/README.md`](packaging/flatpak/README.md).
+
 ## Install a locally built package
 
-Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB and RPM packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). The in-repo Arch PKGBUILD currently builds the C core (daemon, CLI, browser host); build `cdm-gui` from source with the option below if you need the desktop client on Arch. Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.3.1-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.3.1-rc1-linux-amd64.deb` and `cdm-0.3.1-rc1-linux-x86_64.rpm`.
+Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.3.1-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.3.1-rc1-linux-amd64.deb`, `cdm-0.3.1-rc1-linux-x86_64.rpm`, and `cdm-0.3.1-rc1-linux-x86_64.pkg.tar.zst`.
 
 ### Debian or Ubuntu
 
@@ -40,7 +87,7 @@ sudo dnf install ./cdm-0.3.1-rc1-Linux.rpm
 
 ### Arch Linux
 
-The release helper builds an Arch package from this checkout and leaves it in `packaging/arch/`.
+The release helper builds an Arch package from this checkout and leaves it in `packaging/arch/`. The PKGBUILD builds the C core and `cdm-gui`.
 
 ```sh
 ./scripts/cdm-release arch

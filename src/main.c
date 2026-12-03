@@ -5,8 +5,10 @@
 #include "platform/spawn.h"
 #include "platform/daemon_autostart.h"
 #include "platform/thread.h"
+#include "cdm_version.h"
 #include "gui/browser_popup.h"
 #include "native_host/browser_install.h"
+#include "update/helper.h"
 #include "utils/config.h"
 #include "utils/i18n.h"
 #include "utils/log.h"
@@ -21,6 +23,12 @@
 /* Forward declarations for the three entry points */
 int run_daemon(void);
 int run_cli(int argc, char **argv);
+
+static void print_version(void) {
+  const char *commit = CDM_BUILD_COMMIT[0] ? CDM_BUILD_COMMIT : "unknown";
+  const char *date = CDM_BUILD_DATE[0] ? CDM_BUILD_DATE : "unknown";
+  printf("cdm %s (%s, %s, %s)\n", CDM_VERSION, commit, date, CDM_CHANNEL);
+}
 
 /**
  * Replace this process with the Rust/GPUI frontend.
@@ -99,6 +107,23 @@ static int ensure_daemon_running(void) {
 }
 
 int main(int argc, char **argv) {
+  /* Internal restart helper: wait for the old daemon, then exec the new one. */
+  if (argc >= 2 && strcmp(argv[1], "update-helper") == 0)
+    return cdm_update_helper_main(argc - 1, argv + 1);
+
+  /* Version reporting is local and never needs config or a running daemon. */
+  if (argc == 2 && (strcmp(argv[1], "--version") == 0 ||
+                    strcmp(argv[1], "-V") == 0 ||
+                    strcmp(argv[1], "version") == 0)) {
+    print_version();
+    return 0;
+  }
+  if (argc == 3 && strcmp(argv[1], "cli") == 0 &&
+      (strcmp(argv[2], "--version") == 0 || strcmp(argv[2], "version") == 0)) {
+    print_version();
+    return 0;
+  }
+
   /* CLI diagnostics go to stderr; the daemon replaces this with a file. */
   LogConfig log_config = {.file = "", .stderr_copy = true};
   LogInitOptions log_options = {.role = "cli", .config = &log_config};
@@ -137,6 +162,9 @@ int main(int argc, char **argv) {
   }
 
   const char *mode = argv[1];
+
+  if (strcmp(mode, "update") == 0)
+    return run_cli(argc, argv);
 
   if (strcmp(mode, "gui") == 0 || strcmp(mode, "ui") == 0) {
     if (ensure_daemon_running() != 0)
@@ -177,12 +205,14 @@ int main(int argc, char **argv) {
     return browser_install_main(argc - 1, argv + 1);
 
   /* User-friendly usage (not a log message). */
-  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli|config|log|doctor]\n", argv[0]);
+  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli|config|log|doctor|update|version]\n", argv[0]);
   fprintf(stderr, "  daemon  — Run in background or manage login autostart\n");
   fprintf(stderr, "  gui     — Open the Rust graphical client (default)\n");
   fprintf(stderr, "  cli     — Command-line interface\n");
   fprintf(stderr, "  config  — View or change daemon settings\n");
   fprintf(stderr, "  log     — Show log paths or tail the daemon log\n");
   fprintf(stderr, "  doctor  — Print diagnostics for support\n");
+  fprintf(stderr, "  update  — Check status or a newer release\n");
+  fprintf(stderr, "  version — Print the product version (also --version)\n");
   return 1;
 }

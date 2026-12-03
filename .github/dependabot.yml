@@ -1,0 +1,41 @@
+version: 2
+
+# Phase 7 dependency automation. Vendored C libraries live in src/vendor and are
+# reviewed manually; GitHub Actions and the Rust GPUI client are the two
+# package ecosystems Dependabot can update safely.
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"
+    labels:
+      - "dependencies"
+      - "ci"
+
+  - package-ecosystem: "cargo"
+    directory: "/cdm-gui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:15"
+    open-pull-requests-limit: 5
+    versioning-strategy: "increase-if-necessary"
+    groups:
+      gpui:
+        patterns:
+          - "gpui*"
+          - "gpui-component*"
+      rust-dependencies:
+        exclude-patterns:
+          - "gpui*"
+          - "gpui-component*"
+    labels:
+      - "dependencies"
+      - "rust"

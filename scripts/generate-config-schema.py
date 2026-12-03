@@ -65,6 +65,11 @@ GOLDEN_VALUES = {
     "log.format": "json",
     "log.max_size_mb": 8,
     "log.max_files": 3,
+    "update.mode": "download",
+    "update.channel": "rc",
+    "update.check_interval_hours": 6,
+    "update.base_url": "https://updates.example.test/rc.json",
+    "update.pinned_version": "0.3.1-rc1",
 }
 
 

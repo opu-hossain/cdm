@@ -57,6 +57,9 @@ pub(crate) struct DialogFocus {
     pub settings_max_connections: FocusHandle,
     pub settings_connect_timeout: FocusHandle,
     pub settings_transfer_timeout: FocusHandle,
+    pub settings_update_interval: FocusHandle,
+    pub settings_update_base_url: FocusHandle,
+    pub settings_update_pinned_version: FocusHandle,
     pub details: FocusHandle,
     pub delete_confirm: FocusHandle,
 }
@@ -86,6 +89,9 @@ impl DialogFocus {
             settings_max_connections: cx.focus_handle(),
             settings_connect_timeout: cx.focus_handle(),
             settings_transfer_timeout: cx.focus_handle(),
+            settings_update_interval: cx.focus_handle(),
+            settings_update_base_url: cx.focus_handle(),
+            settings_update_pinned_version: cx.focus_handle(),
             details: cx.focus_handle(),
             delete_confirm: cx.focus_handle(),
         }

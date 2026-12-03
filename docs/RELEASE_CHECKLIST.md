@@ -26,16 +26,38 @@ After `scripts/cdm-release bump` changes the version, all checkboxes reset. Date
 
 - [ ] Build a DEB and inspect/install it on Debian or Ubuntu. A Ubuntu 24.04 container dry run built the DEB with `cdm-gui` and ran 51/51 CTest targets (2026-12-03); installation and runtime checks remain pending. Arch-host CPack generation and file-list inspection also pass.
 - [ ] Build an RPM and inspect/install it on Fedora. A Fedora 44 container dry run built the RPM with `cdm-gui` (2026-12-03); installation and runtime checks remain pending.
-- [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core only; build `cdm-gui` from source with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` when the desktop client is required.
+- [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core and `cdm-gui`; the published Arch asset is also consumed by the `cdm-bin` AUR package.
 - [x] Verify local CPack package names and versions against `.release.toml`: `cdm-0.3.1-rc1-Linux.deb` / `.rpm`, internal version `0.3.1~rc1` (2026-12-03). Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
 - [ ] Verify the Arch PKGBUILD source checksum before publication; it currently uses `sha256sums=('SKIP')`.
 - [ ] Check each package's dependencies, file list, autostart entry, and remove/upgrade behavior.
 
+## Distribution channels
+
+- [ ] Build the portable tarball with `packaging/tarball/build-bundle.sh` and install it with `install.sh` into a clean prefix; verify the SHA-256 check rejects a modified archive and that `cdm update apply`/`rollback` work on the versioned layout.
+- [ ] Build the AppImage with `packaging/appimage/build.sh` on a clean host; run it, then verify `cdm update apply` replaces it and keeps a `.previous` copy.
+- [ ] Publish the Arch package and `cdm-bin` to AUR; install it on a clean Arch machine and confirm `pacman -Syu` upgrades it.
+- [ ] Publish the signed APT repository to `gh-pages`; on a clean Debian/Ubuntu machine add the key and source, then install and upgrade with `apt`.
+- [ ] Build the Fedora COPR spec (`packaging/fedora/cdm.spec`) and install/upgrade from COPR on a clean Fedora machine.
+- [ ] Build the Flatpak from `packaging/flatpak/` and run it; for Flathub, replace the network build with vendored cargo sources first.
+- [ ] Confirm `update-<channel>.json` lists every published asset (DEB, RPM, Arch, AppImage, tarball) with matching SHA-256 values.
+- [ ] Confirm `SHA256SUMS.txt`, `install.sh`, and the update manifests are attached to the matching release.
+- [ ] On a native Windows runner, build the MSI with `packaging/windows/build-msi.ps1`, sign it with Authenticode, validate the winget manifests with `winget validate`, and verify install/upgrade/uninstall plus the `msi`/`winget` install-source marker.
+- [ ] On a native macOS runner, build the app bundle and pkg with `packaging/macos/`, sign and notarize both, verify the `app-bundle`/`pkg` markers and bundle rollback, and generate `appcast.xml` with `scripts/gen-appcast.py`.
+
+## Release hardening (Phase 7)
+
+- [ ] Confirm the release tag is annotated and, for a stable release, signed by a key in `docs/key-rotation.md`; run `python3 scripts/verify-release-tag.py <tag> --require-signed`.
+- [ ] Generate `cdm-sbom.cdx.json` with `scripts/gen-sbom.py` and confirm it lists every published asset with a matching SHA-256.
+- [ ] Confirm GitHub provenance was created for the release assets and `gh attestation verify <file> --repo opu-hossain/cdm` succeeds.
+- [ ] Run `scripts/check-reproducible-build.sh` (or document why the optional two-pass check was not run) with a fixed `SOURCE_DATE_EPOCH`.
+- [ ] Confirm the manifest `min_supported` follows `docs/deprecation-policy.md`, and set `rollout`/`kill_switch` deliberately for the release.
+- [ ] Review open Dependabot pull requests and confirm no unpatched security advisory affects the release.
+
 ## Publish only after acceptance
 
-- [ ] Create the matching `v0.3.1-rc1` tag from the intended commit.
+- [ ] Create the matching `v0.3.1-rc1` tag from the intended commit and verify its signature.
 - [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `sha256sum -c SHA256SUMS.txt` in that directory.
-- [ ] Upload artifacts, checksums, and release notes to the matching release.
+- [ ] Upload artifacts, checksums, SBOM, provenance, and release notes to the matching release.
 - [ ] Check each public download URL and installation command on a clean target.
 
 See [browser integration](browser-integration.md) and [daemon startup](daemon-autostart.md) for setup and behavior. Do not use `cdm --help` or `cdm cli --help` as a release check: those are not supported help modes in the current CLI.

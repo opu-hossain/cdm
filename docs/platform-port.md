@@ -1,9 +1,14 @@
 # Windows and macOS port plan
 
-Status: design only, 2026-09-28. Linux is the supported runtime. This document
-resolves the blocker list in `PROJECT_CONTEXT.md` §6 against the current source;
-it does not claim a Windows or macOS build has passed. Preserve the existing
-download, database, IPC message, and browser JSON formats during a port.
+Status: design only for the runtime port; update groundwork added 2026-12-04.
+Linux is the supported runtime. This document resolves the blocker list in
+`PROJECT_CONTEXT.md` §6 against the current source; it does not claim a Windows
+or macOS build has passed. Preserve the existing download, database, IPC
+message, and browser JSON formats during a port. Phase 6 of
+[`docs/version.md`](version.md) added the platform-neutral update manifest
+selection, install-source vocabulary, `update_windows.c`/`update_macos.c`
+primitives, and `packaging/windows`/`packaging/macos` definitions, but the C
+update core is still POSIX and the native gates below remain UNKNOWN.
 
 ## 1. Port boundaries and order
 
@@ -131,7 +136,12 @@ SDL2 and Criterion where available (`CMakeLists.txt:60-119`, `:325-341`).
 `:206-212`); a new OS tray backend should be an independent feature option.
 Do not call DEB/RPM/Arch scripts on other OSes. Decide Windows installer and
 macOS app bundle/signing/notarization as separate release work; these are
-`UNKNOWN` until tested with native build agents.
+`UNKNOWN` until tested with native build agents. Phase 6 defined a per-user WiX
+MSI plus winget manifests under `packaging/windows`, and app-bundle/pkg/signing/
+notarization scripts under `packaging/macos`; both are unbuilt until a native
+runner exists. The update checker selects assets by OS, architecture, and a
+per-platform format preference, so the same manifest feeds the portable tarball,
+AppImage, zip, MSI, and DMG channels.
 
 ## 6. Verification matrix and unresolved decisions
 
@@ -143,6 +153,9 @@ macOS app bundle/signing/notarization as separate release work; these are
 | Media: HLS/DASH/site resume, ffmpeg, scanner quarantine | Test cancellation and process-tree cleanup | Test cancellation and launchd process ownership |
 | Desktop: autostart, tray, notification, locale/theme | Interactive session required | Interactive session required |
 | Browser registration | Installed Chromium-family and Firefox; confirm absolute host path | Installed Chromium-family and Firefox; confirm bundle host path |
+| Update check | Same manifest/policy core; confirm the x64/arm64 asset and `unknown` install-source fallback | Confirm the universal/arm64 asset and `app-bundle` detection |
+| Update apply/rollback | Versioned directory + directory link; helper waits for daemon exit, swaps, relaunches; expect refusal for `msi`/`winget` | `.app` bundle swap retains the previous bundle; rollback relaunches; expect refusal for `pkg`/`brew` |
+| Signing | Authenticode on the MSI and every executable; verify with `signtool verify /pa` | Developer ID signature, hardened runtime, notarization, and stapled DMG/pkg |
 | Packaging | Installer install/upgrade/uninstall and no orphan startup/manifest | Bundle/pkg install/upgrade/uninstall, signing and notarization |
 
 Open design choices: Windows installer format (conventional vs MSIX), GUI and

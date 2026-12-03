@@ -16,6 +16,14 @@ depends=(
   'openssl'
   'libxml2'
   'glib2'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxcb'
+  'libxau'
+  'libxdmcp'
+  'wayland'
+  'fontconfig'
+  'freetype2'
   'glibc'
   'gcc-libs'
 )
@@ -24,6 +32,7 @@ makedepends=(
   'python'
   'git'
   'pkgconf'
+  'rust'
   'libnotify'
   'sdl2'
   'libepoxy'
@@ -31,6 +40,7 @@ makedepends=(
   'glib2'
 )
 backup=('etc/xdg/autostart/cdm-daemon.desktop')
+install='cdm.install'
 _upstream_version="${pkgver/rc/-rc}"
 source=("$pkgname-$pkgver.tar.gz::https://github.com/opu-hossain/cdm/archive/refs/tags/v$_upstream_version.tar.gz")
 sha256sums=('SKIP')
@@ -40,7 +50,9 @@ build() {
   cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
-    -DBUILD_TESTING=OFF
+    -DBUILD_TESTING=OFF \
+    -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON \
+    -DDOWNLOADMGR_BUILD_RUST_GUI=ON
   cmake --build build -j"$(nproc)"
 }
 

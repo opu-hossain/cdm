@@ -11,6 +11,7 @@
 #include "config_schema.h"
 #include "config_toml.h"
 #include "log.h"
+#include "../update/version.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -35,6 +36,10 @@ static const char *const k_log_level_choices[] =
     CDM_CONFIG_LOG_LEVEL_CHOICES;
 static const char *const k_log_format_choices[] =
     CDM_CONFIG_LOG_FORMAT_CHOICES;
+static const char *const k_update_mode_choices[] =
+    CDM_CONFIG_UPDATE_MODE_CHOICES;
+static const char *const k_update_channel_choices[] =
+    CDM_CONFIG_UPDATE_CHANNEL_CHOICES;
 
 /* Global state (initialised once) */
 static int g_max_concurrent = CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_DEFAULT;
@@ -74,6 +79,14 @@ static char g_log_categories[1024] = CDM_CONFIG_LOG_CATEGORIES_DEFAULT;
 static char g_log_format[8] = CDM_CONFIG_LOG_FORMAT_DEFAULT;
 static int g_log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_DEFAULT;
 static int g_log_max_files = CDM_CONFIG_LOG_MAX_FILES_DEFAULT;
+/* Update settings are read by the CLI and later the daemon update thread. */
+static char g_update_mode[16] = CDM_CONFIG_UPDATE_MODE_DEFAULT;
+static char g_update_channel[16] = CDM_CONFIG_UPDATE_CHANNEL_DEFAULT;
+static int g_update_check_interval_hours =
+    CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_DEFAULT;
+static char g_update_base_url[512] = CDM_CONFIG_UPDATE_BASE_URL_DEFAULT;
+static char g_update_pinned_version[64] =
+    CDM_CONFIG_UPDATE_PINNED_VERSION_DEFAULT;
 static dm_mutex_t g_network_mutex;
 static once_flag g_network_once = ONCE_FLAG_INIT;
 /* Bumped whenever a configuration is applied; guarded by g_network_mutex. */
@@ -151,6 +164,17 @@ static void defaults_for(DownloadManagerConfig *config, char *dir,
            CDM_CONFIG_LOG_FORMAT_DEFAULT);
   config->log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_DEFAULT;
   config->log_max_files = CDM_CONFIG_LOG_MAX_FILES_DEFAULT;
+  snprintf(config->update_mode, sizeof(config->update_mode), "%s",
+           CDM_CONFIG_UPDATE_MODE_DEFAULT);
+  snprintf(config->update_channel, sizeof(config->update_channel), "%s",
+           CDM_CONFIG_UPDATE_CHANNEL_DEFAULT);
+  config->update_check_interval_hours =
+      CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_DEFAULT;
+  snprintf(config->update_base_url, sizeof(config->update_base_url), "%s",
+           CDM_CONFIG_UPDATE_BASE_URL_DEFAULT);
+  snprintf(config->update_pinned_version,
+           sizeof(config->update_pinned_version), "%s",
+           CDM_CONFIG_UPDATE_PINNED_VERSION_DEFAULT);
 }
 
 static void get_config_path(char *out, size_t out_size) {
@@ -303,6 +327,14 @@ static void clamp_config(DownloadManagerConfig *config) {
     config->log_max_files = CDM_CONFIG_LOG_MAX_FILES_MIN;
   if (config->log_max_files > CDM_CONFIG_LOG_MAX_FILES_MAX)
     config->log_max_files = CDM_CONFIG_LOG_MAX_FILES_MAX;
+  if (config->update_check_interval_hours <
+      CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_MIN)
+    config->update_check_interval_hours =
+        CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_MIN;
+  if (config->update_check_interval_hours >
+      CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_MAX)
+    config->update_check_interval_hours =
+        CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_MAX;
 }
 
 /**
@@ -335,6 +367,14 @@ static void apply_config(const char *path,
   copy_string(g_log_format, sizeof(g_log_format), config->log_format);
   g_log_max_size_mb = config->log_max_size_mb;
   g_log_max_files = config->log_max_files;
+  copy_string(g_update_mode, sizeof(g_update_mode), config->update_mode);
+  copy_string(g_update_channel, sizeof(g_update_channel),
+              config->update_channel);
+  g_update_check_interval_hours = config->update_check_interval_hours;
+  copy_string(g_update_base_url, sizeof(g_update_base_url),
+              config->update_base_url);
+  copy_string(g_update_pinned_version, sizeof(g_update_pinned_version),
+              config->update_pinned_version);
   g_proxy_mode = config->proxy_mode;
   copy_string(g_proxy_url, sizeof(g_proxy_url), config->proxy_url);
   copy_string(g_proxy_username, sizeof(g_proxy_username),
@@ -518,6 +558,43 @@ static ConfigReadResult config_read_file(const char *path,
   }
   read_int(log_table, "max_size_mb", &loaded->log_max_size_mb);
   read_int(log_table, "max_files", &loaded->log_max_files);
+
+  toml_datum_t update = toml_get(root, "update");
+  char update_mode[sizeof(loaded->update_mode)] = {0};
+  read_string(update, "mode", update_mode, sizeof(update_mode));
+  if (update_mode[0] &&
+      value_in_choices(update_mode, k_update_mode_choices,
+                       sizeof(k_update_mode_choices) /
+                           sizeof(k_update_mode_choices[0]))) {
+    copy_string(loaded->update_mode, sizeof(loaded->update_mode), update_mode);
+  } else if (update_mode[0]) {
+    LOG_WARN("Invalid update mode '%s'; using '%s'", update_mode,
+             loaded->update_mode);
+  }
+  char update_channel[sizeof(loaded->update_channel)] = {0};
+  read_string(update, "channel", update_channel, sizeof(update_channel));
+  if (update_channel[0] &&
+      value_in_choices(update_channel, k_update_channel_choices,
+                       sizeof(k_update_channel_choices) /
+                           sizeof(k_update_channel_choices[0]))) {
+    copy_string(loaded->update_channel, sizeof(loaded->update_channel),
+                update_channel);
+  } else if (update_channel[0]) {
+    LOG_WARN("Invalid update channel '%s'; using '%s'", update_channel,
+             loaded->update_channel);
+  }
+  read_int(update, "check_interval_hours",
+           &loaded->update_check_interval_hours);
+  read_string(update, "base_url", loaded->update_base_url,
+              sizeof(loaded->update_base_url));
+  read_string(update, "pinned_version", loaded->update_pinned_version,
+              sizeof(loaded->update_pinned_version));
+  if (loaded->update_pinned_version[0] &&
+      !cdm_semver_valid(loaded->update_pinned_version)) {
+    LOG_WARN("Invalid update.pinned_version '%s'; ignoring the pin",
+             loaded->update_pinned_version);
+    loaded->update_pinned_version[0] = '\0';
+  }
 
   toml_datum_t proxy = toml_get(root, "proxy");
   ProxyMode proxy_mode = PROXY_NONE;
@@ -801,6 +878,14 @@ void config_get(DownloadManagerConfig *out) {
   copy_string(out->log_format, sizeof(out->log_format), g_log_format);
   out->log_max_size_mb = g_log_max_size_mb;
   out->log_max_files = g_log_max_files;
+  copy_string(out->update_mode, sizeof(out->update_mode), g_update_mode);
+  copy_string(out->update_channel, sizeof(out->update_channel),
+              g_update_channel);
+  out->update_check_interval_hours = g_update_check_interval_hours;
+  copy_string(out->update_base_url, sizeof(out->update_base_url),
+              g_update_base_url);
+  copy_string(out->update_pinned_version, sizeof(out->update_pinned_version),
+              g_update_pinned_version);
   dm_mutex_unlock(&g_network_mutex);
 }
 
@@ -850,6 +935,14 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   copy_string(out->log_format, sizeof(out->log_format), g_log_format);
   out->log_max_size_mb = g_log_max_size_mb;
   out->log_max_files = g_log_max_files;
+  copy_string(out->update_mode, sizeof(out->update_mode), g_update_mode);
+  copy_string(out->update_channel, sizeof(out->update_channel),
+              g_update_channel);
+  out->update_check_interval_hours = g_update_check_interval_hours;
+  copy_string(out->update_base_url, sizeof(out->update_base_url),
+              g_update_base_url);
+  copy_string(out->update_pinned_version, sizeof(out->update_pinned_version),
+              g_update_pinned_version);
   dm_mutex_unlock(&g_network_mutex);
 }
 
@@ -925,6 +1018,29 @@ bool config_validate(const DownloadManagerConfig *config) {
            config->log_max_size_mb > CDM_CONFIG_LOG_MAX_SIZE_MB_MAX ||
            config->log_max_files < CDM_CONFIG_LOG_MAX_FILES_MIN ||
            config->log_max_files > CDM_CONFIG_LOG_MAX_FILES_MAX ||
+           !string_fits(config->update_mode, sizeof(config->update_mode),
+                        CDM_CONFIG_UPDATE_MODE_MAX_LEN) ||
+           !value_in_choices(config->update_mode, k_update_mode_choices,
+                             sizeof(k_update_mode_choices) /
+                                 sizeof(k_update_mode_choices[0])) ||
+           !string_fits(config->update_channel,
+                        sizeof(config->update_channel),
+                        CDM_CONFIG_UPDATE_CHANNEL_MAX_LEN) ||
+           !value_in_choices(config->update_channel, k_update_channel_choices,
+                             sizeof(k_update_channel_choices) /
+                                 sizeof(k_update_channel_choices[0])) ||
+           config->update_check_interval_hours <
+               CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_MIN ||
+           config->update_check_interval_hours >
+               CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_MAX ||
+           !string_fits(config->update_base_url,
+                        sizeof(config->update_base_url),
+                        CDM_CONFIG_UPDATE_BASE_URL_MAX_LEN) ||
+           !string_fits(config->update_pinned_version,
+                        sizeof(config->update_pinned_version),
+                        CDM_CONFIG_UPDATE_PINNED_VERSION_MAX_LEN) ||
+           (config->update_pinned_version[0] != '\0' &&
+            !cdm_semver_valid(config->update_pinned_version)) ||
            config->connect_timeout_sec < CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MIN ||
            config->connect_timeout_sec > CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MAX ||
            config->transfer_timeout_sec <
@@ -951,12 +1067,18 @@ static void config_migrate_to_v2(cJSON *document) {
   (void)document;
 }
 
+static void config_migrate_to_v3(cJSON *document) {
+  /* Version 3 adds [update]; merge_known() fills the new keys. */
+  (void)document;
+}
+
 static const struct {
   int from;
   ConfigMigrationFn apply;
 } k_config_migrations[] = {
     {0, config_migrate_to_v1},
     {1, config_migrate_to_v2},
+    {2, config_migrate_to_v3},
 };
 
 /** Read the document's `config_version`; a missing marker is legacy (0). */
@@ -1213,6 +1335,15 @@ static cJSON *config_json_object(const DownloadManagerConfig *config,
   cJSON_AddNumberToObject(log, "max_size_mb", config->log_max_size_mb);
   cJSON_AddNumberToObject(log, "max_files", config->log_max_files);
 
+  cJSON *update = cJSON_AddObjectToObject(root, "update");
+  cJSON_AddStringToObject(update, "mode", config->update_mode);
+  cJSON_AddStringToObject(update, "channel", config->update_channel);
+  cJSON_AddNumberToObject(update, "check_interval_hours",
+                          config->update_check_interval_hours);
+  cJSON_AddStringToObject(update, "base_url", config->update_base_url);
+  cJSON_AddStringToObject(update, "pinned_version",
+                          config->update_pinned_version);
+
   cJSON *proxy = cJSON_AddObjectToObject(root, "proxy");
   cJSON_AddNumberToObject(proxy, "mode", (int)config->proxy_mode);
   cJSON_AddStringToObject(proxy, "url", config->proxy_url);
@@ -1417,6 +1548,20 @@ static bool overlay_config_json(cJSON *root, DownloadManagerConfig *next,
                 error, error_size);
   json_read_int(group, "log", "max_files", &next->log_max_files, &ok, error,
                 error_size);
+
+  group = json_group(root, "update", &ok, error, error_size);
+  json_read_string(group, "update", "mode", next->update_mode,
+                   sizeof(next->update_mode), &ok, error, error_size);
+  json_read_string(group, "update", "channel", next->update_channel,
+                   sizeof(next->update_channel), &ok, error, error_size);
+  json_read_int(group, "update", "check_interval_hours",
+                &next->update_check_interval_hours, &ok, error, error_size);
+  json_read_string(group, "update", "base_url", next->update_base_url,
+                   sizeof(next->update_base_url), &ok, error, error_size);
+  json_read_string(group, "update", "pinned_version",
+                   next->update_pinned_version,
+                   sizeof(next->update_pinned_version), &ok, error,
+                   error_size);
 
   group = json_group(root, "proxy", &ok, error, error_size);
   int mode = (int)next->proxy_mode;

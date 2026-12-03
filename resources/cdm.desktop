@@ -2,6 +2,7 @@
 Type=Application
 Name=Core Download Manager
 Comment=Download manager
+Icon=cdm
 Exec=cdm gui
 Terminal=false
 Categories=Network;Utility;

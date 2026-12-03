@@ -1,0 +1,51 @@
+# Maintainer: Opu Hossain <opuhossain@tutamail.com>
+# Binary AUR package built from the published Arch release asset.
+pkgname=cdm-bin
+pkgver=0.3.1rc1
+pkgrel=1
+pkgdesc="Core Download Manager with optional browser integration (binary release)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/opu-hossain/cdm"
+license=('MIT')
+depends=(
+  'libnotify'
+  'sdl2'
+  'libepoxy'
+  'mesa'
+  'curl'
+  'sqlite'
+  'openssl'
+  'libxml2'
+  'glib2'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxcb'
+  'libxau'
+  'libxdmcp'
+  'wayland'
+  'fontconfig'
+  'freetype2'
+  'glibc'
+  'gcc-libs'
+)
+provides=('cdm' 'cdm-gui')
+conflicts=('cdm')
+backup=('etc/xdg/autostart/cdm-daemon.desktop')
+install='cdm-bin.install'
+_upstream_version="${pkgver/rc/-rc}"
+_release_url="https://github.com/opu-hossain/cdm/releases/download/v${_upstream_version}"
+
+source_x86_64=("cdm-${_upstream_version}-linux-x86_64.pkg.tar.zst::${_release_url}/cdm-${_upstream_version}-linux-x86_64.pkg.tar.zst")
+source_aarch64=("cdm-${_upstream_version}-linux-aarch64.pkg.tar.zst::${_release_url}/cdm-${_upstream_version}-linux-aarch64.pkg.tar.zst")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  local archive
+  case "$CARCH" in
+    x86_64) archive="cdm-${_upstream_version}-linux-x86_64.pkg.tar.zst" ;;
+    aarch64) archive="cdm-${_upstream_version}-linux-aarch64.pkg.tar.zst" ;;
+    *) error "unsupported architecture: $CARCH" ;;
+  esac
+  bsdtar -xf "$srcdir/$archive" -C "$pkgdir" usr etc
+}

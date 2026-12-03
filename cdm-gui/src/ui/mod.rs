@@ -12,6 +12,7 @@ mod settings;
 mod sidebar;
 mod table;
 mod toolbar;
+mod update;
 
 pub use root::RootView;
 

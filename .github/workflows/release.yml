@@ -19,6 +19,16 @@ on:
         required: false
         default: ''
         type: string
+      rollout:
+        description: 'Staged rollout percentage (0-100; tag pushes use 100)'
+        required: false
+        default: '100'
+        type: string
+      kill_switch:
+        description: 'Withdraw this release from the update feed'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -39,12 +49,20 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
+      channel: ${{ steps.meta.outputs.channel }}
       publish: ${{ steps.meta.outputs.publish }}
+    env:
+      RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
+      RELEASE_ALLOWED_SIGNERS: ${{ secrets.RELEASE_ALLOWED_SIGNERS }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Ensure release commit is on main
         shell: bash
@@ -55,6 +73,9 @@ jobs:
             echo "::error::Commit $GITHUB_SHA (ref $GITHUB_REF) is not on main. Refusing to publish a release from a non-main branch/commit."
             exit 1
           fi
+
+      - name: Verify version references
+        run: python3 -B scripts/version.py check
 
       - name: Resolve release metadata
         id: meta
@@ -67,57 +88,86 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
+          channel="$(python3 scripts/version.py get channel)"
+          manual_channel="${INPUT_CHANNEL:-}"
+          if [[ "$manual_channel" == "rc" || "$manual_channel" == "stable" ]]; then
+              channel="$manual_channel"
+          fi
 
-          release_file = Path('.release.toml')
-          if not release_file.exists():
-              raise SystemExit('Missing .release.toml; release metadata is required.')
-          text = release_file.read_text(encoding='utf-8')
+          metadata="$(python3 scripts/version.py show --channel "$channel")"
+          field() { printf '%s\n' "$metadata" | sed -n "s/^$1=//p"; }
+          publish="$(field publish)"
 
-          def field(pattern, default):
-              match = re.search(pattern, text, re.M)
-              return match.group(1).strip() if match else default
+          manual_version="${INPUT_VERSION:-}"
+          manual_version="${manual_version#v}"
+          if [[ -n "$manual_version" ]]; then
+              version="$manual_version"
+              release_tag="v${version}"
+          else
+              version="$(field product)"
+              release_tag="$(field tag)"
+          fi
 
-          channel = field(r'^channel\s*=\s*["\']?([A-Za-z0-9_-]+)', 'rc')
-          base = field(r'^version\s*=\s*["\']?([0-9]+\.[0-9]+\.[0-9]+)', '0.1.0')
-          rc = int(field(r'^rc\s*=\s*([0-9]+)', '1'))
-          publish = field(r'^publish\s*=\s*(true|false)', 'true').lower() == 'true'
+          event="${EVENT_NAME:-}"
+          ref_type="${REF_TYPE:-}"
+          ref_name="${REF_NAME:-}"
+          if [[ "$event" == "push" ]]; then
+              if [[ "$ref_type" != "tag" || "$ref_name" != "$release_tag" ]]; then
+                  echo "::error::tag mismatch: pushed ${ref_type} ${ref_name}, expected tag ${release_tag}"
+                  exit 1
+              fi
+          elif [[ "$ref_type" == "tag" && -z "$manual_version" && "$ref_name" != "$release_tag" ]]; then
+              echo "::error::tag mismatch: dispatched on ${ref_name}, expected tag ${release_tag}"
+              exit 1
+          fi
 
-          manual_channel = os.environ.get('INPUT_CHANNEL', '').strip()
-          if manual_channel in {'rc', 'stable'}:
-              channel = manual_channel
+          {
+              printf 'channel=%s\n' "$channel"
+              printf 'version=%s\n' "$version"
+              printf 'release_tag=%s\n' "$release_tag"
+              printf 'publish=%s\n' "$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved $channel release $version (tag $release_tag, publish=$publish)"
 
-          manual_version = os.environ.get('INPUT_VERSION', '').strip()
-          if manual_version:
-              version = manual_version.lstrip('v')
-          else:
-              version = f'{base}-rc{rc}' if channel == 'rc' else base
-          release_tag = f'v{version}'
+      - name: Require a tag for stable releases
+        if: steps.meta.outputs.publish == 'true' && steps.meta.outputs.channel == 'stable' && github.ref_type != 'tag'
+        shell: bash
+        run: |
+          echo "::error::stable releases must be dispatched from a signed v* tag"
+          exit 1
 
-          event = os.environ.get('EVENT_NAME', '')
-          ref_type = os.environ.get('REF_TYPE', '')
-          ref_name = os.environ.get('REF_NAME', '')
-          if event == 'push':
-              if ref_type != 'tag' or ref_name != release_tag:
-                  raise SystemExit(
-                      f'tag mismatch: pushed {ref_type} {ref_name!r}, '
-                      f'expected tag {release_tag!r}')
-          elif ref_type == 'tag' and not manual_version and ref_name != release_tag:
-              raise SystemExit(
-                  f'tag mismatch: dispatched on {ref_name!r}, '
-                  f'expected tag {release_tag!r}')
+      - name: Import release signing public key
+        if: github.ref_type == 'tag' && env.RELEASE_GPG_PUBLIC_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$RELEASE_GPG_PUBLIC_KEY" | gpg --batch --import
 
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
-              out.write(f'channel={channel}\n')
-              out.write(f'version={version}\n')
-              out.write(f'release_tag={release_tag}\n')
-              out.write(f'publish={str(publish).lower()}\n')
-          print(f'Resolved {channel} release {version} '
-                f'(tag {release_tag}, publish={publish})')
-          PY
+      - name: Configure SSH tag verification
+        if: github.ref_type == 'tag' && env.RELEASE_ALLOWED_SIGNERS != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$RELEASE_ALLOWED_SIGNERS" \
+            > "$RUNNER_TEMP/allowed_signers"
+          git config gpg.ssh.allowedSignersFile "$RUNNER_TEMP/allowed_signers"
+
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_CHANNEL" == "stable" ]]; then
+            python3 -B scripts/verify-release-tag.py --require-signed "$RELEASE_TAG"
+          else
+            python3 -B scripts/verify-release-tag.py --allow-unsigned "$RELEASE_TAG"
+          fi
+
+      - name: Verify changelog has a section for the release
+        run: python3 -B scripts/changelog.py check "${{ steps.meta.outputs.version }}"
 
       - name: Announce skip if publishing is disabled
         if: steps.meta.outputs.publish != 'true'
@@ -135,6 +185,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
       - name: Disable broken Microsoft APT repository
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
 
@@ -150,6 +204,7 @@ jobs:
           -DBUILD_TESTING=ON
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_INSTALL_PREFIX=/usr
+          -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON
           -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 
       - name: Build and test
@@ -208,6 +263,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
@@ -220,6 +279,7 @@ jobs:
           -DBUILD_TESTING=OFF
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_INSTALL_PREFIX=/usr
+          -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON
           -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 
       - name: Build
@@ -263,24 +323,197 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-arch:
+    name: Build Arch package
+    needs: validate
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 120
+    steps:
+      - name: Bootstrap container tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git tar gzip ca-certificates \
+            which findutils sudo shadow python
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Create non-root builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd -m -G wheel -s /bin/bash builder
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+          visudo -cf /etc/sudoers.d/builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Install build dependencies
+        run: sudo -u builder -H env PACMAN_NOCONFIRM=1 bash ./packaging/deps/arch.sh
+
+      - name: Build Arch package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -u builder -H env GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+            bash -lc "cd '$GITHUB_WORKSPACE' && ./scripts/cdm-release arch"
+          version="$(python3 scripts/version.py get product)"
+          arch="$(uname -m)"
+          package_path="$(find packaging/arch -maxdepth 1 -name '*.pkg.tar.zst' \
+            ! -name '*-debug-*' -print -quit)"
+          if [[ -z "$package_path" ]]; then
+            echo "::error::makepkg did not produce an Arch package."
+            exit 1
+          fi
+          new_path="cdm-${version}-linux-${arch}.pkg.tar.zst"
+          mv "$package_path" "$new_path"
+          pacman -Qpi "$new_path" >/dev/null
+          pacman -Qpl "$new_path" | grep -qx '/usr/bin/cdm'
+          pacman -Qpl "$new_path" | grep -qx '/usr/bin/cdm-gui'
+
+      - name: Upload Arch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: cdm-*-linux-*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  build-tarball:
+    name: Build portable tarball
+    needs: validate
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Disable broken Microsoft APT repository
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+
+      - name: Install build dependencies
+        run: ./packaging/deps/deb.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build bundle
+        env:
+          BUILD_DIR: build-tarball
+          OUT_DIR: dist
+        run: ./packaging/tarball/build-bundle.sh
+
+      - name: Verify bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find dist -maxdepth 1 -name 'cdm-*-linux-*.tar.gz' -print -quit)"
+          test -n "$archive"
+          tar -tzf "$archive" | grep -q '/bin/cdm$'
+          tar -tzf "$archive" | grep -q '/bin/cdm-gui$'
+          tar -tzf "$archive" | grep -q '/share/cdm/install-source$'
+          tar -tzf "$archive" | grep -q '/share/applications/cdm.desktop$'
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarball-package
+          path: dist/cdm-*-linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-appimage:
+    name: Build AppImage
+    needs: validate
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Disable broken Microsoft APT repository
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+
+      - name: Install build dependencies
+        run: |
+          ./packaging/deps/deb.sh
+          sudo apt-get install -y --no-install-recommends squashfs-tools zsync
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build AppImage
+        env:
+          BUILD_DIR: build-appimage
+          OUT_DIR: dist
+          CDM_APPIMAGE_DOWNLOAD_TOOLS: '1'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: ./packaging/appimage/build.sh
+
+      - name: Verify AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$(find dist -maxdepth 1 -name 'cdm-*-linux-*.AppImage' -print -quit)"
+          test -n "$image"
+          test -x "$image"
+          "$image" --appimage-extract-and-run --version >/dev/null
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage-package
+          path: dist/cdm-*-linux-*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish release
     needs:
       - validate
       - build-deb
       - build-rpm
+      - build-arch
+      - build-tarball
+      - build-appimage
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     env:
       COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
       COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+      UPDATE_SIGNING_KEY_PASSPHRASE: ${{ secrets.UPDATE_SIGNING_KEY_PASSPHRASE }}
+      RELEASE_ROLLOUT: ${{ inputs.rollout }}
+      RELEASE_KILL_SWITCH: ${{ inputs.kill_switch }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Download package artifacts
         uses: actions/download-artifact@v4
@@ -289,23 +522,105 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Copy installer
+        run: cp install.sh dist/install.sh
+
       - name: Generate combined checksums
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          mapfile -t packages < <(
-            find . -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' \) \
-              -printf '%f\n' | sort
-          )
-          if [[ "${#packages[@]}" -ne 2 ]]; then
-            echo "::error::Expected exactly one DEB and one RPM, found ${#packages[@]}."
-            printf '  %s\n' "${packages[@]}"
+          shopt -s nullglob
+          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage install.sh)
+          if [[ "${#assets[@]}" -lt 6 ]]; then
+            echo "::error::Expected DEB, RPM, Arch, tarball, AppImage, and install.sh, found ${#assets[@]}."
+            printf '  %s\n' "${assets[@]}"
             exit 1
           fi
-          sha256sum "${packages[@]}" > SHA256SUMS.txt
+          for suffix in .deb .rpm .pkg.tar.zst .tar.gz .AppImage; do
+            if ! find . -maxdepth 1 -name "cdm-*${suffix}" -print -quit | grep -q .; then
+              echo "::error::missing release asset with suffix ${suffix}"
+              exit 1
+            fi
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate update manifests
+        shell: bash
+        env:
+          RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p manifests
+          rollout="${RELEASE_ROLLOUT:-100}"
+          kill_args=()
+          if [[ "${RELEASE_KILL_SWITCH:-false}" == "true" ]]; then
+            kill_args+=(--kill-switch)
+          fi
+          python3 -B scripts/gen-update-manifest.py \
+            --assets dist \
+            --out-dir manifests \
+            --channel "$RELEASE_CHANNEL" \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --notes-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}" \
+            --rollout "$rollout" \
+            "${kill_args[@]}"
+          for manifest in manifests/*.json; do
+            python3 -B scripts/gen-update-manifest.py --check "$manifest"
+          done
+          cp manifests/*.json dist/
+
+      - name: Sign update manifests
+        if: env.UPDATE_SIGNING_KEY != ''
+        shell: bash
+        env:
+          CDM_UPDATE_KEY_PASSPHRASE: ${{ secrets.UPDATE_SIGNING_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > update-signing-key.pem
+          chmod 600 update-signing-key.pem
+          python3 -B scripts/sign-update-manifest.py \
+            --key update-signing-key.pem dist/update-*.json
+          for manifest in dist/update-*.json; do
+            python3 -B scripts/gen-update-manifest.py --check "$manifest"
+          done
+          rm -f update-signing-key.pem
+
+      - name: Generate SBOM
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/gen-sbom.py \
+            --assets dist \
+            --out dist/cdm-sbom.cdx.json \
+            --version "$RELEASE_VERSION" \
+            --commit "$GITHUB_SHA"
+          python3 -B scripts/gen-sbom.py --check dist/cdm-sbom.cdx.json
+
+      - name: Checksum signed manifests and SBOM
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum update-*.json cdm-sbom.cdx.json >> SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Extract release notes from changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/changelog.py notes "${{ needs.validate.outputs.version }}" \
+            > release-notes.md
+          test -s release-notes.md
+          cat release-notes.md
 
       - name: Install cosign
         if: env.COSIGN_PRIVATE_KEY != '' && env.COSIGN_PASSWORD != ''
@@ -323,16 +638,31 @@ jobs:
             --output-signature SHA256SUMS.txt.sig SHA256SUMS.txt
           rm -f cosign.key
 
+      - name: Attest release provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/cdm-*.deb
+            dist/cdm-*.rpm
+            dist/cdm-*.pkg.tar.zst
+            dist/cdm-*.tar.gz
+            dist/cdm-*.AppImage
+            dist/update-*.json
+            dist/cdm-sbom.cdx.json
+            dist/install.sh
+
       - name: Publish release assets
         shell: bash
         working-directory: dist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          NOTES_FILE: ${{ github.workspace }}/release-notes.md
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(cdm-*.deb cdm-*.rpm SHA256SUMS.txt)
+          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage \
+            update-*.json cdm-sbom.cdx.json SHA256SUMS.txt install.sh)
           if [[ -f SHA256SUMS.txt.sig ]]; then
             assets+=(SHA256SUMS.txt.sig)
           fi
@@ -341,7 +671,171 @@ jobs:
           printf '  %s\n' "${assets[@]}"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE"
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --title "$RELEASE_TAG" --generate-notes
+              --title "$RELEASE_TAG" --notes-file "$NOTES_FILE"
           fi
+
+  publish-apt:
+    name: Publish signed APT repository
+    needs:
+      - validate
+      - publish
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+      APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+      RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Download DEB artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: deb-package
+          path: deb
+
+      - name: Install repository tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils gnupg
+
+      - name: Publish repository branch
+        if: env.APT_GPG_PRIVATE_KEY != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME" public' EXIT
+          printf '%s' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          fingerprint="$(gpg --list-secret-keys --with-colons \
+            | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test -n "$fingerprint"
+
+          repo_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$repo_url" public
+          else
+            git clone --depth 1 "$repo_url" public
+            git -C public checkout --orphan gh-pages
+            git -C public rm -rf . >/dev/null 2>&1 || true
+          fi
+          touch public/.nojekyll
+
+          packaging/apt/publish-apt-repo.sh \
+            --repo-dir public/apt \
+            --suite "$RELEASE_CHANNEL" \
+            --key "$fingerprint" \
+            deb/*.deb
+          gpg --armor --export "$fingerprint" \
+            > public/apt/cdm-archive-keyring.gpg
+
+          git -C public config user.name "cdm release bot"
+          git -C public config user.email "releases@users.noreply.github.com"
+          git -C public add -A
+          if git -C public diff --cached --quiet; then
+            echo "APT repository is unchanged."
+            exit 0
+          fi
+          git -C public commit -m "apt: cdm ${RELEASE_VERSION} (${RELEASE_CHANNEL})"
+          git -C public push origin HEAD:gh-pages
+
+  publish-aur:
+    name: Publish AUR cdm-bin
+    needs:
+      - validate
+      - publish
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Push AUR package
+        if: env.AUR_SSH_PRIVATE_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m0700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 0600 ~/.ssh/aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes"
+
+          rm -rf aur
+          git clone ssh://aur@aur.archlinux.org/cdm-bin.git aur
+          cp packaging/aur/cdm-bin/PKGBUILD packaging/aur/cdm-bin/cdm-bin.install \
+            packaging/aur/cdm-bin/.SRCINFO aur/
+          git -C aur config user.name "cdm release bot"
+          git -C aur config user.email "releases@users.noreply.github.com"
+          git -C aur add -A
+          if git -C aur diff --cached --quiet; then
+            echo "AUR package is unchanged."
+            exit 0
+          fi
+          git -C aur commit -m "Update to cdm ${RELEASE_VERSION}"
+          git -C aur push origin HEAD:master
+
+  publish-copr:
+    name: Submit Fedora COPR build
+    needs:
+      - validate
+      - publish
+    if: needs.validate.outputs.publish == 'true' && vars.CDM_COPR_PROJECT != ''
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 45
+    env:
+      COPR_API_TOKEN: ${{ secrets.COPR_API_TOKEN }}
+      COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
+      COPR_PROJECT: ${{ vars.CDM_COPR_PROJECT }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Install tools
+        run: dnf install -y git tar gzip curl which findutils python3 copr-cli rpm-build
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Submit build
+        if: env.COPR_API_TOKEN != '' && env.COPR_LOGIN != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.config
+          cat > ~/.config/copr <<EOF
+          [copr-cli]
+          login = ${COPR_LOGIN}
+          username = ${COPR_LOGIN}
+          token = ${COPR_API_TOKEN}
+          copr_url = https://copr.fedorainfracloud.org
+          EOF
+          chmod 600 ~/.config/copr
+          srpm="$(./packaging/fedora/build-srpm.sh)"
+          copr-cli build "$COPR_PROJECT" "$srpm"

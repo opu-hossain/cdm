@@ -520,13 +520,13 @@ Test(config, config_version_is_written_and_current) {
   DownloadManagerConfig config;
   config_get(&config);
   cr_assert(config_save(&config));
-  cr_assert_eq(config_schema_version(), 2);
+  cr_assert_eq(config_schema_version(), 3);
 
   char path[256];
   snprintf(path, sizeof(path), "%s/.config/cdm/config.toml", home);
   char *text = read_text_file(path);
   cr_assert_not_null(text);
-  cr_assert(strstr(text, "config_version = 2") != NULL, "%s", text);
+  cr_assert(strstr(text, "config_version = 3") != NULL, "%s", text);
   free(text);
   char error[256] = {0};
   cr_assert(config_check_file(path, error, sizeof(error)), "%s", error);
@@ -551,7 +551,7 @@ Test(config, legacy_file_without_version_is_migrated) {
 
   char *text = read_text_file(path);
   cr_assert_not_null(text);
-  cr_assert(strstr(text, "config_version = 2") != NULL,
+  cr_assert(strstr(text, "config_version = 3") != NULL,
             "legacy file was not migrated:\n%s", text);
   cr_assert(strstr(text, "max_concurrent = 9") != NULL, "%s", text);
   free(text);
@@ -614,7 +614,7 @@ Test(config, unknown_keys_and_sections_survive_save) {
   cr_assert(strstr(text, "future_key = 7") != NULL, "%s", text);
   cr_assert(strstr(text, "[custom]") != NULL, "%s", text);
   cr_assert(strstr(text, "keep = \"yes\"") != NULL, "%s", text);
-  cr_assert(strstr(text, "config_version = 2") != NULL, "%s", text);
+  cr_assert(strstr(text, "config_version = 3") != NULL, "%s", text);
   free(text);
   remove_home(home);
 }

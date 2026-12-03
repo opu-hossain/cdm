@@ -17,7 +17,7 @@
 # from $HOME) and the value below is only a placeholder.
 
 schema_version = 1
-config_version = 2
+config_version = 3
 
 [[field]]
 key = "downloads.max_concurrent"
@@ -354,3 +354,66 @@ apply = "hot"
 restart_required = false
 secret = false
 since = 2
+
+[[field]]
+key = "update.mode"
+type = "string"
+default = "notify"
+max_length = 8
+choices = ["notify", "download", "auto", "off"]
+section = "Updates"
+label = "Update mode (notify, download, auto, off)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "update.channel"
+type = "string"
+default = "stable"
+max_length = 8
+choices = ["stable", "rc"]
+section = "Updates"
+label = "Update channel"
+apply = "hot"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "update.check_interval_hours"
+type = "integer"
+default = 24
+min = 1
+max = 168
+section = "Updates"
+label = "Hours between automatic update checks"
+apply = "hot"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "update.base_url"
+type = "string"
+default = ""
+max_length = 511
+section = "Updates"
+label = "Update manifest URL (empty uses the built-in feed)"
+apply = "restart"
+restart_required = true
+secret = false
+since = 3
+
+[[field]]
+key = "update.pinned_version"
+type = "string"
+default = ""
+max_length = 63
+section = "Updates"
+label = "Pinned product version (empty follows the channel)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 3

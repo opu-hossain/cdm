@@ -9,14 +9,18 @@
 #include "../platform/bandwidth.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/install_source.h"
 #include "../platform/paths.h"
 #include "../platform/thread.h"
 #include "../platform/spawn.h"
 #include "../platform/tray.h"
+#include "../update/service.h"
 #include "../utils/config.h"
 #include "../utils/i18n.h"
 #include "../utils/log.h"
 #include "../utils/notify.h"
+
+#include "cdm_version.h"
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -40,6 +44,76 @@ static char g_old_daemon_log_path[1024] = {0};
 /* Tray callbacks run on a separate GLib thread; the daemon loop owns actions. */
 enum { TRAY_NONE, TRAY_PAUSE_ALL, TRAY_RESUME_ALL, TRAY_QUIT };
 static _Atomic int g_tray_request = TRAY_NONE;
+
+/* Update checks are daemon-owned and run on a separate, low-priority thread so
+ * a slow feed never blocks scheduler_tick(). */
+static _Atomic bool g_update_stop = false;
+static dm_thread_t g_update_thread;
+static bool g_update_thread_started = false;
+
+static void broadcast_update(const CdmUpdateResult *result, const char *json) {
+  if (!result->available || !result->notify)
+    return;
+  if (json)
+    ipc_broadcast_update_available(json);
+  char title[128];
+  snprintf(title, sizeof(title), "cdm %s is available", result->latest_version);
+  char body[512];
+  if (result->managed)
+    snprintf(body, sizeof(body),
+             "You are running %s. Update with: %s", result->current_version,
+             cdm_install_source_update_command(result->install_source));
+  else
+    snprintf(body, sizeof(body),
+             "You are running %s. Open cdm to review the release.",
+             result->current_version);
+  dm_notify_send(title, body, DM_NOTIFY_INFO);
+}
+
+static int update_periodic_thread(void *arg) {
+  (void)arg;
+  CdmInstallSource source = cdm_install_source_detect();
+  /* Source checkouts and unknown installs update through git/manual means.
+   * Skipping the background feed also keeps the test suite fully offline. */
+  bool auto_check = source != CDM_INSTALL_SOURCE_SOURCE &&
+                    source != CDM_INSTALL_SOURCE_UNKNOWN;
+  if (!auto_check)
+    LOG_DEBUG("Automatic update checks are disabled for the %s install",
+              cdm_install_source_name(source));
+  while (!atomic_load(&g_update_stop)) {
+    if (auto_check) {
+      DownloadManagerConfig config;
+      config_get(&config);
+      CdmUpdateResult result;
+      if (cdm_update_check_run(&config, CDM_VERSION, false, &result)) {
+        char *json = cdm_update_result_json(&result);
+        broadcast_update(&result, json);
+        cdm_update_result_json_free(json);
+      } else if (result.error[0]) {
+        LOG_DEBUG("Update check failed: %s", result.error);
+      }
+    }
+    for (int i = 0; i < 150 && !atomic_load(&g_update_stop); i++)
+      dm_thread_sleep_ms(200); /* 30 s between policy evaluations */
+  }
+  return 0;
+}
+
+static void start_update_thread(void) {
+  atomic_store(&g_update_stop, false);
+  if (dm_thread_create(&g_update_thread, update_periodic_thread, NULL) == 0)
+    g_update_thread_started = true;
+  else
+    LOG_WARN("Could not start the update check thread");
+}
+
+static void stop_update_thread(void) {
+  if (!g_update_thread_started)
+    return;
+  atomic_store(&g_update_stop, true);
+  (void)dm_thread_join(&g_update_thread, NULL);
+  g_update_thread_started = false;
+}
 
 static void request_tray_action(void *user_data) {
   atomic_store(&g_tray_request, (int)(intptr_t)user_data);
@@ -344,6 +418,7 @@ int run_daemon(void) {
     close(lock_fd);
     return 1;
   }
+  start_update_thread();
 
   signal(SIGINT, request_shutdown);
   signal(SIGTERM, request_shutdown);
@@ -390,6 +465,7 @@ int run_daemon(void) {
   LOG_INFO("Received shutdown signal, cleaning up");
   if (tray_started)
     tray_shutdown();
+  stop_update_thread();
   ipc_server_stop();
   scheduler_shutdown();
   db_close();

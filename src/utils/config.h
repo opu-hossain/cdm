@@ -69,6 +69,11 @@ typedef struct {
   char log_format[8];      // [log] text|json
   int log_max_size_mb;     // [log] 1..100, default 5
   int log_max_files;       // [log] 1..20, default 5
+  char update_mode[16];    // [update] notify|download|auto|off
+  char update_channel[16]; // [update] stable|rc
+  int update_check_interval_hours; // [update] 1..168, default 24
+  char update_base_url[512];       // [update] empty uses the built-in feed
+  char update_pinned_version[64];  // [update] SemVer or empty
 } DownloadManagerConfig;
 
 bool config_post_action_enabled(const char *action);

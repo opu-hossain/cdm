@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Per-user MSI definition for cdm (WiX v4+).
+
+  build-msi.ps1 substitutes Version, SourceDir, and MarkerSource. The package
+  installs under %LOCALAPPDATA%\Programs\cdm and writes
+  %LOCALAPPDATA%\cdm\install-source = "winget" so the updater reports the winget
+  channel instead of guessing from the executable path.
+
+  This definition is not built on Linux and has not been exercised by CI.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="cdm"
+           Manufacturer="Opu Hossain"
+           Version="$(var.Version)"
+           UpgradeCode="991A46E0-96A6-4A68-A2BF-AD809F80D32A"
+           Scope="perUser"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of cdm is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="ProductFeature" Title="cdm" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="InstallSourceMarker" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="cdm" />
+      </Directory>
+      <Directory Id="CdmDataFolder" Name="cdm" />
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Files Include="$(var.SourceDir)\**" />
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <DirectoryRef Id="CdmDataFolder">
+      <Component Id="InstallSourceMarker"
+                 Guid="5C8501BF-9758-42BD-9D95-5A8D92CB4B37">
+        <File Id="InstallSourceFile"
+              Name="install-source"
+              Source="$(var.MarkerSource)" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

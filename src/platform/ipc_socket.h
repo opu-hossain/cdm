@@ -187,6 +187,9 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
 /** Notify subscribed clients that the configuration changed. */
 void ipc_broadcast_config_changed(void);
 
+/** Notify subscribed clients that a release is available (type 76). */
+void ipc_broadcast_update_available(const char *json);
+
 #ifdef __cplusplus
 }
 #endif

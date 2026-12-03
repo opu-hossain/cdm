@@ -1,0 +1,72 @@
+# Windows packaging (Phase 6 groundwork)
+
+Linux remains the supported runtime. This directory defines the per-user MSI
+and winget channel so the update manifest, install-source marker, and refusal
+policy match the Linux design when the Windows port lands. It requires Windows
+with WiX v4 and has not been exercised by CI.
+
+## Install classes
+
+| Channel | Marker | Updater |
+| --- | --- | --- |
+| Per-user MSI | `%LOCALAPPDATA%\cdm\install-source` = `winget` | `winget upgrade --id OpuHossain.cdm` |
+| Portable zip | `cdm.portable` beside `cdm.exe` | cdm replaces the versioned tree |
+| Unmarked | none | `unknown`; cdm refuses to self-update |
+
+The MSI marker is deliberately `winget` because winget is the supported upgrade
+channel. A manually installed MSI therefore reports the same guidance as a
+winget install; ship it through winget when possible.
+
+## Build
+
+```powershell
+dotnet tool install --global wix
+./build-msi.ps1 -Version 0.4.0 -SourceDir build\stage -Out dist
+```
+
+`build-msi.ps1` creates `cdm-<version>-windows-x86_64.msi` and signs it with
+`signtool` when `SIGNTOOL_CERT`, `SIGNTOOL_PASSWORD`, and
+`SIGNTOOL_TIMESTAMP_URL` are set. Authenticode-sign both the MSI and the
+executables before publishing.
+
+## winget
+
+`winget/OpuHossain.cdm*.yaml` is the three-file manifest set. Replace
+`@CDM_VERSION@`, `@CDM_RELEASE_DATE@`, `@CDM_SHA256_X64@`, and
+`@CDM_SHA256_ARM64@`, then validate and submit:
+
+```powershell
+winget validate --manifest packaging/windows/winget
+winget install --manifest packaging/windows/winget
+```
+
+The product code is the MSI UpgradeCode so winget can correlate upgrades.
+Update the `PackageVersion` and installer hashes on every release; do not reuse
+a version entry.
+
+## Release assets
+
+Asset names must match `scripts/gen-update-manifest.py`:
+
+```text
+cdm-<version>-windows-x86_64.msi
+cdm-<version>-windows-x86_64.zip
+cdm-<version>-windows-aarch64.msi
+cdm-<version>-windows-aarch64.zip
+```
+
+The manifest core prefers the zip for self-update and reports winget for MSI
+installs.
+
+## Verification gate (native runner required)
+
+1. Install the MSI as a standard user; confirm `%LOCALAPPDATA%\cdm\install-source`
+   is `winget` and `cdm update apply` refuses.
+2. Upgrade N-1 to N through winget; confirm the uninstall entry, startup
+   registration, and browser manifests survive.
+3. Uninstall; confirm no `%LOCALAPPDATA%\Programs\cdm`, marker, startup entry,
+   or native-host manifest remains.
+4. Apply a signed zip update from N-1 to N in a temp prefix; confirm the helper
+   waits for the daemon, swaps the version, and relaunches.
+5. Verify Authenticode on the MSI, `cdm.exe`, `cdm-gui.exe`, and
+   `cdm_native_host.exe`.

@@ -43,6 +43,9 @@ pub(crate) enum TextTarget {
     SettingsMaxConnections,
     SettingsConnectTimeout,
     SettingsTransferTimeout,
+    SettingsUpdateInterval,
+    SettingsUpdateBaseUrl,
+    SettingsUpdatePinnedVersion,
 }
 
 impl TextTarget {
@@ -64,6 +67,7 @@ impl TextTarget {
                 | Self::SettingsMaxConnections
                 | Self::SettingsConnectTimeout
                 | Self::SettingsTransferTimeout
+                | Self::SettingsUpdateInterval
         )
     }
 
@@ -90,6 +94,9 @@ impl TextTarget {
             | Self::SettingsConnectTimeout
             | Self::SettingsTransferTimeout => 16,
             Self::SettingsUserAgent => 256,
+            Self::SettingsUpdateInterval => 8,
+            Self::SettingsUpdateBaseUrl => 511,
+            Self::SettingsUpdatePinnedVersion => 63,
         }
     }
 }
@@ -223,6 +230,9 @@ impl RootView {
             TextTarget::SettingsMaxConnections => self.settings.max_connections = value,
             TextTarget::SettingsConnectTimeout => self.settings.connect_timeout = value,
             TextTarget::SettingsTransferTimeout => self.settings.transfer_timeout = value,
+            TextTarget::SettingsUpdateInterval => self.settings.update_check_interval = value,
+            TextTarget::SettingsUpdateBaseUrl => self.settings.update_base_url = value,
+            TextTarget::SettingsUpdatePinnedVersion => self.settings.update_pinned_version = value,
         }
         let focus = self.focus_for(target).clone();
         window.notify_text_input_changed(&focus);
@@ -255,6 +265,11 @@ impl RootView {
             TextTarget::SettingsMaxConnections => &self.dialog_focus.settings_max_connections,
             TextTarget::SettingsConnectTimeout => &self.dialog_focus.settings_connect_timeout,
             TextTarget::SettingsTransferTimeout => &self.dialog_focus.settings_transfer_timeout,
+            TextTarget::SettingsUpdateInterval => &self.dialog_focus.settings_update_interval,
+            TextTarget::SettingsUpdateBaseUrl => &self.dialog_focus.settings_update_base_url,
+            TextTarget::SettingsUpdatePinnedVersion => {
+                &self.dialog_focus.settings_update_pinned_version
+            }
         }
     }
 

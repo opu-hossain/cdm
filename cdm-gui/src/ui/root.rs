@@ -46,6 +46,8 @@ pub struct RootView {
     /// Whether this process should talk to a real daemon. Tests run from a
     /// mock model so they never touch the socket.
     pub(crate) live: bool,
+    /// Latest version whose update banner the user dismissed.
+    pub(crate) update_banner_dismissed: Option<String>,
 }
 
 impl RootView {
@@ -75,7 +77,7 @@ impl RootView {
         if daemon.is_none() {
             tracing::warn!("startup could not connect to the daemon; retrying in the background");
         }
-        let view = Self {
+        let mut view = Self {
             model,
             daemon,
             search_focus: cx.focus_handle(),
@@ -92,11 +94,67 @@ impl RootView {
             delete_confirm_id: None,
             details: None,
             live,
+            update_banner_dismissed: None,
         };
         if view.live {
+            view.refresh_update_status();
             view.start_sync(cx);
         }
         view
+    }
+
+    /// Adopt a daemon update status object.
+    pub(crate) fn adopt_update_status(&mut self, value: &serde_json::Value) {
+        if let Some(status) = crate::model::UpdateStatus::from_json(value) {
+            self.model.update = Some(status);
+        }
+    }
+
+    /// Query the daemon's current update status (no network request).
+    pub(crate) fn refresh_update_status(&mut self) {
+        let result = self.daemon.as_mut().map(|daemon| daemon.update_status());
+        if let Some(Ok(value)) = result {
+            self.adopt_update_status(&value);
+        }
+    }
+
+    /// Ask the daemon to run an update check. The GUI never touches the
+    /// network itself; the daemon owns policy and the manifest fetch.
+    pub(crate) fn check_for_updates(&mut self, force: bool, cx: &mut Context<Self>) {
+        let result = self
+            .daemon
+            .as_mut()
+            .map(|daemon| daemon.update_check(force));
+        match result {
+            Some(Ok(value)) => {
+                self.adopt_update_status(&value);
+                let message = self
+                    .model
+                    .update
+                    .as_ref()
+                    .map(crate::model::UpdateStatus::banner_text)
+                    .unwrap_or_else(|| "The update check did not return a status.".to_string());
+                self.settings_message = Some(message);
+            }
+            Some(Err(error)) => {
+                self.settings_message = Some(format!("Could not check for updates: {error}"));
+            }
+            None => {
+                self.settings_message =
+                    Some("The daemon is not connected; try again when it reconnects.".to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Hide the update banner for the current latest version.
+    pub(crate) fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(status) = self.model.update.as_ref()
+            && !status.latest_version.is_empty()
+        {
+            self.update_banner_dismissed = Some(status.latest_version.clone());
+        }
+        cx.notify();
     }
 
     /// Poll the listener and refresh the snapshot on the daemon's 2 s cadence.
@@ -163,6 +221,7 @@ impl RootView {
         self.model.downloads.sync_selection();
         self.model.connected = true;
         self.daemon = Some(daemon);
+        self.refresh_update_status();
     }
 
     /// Apply queued listener events. Returns `(repaint, refresh)`: whether the
@@ -220,6 +279,10 @@ impl RootView {
                         self.config_version = version;
                         self.model.default_folder = self.settings.default_directory.clone();
                     }
+                    self.refresh_update_status();
+                }
+                DaemonEvent::UpdateAvailable(value) => {
+                    self.adopt_update_status(&value);
                 }
                 // Queue management is not part of the GPUI client yet; the Add
                 // dialog therefore always targets the daemon's default queue.
@@ -256,6 +319,9 @@ impl RootView {
             }
             Some(Err(_)) => self.model.connected = false,
             None => {}
+        }
+        if self.model.update.is_none() {
+            self.refresh_update_status();
         }
     }
 
@@ -473,6 +539,11 @@ impl Render for RootView {
                 window,
                 cx,
             ))
+            .children(super::update::update_banner(
+                &self.model,
+                self.update_banner_dismissed.as_deref(),
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -519,6 +590,7 @@ impl Render for RootView {
                 &self.settings,
                 self.settings_open,
                 self.settings_message.as_deref(),
+                self.model.update.as_ref(),
                 &self.dialog_focus,
                 &self.edit_state,
                 window,

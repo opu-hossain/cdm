@@ -12,60 +12,8 @@ if [[ ! -f "$RELEASE_FILE" ]]; then
   exit 1
 fi
 
-python3 - "$RELEASE_FILE" <<'PY'
-import re, sys
-from pathlib import Path
-
-release_path = Path(sys.argv[1])
-text = release_path.read_text(encoding='utf-8')
-channel = re.search(r'^channel\s*=\s*"?([A-Za-z0-9_-]+)"?', text, re.M)
-version = re.search(r'^version\s*=\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?', text, re.M)
-rc = re.search(r'^rc\s*=\s*([0-9]+)', text, re.M)
-if not channel or not version:
-    raise SystemExit('Release file must include channel and version.')
-
-channel_name = channel.group(1).strip()
-base_version = version.group(1).strip()
-rc_num = int(rc.group(1)) if rc else 0
-if channel_name == 'rc':
-    final_version = f"{base_version}-rc{rc_num}"
-elif channel_name == 'stable':
-    final_version = base_version
-else:
-    raise SystemExit(f"Unsupported release channel: {channel_name}")
-
-print(f"CHANNEL={channel_name}")
-print(f"VERSION={final_version}")
-PY
-
-export CHANNEL
-export VERSION
-
-CHANNEL="$(python3 - "$RELEASE_FILE" <<'PY'
-import re, sys
-from pathlib import Path
-text = Path(sys.argv[1]).read_text(encoding='utf-8')
-channel = re.search(r'^channel\s*=\s*"?([A-Za-z0-9_-]+)"?', text, re.M)
-print(channel.group(1).strip() if channel else 'stable')
-PY
-)"
-VERSION="$(python3 - "$RELEASE_FILE" <<'PY'
-import re, sys
-from pathlib import Path
-text = Path(sys.argv[1]).read_text(encoding='utf-8')
-channel = re.search(r'^channel\s*=\s*"?([A-Za-z0-9_-]+)"?', text, re.M)
-version = re.search(r'^version\s*=\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?', text, re.M)
-rc = re.search(r'^rc\s*=\s*([0-9]+)', text, re.M)
-if not version:
-    raise SystemExit('Missing version')
-base = version.group(1)
-if channel and channel.group(1).strip() == 'rc':
-    rc_num = int(rc.group(1)) if rc else 1
-    print(f"{base}-rc{rc_num}")
-else:
-    print(base)
-PY
-)"
+CHANNEL="$(python3 "$ROOT_DIR/scripts/version.py" --release-file "$RELEASE_FILE" get channel)"
+VERSION="$(python3 "$ROOT_DIR/scripts/version.py" --release-file "$RELEASE_FILE" get product)"
 
 ARCH="$(dpkg --print-architecture)"
 PACKAGE_NAME="cdm-${VERSION}-linux-${ARCH}.deb"

@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/opu-hossain/cdm/raw/main/packaging/update-manifest.schema.json",
+  "title": "cdm update manifest",
+  "description": "Static release feed consumed by the cdm update checker.",
+  "type": "object",
+  "required": [
+    "schema",
+    "channel",
+    "version",
+    "tag",
+    "released_at",
+    "min_supported",
+    "rollout",
+    "notes_url",
+    "assets"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "channel": {
+      "enum": ["stable", "rc"]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "tag": {
+      "type": "string",
+      "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "released_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "min_supported": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "rollout": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "kill_switch": {
+      "type": "boolean",
+      "description": "Withdraw the release from every client (feed-wide pause)."
+    },
+    "notes_url": {
+      "type": "string",
+      "pattern": "^https://"
+    },
+    "assets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["os", "arch", "format", "url", "size", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "os": {
+            "enum": ["linux", "macos", "windows"]
+          },
+          "arch": {
+            "enum": ["x86_64", "aarch64", "armv7l", "i686", "universal"]
+          },
+          "format": {
+            "enum": ["deb", "rpm", "pacman", "appimage", "tarball", "zip", "msi", "dmg"]
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

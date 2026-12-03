@@ -6,14 +6,18 @@
 #include "../core/queue_manager.h"
 #include "../persistence/export.h"
 #include "../persistence/db.h"
+#include "../update/service.h"
 #include "../utils/config.h"
 #include "../utils/log.h"
+#include "../utils/notify.h"
 #include "../utils/url.h"
 #include "../utils/path.h"
 #include "../vendor/cJSON.h"
 #include "file_io.h"
 #include "thread.h"
 #include "spawn.h"
+
+#include "cdm_version.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -604,6 +608,12 @@ static bool valid_message_header(const MsgHeader *header) {
     return header->length == 0;
   case MSG_CONFIG_SET_V1:
     return header->length >= 2 && header->length <= IPC_MAX_FRAME_SIZE;
+  case MSG_UPDATE_STATUS_V1:
+  case MSG_UPDATE_DOWNLOAD_V1:
+  case MSG_UPDATE_APPLY_V1:
+    return header->length == 0;
+  case MSG_UPDATE_CHECK_V1:
+    return header->length <= IPC_MAX_FRAME_SIZE;
   default:
     return false;
   }
@@ -681,6 +691,74 @@ static void send_json_reply(int client_fd, const char *json) {
   uint32_t wire_length = (uint32_t)length;
   if (ipc_write_exact(client_fd, &wire_length, sizeof(wire_length)) == 0)
     ipc_write_exact(client_fd, json, length);
+}
+
+/* Update checks run on a short-lived worker so a slow feed never blocks the
+ * scheduler tick or another IPC command. A duplicated socket keeps the reply
+ * valid even if the client disconnects and its fd is reused. */
+typedef struct {
+  int client_fd;
+  bool force;
+} UpdateCheckJob;
+
+static _Atomic bool g_update_check_active = false;
+
+static void announce_update(const CdmUpdateResult *result, const char *json) {
+  if (!result->available || !result->notify)
+    return;
+  if (json)
+    ipc_broadcast_update_available(json);
+  char title[128];
+  snprintf(title, sizeof(title), "cdm %s is available", result->latest_version);
+  char body[512];
+  if (result->managed)
+    snprintf(body, sizeof(body),
+             "You are running %s. Update with: %s", result->current_version,
+             cdm_install_source_update_command(result->install_source));
+  else
+    snprintf(body, sizeof(body),
+             "You are running %s. Open cdm to review the release.",
+             result->current_version);
+  dm_notify_send(title, body, DM_NOTIFY_INFO);
+}
+
+static int update_check_worker(void *arg) {
+  UpdateCheckJob *job = arg;
+  DownloadManagerConfig config;
+  config_get(&config);
+  CdmUpdateResult result;
+  (void)cdm_update_check_run(&config, CDM_VERSION, job->force, &result);
+  char *json = cdm_update_result_json(&result);
+  if (json)
+    send_json_reply(job->client_fd, json);
+  announce_update(&result, json);
+  cdm_update_result_json_free(json);
+  close(job->client_fd);
+  atomic_store(&g_update_check_active, false);
+  free(job);
+  return 0;
+}
+
+/** Start a detached check; the caller owns `client_fd` until this succeeds. */
+static bool start_update_check(int client_fd, bool force) {
+  bool expected = false;
+  if (!atomic_compare_exchange_strong(&g_update_check_active, &expected, true))
+    return false;
+  UpdateCheckJob *job = malloc(sizeof(*job));
+  if (!job) {
+    atomic_store(&g_update_check_active, false);
+    return false;
+  }
+  job->client_fd = client_fd;
+  job->force = force;
+  dm_thread_t thread;
+  if (dm_thread_create(&thread, update_check_worker, job) != 0) {
+    atomic_store(&g_update_check_active, false);
+    free(job);
+    return false;
+  }
+  dm_thread_detach(&thread);
+  return true;
 }
 
 static bool queue_ipc_valid(const Queue *queue) {
@@ -1151,6 +1229,64 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       g_config_broadcast_pending = true;
     break;
   }
+  case MSG_UPDATE_STATUS_V1: {
+    DownloadManagerConfig config;
+    config_get(&config);
+    CdmUpdateResult result;
+    cdm_update_status_snapshot(&config, CDM_VERSION, &result);
+    char *json = cdm_update_result_json(&result);
+    send_json_reply(client_fd, json);
+    cdm_update_result_json_free(json);
+    break;
+  }
+  case MSG_UPDATE_CHECK_V1: {
+    bool force = false;
+    bool valid = true;
+    if (hdr->length > 0) {
+      char *payload = malloc((size_t)hdr->length + 1);
+      if (!payload) {
+        send_json_reply(
+            client_fd,
+            "{\"ok\":false,\"code\":\"out_of_memory\",\"error\":\"out of memory\"}");
+        break;
+      }
+      if (ipc_read_exact(client_fd, payload, hdr->length) != 0) {
+        free(payload);
+        return;
+      }
+      payload[hdr->length] = '\0';
+      cJSON *root = cJSON_Parse(payload);
+      free(payload);
+      if (!cJSON_IsObject(root)) {
+        valid = false;
+      } else {
+        cJSON *value = cJSON_GetObjectItemCaseSensitive(root, "force");
+        force = cJSON_IsTrue(value);
+      }
+      cJSON_Delete(root);
+    }
+    if (!valid) {
+      send_json_reply(
+          client_fd,
+          "{\"ok\":false,\"code\":\"invalid_request\",\"error\":\"invalid update check request\"}");
+      break;
+    }
+    int worker_fd = dup(client_fd);
+    if (worker_fd < 0 || !start_update_check(worker_fd, force)) {
+      if (worker_fd >= 0)
+        close(worker_fd);
+      send_json_reply(
+          client_fd,
+          "{\"ok\":false,\"code\":\"busy\",\"error\":\"an update check is already running\"}");
+    }
+    break;
+  }
+  case MSG_UPDATE_DOWNLOAD_V1:
+  case MSG_UPDATE_APPLY_V1:
+    send_json_reply(
+        client_fd,
+        "{\"ok\":false,\"code\":\"not_available\",\"error\":\"verified download and apply are not available in this build\"}");
+    break;
   case MSG_IMPORT_JSON_V1: {
     char payload[IPC_MAX_PATH_LEN];
     if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
@@ -2647,6 +2783,43 @@ void ipc_broadcast_config_changed(void) {
   memcpy(frame, &hdr, sizeof(hdr));
   memcpy(frame + sizeof(hdr), json, length);
   free(json);
+  size_t total = sizeof(hdr) + length;
+
+  int flags = 0;
+#if defined(MSG_NOSIGNAL)
+  flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+  flags |= MSG_DONTWAIT;
+#endif
+
+  dm_mutex_lock(&g_client_mutex);
+  for (int i = 0; i < g_client_count; i++) {
+    if (!g_client_subscribed[i])
+      continue;
+    ssize_t sent = send(g_client_fds[i], frame, total, flags);
+    if (sent != (ssize_t)total) {
+      LOG_DEBUG("IPC: removing slow or disconnected subscriber (fd=%d)",
+                g_client_fds[i]);
+      remove_client(i);
+      i--;
+    }
+  }
+  dm_mutex_unlock(&g_client_mutex);
+}
+
+void ipc_broadcast_update_available(const char *json) {
+  if (!json)
+    return;
+  size_t length = strlen(json);
+  if (length > IPC_MAX_FRAME_SIZE)
+    return;
+
+  unsigned char frame[sizeof(MsgHeader) + IPC_MAX_FRAME_SIZE];
+  MsgHeader hdr = {.length = (uint32_t)length,
+                   .type = MSG_UPDATE_AVAILABLE_V1};
+  memcpy(frame, &hdr, sizeof(hdr));
+  memcpy(frame + sizeof(hdr), json, length);
   size_t total = sizeof(hdr) + length;
 
   int flags = 0;

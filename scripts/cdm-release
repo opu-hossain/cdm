@@ -20,31 +20,21 @@ warn() { printf '%s  !%s %s\n' "$C_YLW" "$C_RST" "$*" >&2; }
 die()  { printf '%serr%s %s\n' "$C_RED" "$C_RST" "$*" >&2; exit 1; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 
-# Release metadata.
-read_release() {
-    local key="$1" default="$2" line
-    [[ -f .release.toml ]] || { echo "$default"; return; }
-    line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" .release.toml | head -n1 || true)"
-    [[ -n "$line" ]] || { echo "$default"; return; }
-    printf '%s' "$line" | sed -E "s/^[^=]+=[[:space:]]*[\"']?([^\"']*)[\"']?.*/\1/"
+# Release metadata. scripts/version.py is the only reader of .release.toml.
+version_get() {
+    python3 -B "$ROOT/scripts/version.py" get "$1"
 }
 
-release_channel() { read_release channel rc;   }
-release_version() { read_release version 0.1.0; }
-release_rc()      { read_release rc 1;         }
-release_publish() { read_release publish true; }
+release_channel() { version_get channel; }
+release_version() { version_get base;    }
+release_rc()      { version_get rc;      }
+release_publish() { version_get publish; }
 
 compute_versions() {
-    local ch v rc
-    ch="$(release_channel)"; v="$(release_version)"; rc="$(release_rc)"
-    if [[ "$ch" == "rc" ]]; then
-        TAG_VERSION="${v}-rc${rc}"
-        PKG_VERSION="${v}~rc${rc}"
-    else
-        TAG_VERSION="$v"
-        PKG_VERSION="$v"
-    fi
-    RELEASE_TAG="v${TAG_VERSION}"
+    TAG_VERSION="$(version_get product)"
+    PKG_VERSION="$(version_get package)"
+    ARCH_VERSION="$(version_get arch)"
+    RELEASE_TAG="$(version_get tag)"
     PACKAGE_FILE="cdm-${TAG_VERSION}-linux"
 }
 
@@ -199,7 +189,7 @@ build_arch() {
     trap 'mv -f "'"$bak"'" "'"$pkgdir"'/PKGBUILD" 2>/dev/null || true' EXIT
 
     sed -i "s|^source=.*|source=(\"${tarball_name}::file://${tarball_path}\")|" "$pkgdir/PKGBUILD"
-    sed -i "s|^pkgver=.*|pkgver=${TAG_VERSION/-rc/rc}|"                    "$pkgdir/PKGBUILD"
+    sed -i "s|^pkgver=.*|pkgver=${ARCH_VERSION}|"                         "$pkgdir/PKGBUILD"
     sed -i "s|^pkgrel=.*|pkgrel=1|"                                       "$pkgdir/PKGBUILD"
 
     ( cd "$pkgdir" \
@@ -227,6 +217,21 @@ verify_arch() {
     if has namcap; then namcap "$zst" || true; else warn "namcap not installed"; fi
 }
 
+# Portable bundle and AppImage.
+build_bundle() {
+    compute_versions
+    local out="$ROOT/dist/cdm-${TAG_VERSION}-linux-$(uname -m).tar.gz"
+    CDM_VERSION="$TAG_VERSION" OUT_DIR="$ROOT/dist" \
+        "$ROOT/packaging/tarball/build-bundle.sh" "$out"
+}
+
+build_appimage() {
+    compute_versions
+    local out="$ROOT/dist/cdm-${TAG_VERSION}-linux-$(uname -m).AppImage"
+    CDM_VERSION="$TAG_VERSION" OUT_DIR="$ROOT/dist" \
+        "$ROOT/packaging/appimage/build.sh" "$out"
+}
+
 # Build and verification pipelines.
 build_all() { build_deb; build_rpm; build_arch; }
 verify_all() {
@@ -245,7 +250,7 @@ run_tests() {
 
 # Version management.
 bump_version() {
-    python3 "$ROOT/scripts/sync-release-version.py" "$@"
+    python3 -B "$ROOT/scripts/sync-release-version.py" "$@"
     show_version
 }
 
@@ -284,8 +289,22 @@ make_tag() {
         || die "local main (${local_head:0:12}) is out of date with origin/main (${remote_head:0:12}); pull or rebase before tagging"
     [[ -z "$(git tag -l "$RELEASE_TAG")" ]] \
         || die "tag $RELEASE_TAG already exists"
-    info "Creating tag $RELEASE_TAG"
-    git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
+    local channel signing
+    channel="$(release_channel)"
+    signing="$(git config --get user.signingkey || true)"
+    if [[ -n "$signing" || "$(git config --bool --get tag.gpgSign || true)" == "true" ]]; then
+        info "Creating signed tag $RELEASE_TAG"
+        git tag -s "$RELEASE_TAG" -m "Release $RELEASE_TAG"
+    elif [[ "$channel" == "stable" ]]; then
+        die "stable releases require a signed tag; configure user.signingkey or tag.gpgSign (see docs/key-rotation.md), or release an RC"
+    else
+        warn "no signing key configured; creating an unsigned annotated tag for this RC"
+        git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
+    fi
+    if ! python3 -B "$ROOT/scripts/verify-release-tag.py" --allow-unsigned \
+        "$RELEASE_TAG" >/dev/null; then
+        die "created tag failed verification"
+    fi
     git push origin "$RELEASE_TAG"
     ok "tag pushed — GitHub Actions will build and publish"
     open_release
@@ -415,6 +434,8 @@ Build
   deb                     build DEB on host
   rpm                     build RPM in Fedora container
   arch                    build Arch package via makepkg
+  bundle                  build the portable tarball (dist/)
+  appimage                build the AppImage via linuxdeploy (dist/)
   all                     build deb + rpm + arch
 
 Verify
@@ -444,6 +465,8 @@ case "$cmd" in
     deb)            build_deb ;;
     rpm)            build_rpm ;;
     arch)           build_arch ;;
+    bundle)         build_bundle ;;
+    appimage)       build_appimage ;;
     all)            build_all ;;
     verify-deb)     verify_deb ;;
     verify-rpm)     verify_rpm ;;

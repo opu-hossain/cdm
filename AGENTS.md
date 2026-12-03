@@ -12,6 +12,7 @@ ctest --test-dir build --output-on-failure
 
 - `BUILD_TESTING=ON` requires Criterion. A fresh configure builds tests by default; an existing `build/` may have it cached `OFF`, so reconfigure or use a new directory.
 - Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. ffmpeg and yt-dlp are optional runtime tools, never bundled.
+- `scripts/version.py` is the only reader of `.release.toml`; it generates `cdm_version.h` and emits the C/Rust/JSON/package encodings. Use `python3 scripts/version.py check` to verify checked-in version references.
 - The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB and RPM packages enable it and install `cdm-gui`; the Arch PKGBUILD currently builds the C core only. Without it, `cdm gui` reports that `cdm-gui` is missing. There is no C GUI fallback.
 - Single test: `ctest --test-dir build -R test_db --output-on-failure`. For Criterion filtering, run the binary directly: `build/tests/test_db --filter 'pattern'` (note `test_dash`/`test_hls` are built at `build/`, not `build/tests/`).
 - Run one Python integration test directly with the binary: `python3 tests/test_cli_list.py build/cdm`.
@@ -21,7 +22,7 @@ ctest --test-dir build --output-on-failure
 
 ## Tests
 
-- Full suite is 51 tests and about 90 seconds locally; all C/Python/JS tests use loopback or mocks, no external network.
+- Full suite is 68 tests and about 110 seconds locally; all C/Python/JS tests use loopback or mocks, no external network.
 - Integration tests isolate state with temp `HOME`, `XDG_RUNTIME_DIR`, and `DOWNLOADMGR_ROOT`, and start the daemon with a pty. This matters: `cdm daemon` double-forks and detaches when stdin is not a TTY, so a plain background launch from a script will lose the process.
 - New C tests go in `tests/CMakeLists.txt` `TEST_SOURCES`; Python/Node tests are registered there too and skipped when the interpreter is absent. Some tests compile extra source files or use linker wrapping (`test_scheduler`), so follow the existing per-test branches.
 
@@ -42,14 +43,16 @@ ctest --test-dir build --output-on-failure
 
 ## Release and CI
 
-- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, and both browser manifests. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
+- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora/Flatpak packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
 - CPack derives package versions from `.release.toml`. Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before building DEB/RPM, and build on the target distro for correct library deps.
 - Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`.
 - The CI metadata job fails on a dirty working tree or stray `*.deb`, `*.rpm`, `SHA256SUMS*`, `*.orig`, `*.rej`, `*.tmp`, `*.swp`, or `cosign.key`. Clean these before finishing.
 
 ## Docs
 
-- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`.
+- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; release notes: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
+- Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec), `packaging/flatpak/`.
+- `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
 
 ## Rust GPUI Frontend (`cdm-gui/`)

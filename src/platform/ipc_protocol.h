@@ -70,9 +70,16 @@ typedef enum {
   MSG_CONFIG_SET_V1 = 69, // {"base_version":N,"config":{...}} -> same response shape
   MSG_CONFIG_SCHEMA_V1 = 70, // reserved: field metadata for generated UIs
   MSG_CONFIG_CHANGED_V1 = 71, // event: JSON {"version":N,"config":{...}}
+  /* Update state is owned by the daemon. Requests/replies are length-prefixed
+   * JSON, matching the configuration messages. */
+  MSG_UPDATE_STATUS_V1 = 72,    // empty -> JSON status snapshot
+  MSG_UPDATE_CHECK_V1 = 73,     // optional {"force":true} -> JSON result
+  MSG_UPDATE_DOWNLOAD_V1 = 74,  // reserved for verified download (phase 4)
+  MSG_UPDATE_APPLY_V1 = 75,     // reserved for apply/rollback (phase 4)
+  MSG_UPDATE_AVAILABLE_V1 = 76, // event: JSON status when a release appears
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 18
+#define IPC_PROTOCOL_VERSION 19
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u
 #define IPC_BROWSER_HAS_REFERER 4u

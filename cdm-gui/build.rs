@@ -1,34 +1,56 @@
-// Mirror `.release.toml` into the GUI diagnostics/startup version so support
-// output matches the C daemon. Fall back to the Cargo package version when the
-// file is not present (for example a packaged source tree).
+// Resolve the GUI's displayed version through scripts/version.py, the single
+// reader of .release.toml. Fall back to the Cargo package version when the
+// script is unavailable (for example a packaged source tree without Python).
 
-use std::fs;
+use std::collections::HashMap;
+use std::env;
 use std::path::Path;
-
-fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
-        let (name, value) = line.trim().split_once('=')?;
-        (name.trim() == key).then(|| value.trim().trim_matches(['"', '\'']))
-    })
-}
+use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=../.release.toml");
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let release = Path::new(&manifest).join("../.release.toml");
-    let fallback = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string());
-    let version = fs::read_to_string(release)
+    println!("cargo:rerun-if-changed=../scripts/version.py");
+
+    let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let script = Path::new(&manifest).join("../scripts/version.py");
+    let fallback = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string());
+
+    let fields: HashMap<String, String> = Command::new("python3")
+        .arg(&script)
+        .arg("show")
+        .output()
         .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|text| {
-            let base = value(&text, "version").unwrap_or("0.1.0");
-            let channel = value(&text, "channel").unwrap_or("rc");
-            let rc = value(&text, "rc").unwrap_or("1");
-            if channel == "rc" {
-                format!("{base}~rc{rc}")
-            } else {
-                base.to_string()
-            }
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
         })
-        .unwrap_or(fallback);
-    println!("cargo:rustc-env=CDM_VERSION={version}");
+        .unwrap_or_default();
+
+    let value = |key: &str, default: &str| {
+        fields
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
+
+    println!(
+        "cargo:rustc-env=CDM_VERSION={}",
+        value("product", &fallback)
+    );
+    println!(
+        "cargo:rustc-env=CDM_CHANNEL={}",
+        value("channel", "unknown")
+    );
+    println!(
+        "cargo:rustc-env=CDM_BUILD_COMMIT={}",
+        value("build_commit", "unknown")
+    );
+    println!(
+        "cargo:rustc-env=CDM_BUILD_DATE={}",
+        value("build_date", "unknown")
+    );
 }
