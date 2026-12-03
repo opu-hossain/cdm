@@ -91,6 +91,8 @@ int ipc_daemon_lock_acquire(int *fd_out);
 bool ipc_server_is_running(void);
 /* 1: running with PID, 0: no listener, -1: probe error (errno set). */
 int ipc_server_get_pid(pid_t *pid_out);
+/* Write the user-isolated IPC socket path used by the daemon and clients. */
+void ipc_socket_path(char *out, size_t out_size);
 int ipc_server_start(void);
 void ipc_server_poll(void);
 void ipc_server_stop(void);

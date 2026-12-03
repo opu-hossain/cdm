@@ -54,8 +54,9 @@ static cJSON *make_settings(bool secrets) {
   cJSON *ui = section(root, "ui");
   cJSON *proxy = section(root, "proxy");
   cJSON *security = section(root, "security");
+  cJSON *log_section = section(root, "log");
   bool ok = downloads && retry && throttle && timeouts && actions && ui &&
-            proxy && security &&
+            proxy && security && log_section &&
             add_number(downloads, "max_concurrent", config.max_concurrent_downloads) &&
             add_string(downloads, "default_directory", config.default_download_dir) &&
             add_number(downloads, "max_connections_per_download",
@@ -78,7 +79,12 @@ static cJSON *make_settings(bool secrets) {
             add_string(security, "scanner_command",
                        secrets ? config.scanner_command : "") &&
             add_string(security, "scanner_args",
-                       secrets ? config.scanner_args : "");
+                       secrets ? config.scanner_args : "") &&
+            add_string(log_section, "level", config.log_level) &&
+            add_string(log_section, "categories", config.log_categories) &&
+            add_string(log_section, "format", config.log_format) &&
+            add_number(log_section, "max_size_mb", config.log_max_size_mb) &&
+            add_number(log_section, "max_files", config.log_max_files);
   if (ok && secrets)
     ok = add_string(proxy, "url", config.proxy_url) &&
          add_string(proxy, "username", config.proxy_username) &&
@@ -270,14 +276,15 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
                            char directory[1024]) {
   static const char *const sections[] = {
       "downloads", "retry", "throttle", "timeouts", "post_actions", "ui",
-      "sites", "proxy", "security"};
-  if (!known_keys(settings, sections, 9))
+      "sites", "proxy", "security", "log"};
+  if (!known_keys(settings, sections, 10))
     return false;
   const cJSON *d = field(settings, "downloads"), *r = field(settings, "retry"),
               *t = field(settings, "throttle"), *time = field(settings, "timeouts"),
               *a = field(settings, "post_actions"), *ui = field(settings, "ui"),
               *s = field(settings, "sites"), *p = field(settings, "proxy"),
-              *security = field(settings, "security");
+              *security = field(settings, "security"),
+              *log_section = field(settings, "log");
   static const char *const dkeys[] = {"max_concurrent", "default_directory",
       "max_connections_per_download", "user_agent"};
   static const char *const rkeys[] = {"max_attempts", "base_delay_sec", "max_delay_sec"};
@@ -288,11 +295,14 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
   static const char *const skeys[] = {"use_yt_dlp", "yt_dlp_path", "yt_dlp_format"};
   static const char *const pkeys[] = {"mode", "url", "username", "password"};
   static const char *const security_keys[] = {"scanner_command", "scanner_args"};
+  static const char *const log_keys[] = {"level", "categories", "format",
+                                         "max_size_mb", "max_files"};
   if (!known_keys(d, dkeys, 4) || !known_keys(r, rkeys, 3) ||
       !known_keys(t, tkeys, 1) || !known_keys(time, timekeys, 2) ||
       !known_keys(a, akeys, 3) || !known_keys(ui, uikeys, 3) ||
       (s && !known_keys(s, skeys, 3)) || !known_keys(p, pkeys, 4) ||
-      (security && !known_keys(security, security_keys, 2)))
+      (security && !known_keys(security, security_keys, 2)) ||
+      (log_section && !known_keys(log_section, log_keys, 5)))
     return false;
   config_get(config);
   memcpy(config->ui_theme, "system", sizeof("system"));
@@ -341,6 +351,17 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
                       sizeof(config->proxy_username), false) &&
             json_text(p, "password", config->proxy_password,
                       sizeof(config->proxy_password), false);
+  if (ok && log_section) {
+    ok = json_text(log_section, "level", config->log_level,
+                   sizeof(config->log_level), false) &&
+         json_text(log_section, "categories", config->log_categories,
+                   sizeof(config->log_categories), false) &&
+         json_text(log_section, "format", config->log_format,
+                   sizeof(config->log_format), false) &&
+         json_int(log_section, "max_size_mb", 1, 100,
+                  &config->log_max_size_mb) &&
+         json_int(log_section, "max_files", 1, 20, &config->log_max_files);
+  }
   if (!ok)
     return false;
   if (field(p, "password") != NULL) {

@@ -1,5 +1,5 @@
 {
-  "config_version": 1,
+  "config_version": 2,
   "downloads": {
     "max_concurrent": 6,
     "max_connections_per_download": 4,
@@ -36,5 +36,12 @@
   "security": {
     "scanner_command": "/bin/true",
     "scanner_args": "--scan"
+  },
+  "log": {
+    "level": "debug",
+    "categories": "engine=debug,ipc=warn",
+    "format": "json",
+    "max_size_mb": 8,
+    "max_files": 3
   }
 }

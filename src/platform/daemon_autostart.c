@@ -3,6 +3,8 @@
 
 #include "daemon_autostart.h"
 
+#include "../utils/log.h"
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -660,6 +662,7 @@ static int show_status(void) {
   int daemon_state = ipc_server_get_pid(&daemon_pid);
   if (daemon_state < 0) {
     free(content);
+    LOG_DEBUG("Autostart status: could not determine daemon PID");
     fprintf(stderr, "cdm daemon status: could not determine daemon PID\n");
     return -2;
   }
@@ -812,6 +815,7 @@ static int systemd_show_status(void) {
   pid_t daemon_pid = 0;
   int daemon_state = ipc_server_get_pid(&daemon_pid);
   if (daemon_state < 0) {
+    LOG_DEBUG("Autostart systemd status: could not determine daemon PID");
     fprintf(stderr, "cdm daemon status: could not determine daemon PID\n");
     return -2;
   }
@@ -841,6 +845,8 @@ int daemon_autostart_command(const char *action) {
                verb, change.path);
         return 0;
       }
+      LOG_DEBUG("Autostart systemd update failed for %s at %s", action,
+                change.path[0] ? change.path : "(unknown)");
       fprintf(stderr, "cdm daemon %s: could not update systemd unit at %s\n",
               action, change.path[0] ? change.path : "(unknown)");
       return 1;
@@ -864,11 +870,14 @@ int daemon_autostart_command(const char *action) {
       printf("Autostart: %s (%s %s)\n", state, verb, change.path);
     }
   } else if (result == -1) {
-    if (change.path[0])
+    if (change.path[0]) {
+      LOG_DEBUG("Autostart update failed for %s at %s", action, change.path);
       fprintf(stderr, "cdm daemon %s: could not update autostart at %s\n",
               action, change.path);
-    else
+    } else {
+      LOG_DEBUG("Autostart inspect failed for %s", action);
       fprintf(stderr, "cdm daemon %s: could not inspect autostart\n", action);
+    }
   }
   return result == 0 ? 0 : 1;
 }

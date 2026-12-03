@@ -200,6 +200,78 @@ Test(config, scanner_defaults_disabled_and_round_trips) {
   remove_home(home);
 }
 
+Test(config, log_settings_round_trip_and_validate) {
+  char home[64];
+  isolated_home(home);
+  DownloadManagerConfig config;
+  config_get(&config);
+  cr_assert_str_eq(config.log_level, "info");
+  cr_assert_str_empty(config.log_categories);
+  cr_assert_str_eq(config.log_format, "text");
+  cr_assert_eq(config.log_max_size_mb, 5);
+  cr_assert_eq(config.log_max_files, 5);
+
+  strcpy(config.log_level, "debug");
+  strcpy(config.log_categories, "engine=debug,ipc=warn");
+  strcpy(config.log_format, "json");
+  config.log_max_size_mb = 8;
+  config.log_max_files = 3;
+  cr_assert(config_save(&config));
+  config_init(NULL);
+  config_get(&config);
+  cr_assert_str_eq(config.log_level, "debug");
+  cr_assert_str_eq(config.log_categories, "engine=debug,ipc=warn");
+  cr_assert_str_eq(config.log_format, "json");
+  cr_assert_eq(config.log_max_size_mb, 8);
+  cr_assert_eq(config.log_max_files, 3);
+
+  strcpy(config.log_level, "loud");
+  cr_assert_not(config_save(&config));
+  strcpy(config.log_level, "info");
+  strcpy(config.log_categories, "engine=loud");
+  cr_assert_not(config_save(&config));
+  strcpy(config.log_categories, "");
+  strcpy(config.log_format, "xml");
+  cr_assert_not(config_save(&config));
+  strcpy(config.log_format, "text");
+  config.log_max_files = 0;
+  cr_assert_not(config_save(&config));
+  config.log_max_files = 5;
+
+  char path[256];
+  snprintf(path, sizeof(path), "%s/log.toml", home);
+  FILE *file = fopen(path, "w");
+  cr_assert_not_null(file);
+  fputs("[log]\nlevel = \"debug\"\ncategories = \"engine=debug\"\n"
+        "format = \"json\"\nmax_size_mb = 7\nmax_files = 2\n",
+        file);
+  fclose(file);
+  config_init(path);
+  config_get(&config);
+  cr_assert_str_eq(config.log_level, "debug");
+  cr_assert_str_eq(config.log_categories, "engine=debug");
+  cr_assert_str_eq(config.log_format, "json");
+  cr_assert_eq(config.log_max_size_mb, 7);
+  cr_assert_eq(config.log_max_files, 2);
+
+  file = fopen(path, "w");
+  cr_assert_not_null(file);
+  fputs("[log]\nlevel = \"loud\"\ncategories = \"engine=loud\"\n"
+        "format = \"xml\"\nmax_size_mb = 0\nmax_files = 0\n",
+        file);
+  fclose(file);
+  config_init(path);
+  config_get(&config);
+  cr_assert_str_eq(config.log_level, "info");
+  cr_assert_str_empty(config.log_categories);
+  cr_assert_str_eq(config.log_format, "text");
+  cr_assert_eq(config.log_max_size_mb, 1);
+  cr_assert_eq(config.log_max_files, 1);
+
+  unlink(path);
+  remove_home(home);
+}
+
 Test(config, invalid_mode_and_missing_proxy_host_fall_back_to_none) {
   char home[64];
   isolated_home(home);
@@ -448,13 +520,13 @@ Test(config, config_version_is_written_and_current) {
   DownloadManagerConfig config;
   config_get(&config);
   cr_assert(config_save(&config));
-  cr_assert_eq(config_schema_version(), 1);
+  cr_assert_eq(config_schema_version(), 2);
 
   char path[256];
   snprintf(path, sizeof(path), "%s/.config/cdm/config.toml", home);
   char *text = read_text_file(path);
   cr_assert_not_null(text);
-  cr_assert(strstr(text, "config_version = 1") != NULL, "%s", text);
+  cr_assert(strstr(text, "config_version = 2") != NULL, "%s", text);
   free(text);
   char error[256] = {0};
   cr_assert(config_check_file(path, error, sizeof(error)), "%s", error);
@@ -479,7 +551,7 @@ Test(config, legacy_file_without_version_is_migrated) {
 
   char *text = read_text_file(path);
   cr_assert_not_null(text);
-  cr_assert(strstr(text, "config_version = 1") != NULL,
+  cr_assert(strstr(text, "config_version = 2") != NULL,
             "legacy file was not migrated:\n%s", text);
   cr_assert(strstr(text, "max_concurrent = 9") != NULL, "%s", text);
   free(text);
@@ -542,7 +614,7 @@ Test(config, unknown_keys_and_sections_survive_save) {
   cr_assert(strstr(text, "future_key = 7") != NULL, "%s", text);
   cr_assert(strstr(text, "[custom]") != NULL, "%s", text);
   cr_assert(strstr(text, "keep = \"yes\"") != NULL, "%s", text);
-  cr_assert(strstr(text, "config_version = 1") != NULL, "%s", text);
+  cr_assert(strstr(text, "config_version = 2") != NULL, "%s", text);
   free(text);
   remove_home(home);
 }

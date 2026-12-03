@@ -145,6 +145,7 @@ set(PLATFORM_SOURCES
     src/platform/diskspace.c
     src/platform/file_io.c
     src/platform/ipc_socket.c
+    src/platform/log_sink.c
     src/platform/open_path.c
     src/platform/paths.c
     src/platform/secrets.c
@@ -162,6 +163,7 @@ set(UTILS_SOURCES
     src/utils/log.c
     src/utils/notify.c
     src/utils/path.c
+    src/utils/redact.c
     src/utils/url.c
 )
 
@@ -451,6 +453,7 @@ if(_channel STREQUAL "rc")
 else()
     set(DOWNLOADMGR_VERSION "${_version_base}")
 endif()
+target_compile_definitions(cdm PRIVATE CDM_VERSION="${DOWNLOADMGR_VERSION}")
 
 # Split base version into MAJOR/MINOR/PATCH for CPack (some generators need them).
 string(REPLACE "." ";" _ver_parts "${_version_base}")

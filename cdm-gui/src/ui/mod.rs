@@ -92,7 +92,7 @@ fn load_fonts(cx: &App) {
         Cow::Borrowed(include_bytes!("../../../assets/fonts/LiberationSans-Bold.ttf").as_slice()),
     ];
     if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("failed to load Liberation Sans: {error:#}");
+        tracing::warn!("failed to load Liberation Sans: {error:#}");
     }
 }
 

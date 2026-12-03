@@ -34,6 +34,9 @@ void cdm_path_config_file(char *out, size_t out_size);
 /** Join a filename to the data directory. */
 void cdm_path_data_file(const char *name, char *out, size_t out_size);
 
+/** Join a filename to the state directory (logs live here). */
+void cdm_path_state_file(const char *name, char *out, size_t out_size);
+
 /**
  * Write the runtime directory used for the IPC socket.
  *

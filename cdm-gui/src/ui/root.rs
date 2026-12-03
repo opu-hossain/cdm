@@ -4,7 +4,9 @@ use crate::daemon::{DaemonClient, DaemonEvent, REFRESH_INTERVAL};
 use crate::ipc::LIST_PAGE_MAX;
 use crate::model::{AppModel, Category, DownloadRow, Status, default_download_folder};
 use crate::theme::ThemeId;
-use gpui::{Context, FocusHandle, PathPromptOptions, Render, Window, div, prelude::*, px};
+use gpui::{
+    ClipboardItem, Context, FocusHandle, PathPromptOptions, Render, Window, div, prelude::*, px,
+};
 
 use super::editing::{EditState, TextTarget};
 use super::menu::{self, RowMenu};
@@ -65,6 +67,14 @@ impl RootView {
         }
         model.default_folder = settings.default_directory.clone();
         let saved_theme = settings.theme.clone();
+        tracing::info!(
+            version = env!("CDM_VERSION"),
+            daemon_connected = daemon.is_some(),
+            "cdm-gui started"
+        );
+        if daemon.is_none() {
+            tracing::warn!("startup could not connect to the daemon; retrying in the background");
+        }
         let view = Self {
             model,
             daemon,
@@ -295,6 +305,18 @@ impl RootView {
             .and_then(|daemon| daemon.details(id).ok().flatten());
     }
 
+    /// Copy support diagnostics: version, connection state, log location, and
+    /// the tail of this process's log. No download URLs or settings values.
+    pub(crate) fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let text = crate::logging::diagnostics(
+            self.daemon.is_some() && self.model.connected,
+            self.config_version,
+            self.model.downloads.rows().len(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        tracing::info!("diagnostics copied to clipboard");
+    }
+
     /// Closes whatever overlay is on top: a modal first, then the row menu.
     /// Mirrors the C UI, which closes every modal on Escape.
     pub(crate) fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
@@ -416,7 +438,8 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
             app.connected = true;
             (app, Some(daemon))
         }
-        Err(_) => {
+        Err(error) => {
+            tracing::warn!("could not connect to the daemon: {error}");
             app.connected = false;
             (app, None)
         }

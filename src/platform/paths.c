@@ -155,6 +155,12 @@ void cdm_path_data_file(const char *name, char *out, size_t out_size) {
   snprintf(out, out_size, "%s/%s", directory, name ? name : "");
 }
 
+void cdm_path_state_file(const char *name, char *out, size_t out_size) {
+  char directory[1024];
+  cdm_path_dir(CDM_PATH_STATE, directory, sizeof(directory));
+  snprintf(out, out_size, "%s/%s", directory, name ? name : "");
+}
+
 void cdm_path_runtime_dir(char *out, size_t out_size) {
   const char *runtime = env_dir("CDM_RUNTIME_DIR");
   if (!runtime)

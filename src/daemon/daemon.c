@@ -34,6 +34,9 @@
 
 static volatile sig_atomic_t g_shutdown_requested = 0;
 static bool g_data_dir_migrated = false;
+static bool g_daemon_log_migrated = false;
+static char g_daemon_log_path[1024] = {0};
+static char g_old_daemon_log_path[1024] = {0};
 /* Tray callbacks run on a separate GLib thread; the daemon loop owns actions. */
 enum { TRAY_NONE, TRAY_PAUSE_ALL, TRAY_RESUME_ALL, TRAY_QUIT };
 static _Atomic int g_tray_request = TRAY_NONE;
@@ -148,14 +151,112 @@ static void daemonize(void) {
   }
 }
 
+/** Copy a file, preserving owner-only permissions on the destination. */
+static bool copy_log_file(const char *source, const char *destination) {
+  FILE *input = fopen(source, "rb");
+  if (!input)
+    return false;
+  int fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    fclose(input);
+    return false;
+  }
+  (void)fchmod(fd, 0600);
+  FILE *output = fdopen(fd, "wb");
+  if (!output) {
+    int saved = errno;
+    close(fd);
+    fclose(input);
+    errno = saved;
+    return false;
+  }
+
+  char buffer[8192];
+  bool ok = true;
+  size_t count;
+  while ((count = fread(buffer, 1, sizeof(buffer), input)) > 0) {
+    if (fwrite(buffer, 1, count, output) != count) {
+      ok = false;
+      break;
+    }
+  }
+  if (ferror(input))
+    ok = false;
+  if (fclose(input) != 0)
+    ok = false;
+  if (fclose(output) != 0)
+    ok = false;
+  if (!ok)
+    unlink(destination);
+  return ok;
+}
+
+/**
+ * Move the pre-state-directory daemon log once.
+ *
+ * Returns true when the old file was moved or copied. The caller logs the
+ * move after the new file sink is open.
+ */
+static bool migrate_daemon_log(const char *new_path) {
+  if (getenv("CDM_LOG_FILE"))
+    return false;
+  char old_path[1024];
+  cdm_path_data_file("daemon.log", old_path, sizeof(old_path));
+  if (strcmp(old_path, new_path) == 0)
+    return false;
+  if (access(new_path, F_OK) == 0 || access(old_path, F_OK) != 0)
+    return false;
+
+  char parent[1024];
+  snprintf(parent, sizeof(parent), "%s", new_path);
+  char *slash = strrchr(parent, '/');
+  if (slash) {
+    *slash = '\0';
+    (void)file_ensure_directory(parent);
+  }
+
+  if (rename(old_path, new_path) == 0)
+    return true;
+  if (!copy_log_file(old_path, new_path))
+    return false;
+  unlink(old_path);
+  return true;
+}
+
+/** Stage 1: console-only bootstrap before any configuration is loaded. */
+static void init_logging_bootstrap(void) {
+  LogConfig config = {.file = "", .stderr_copy = true};
+  LogInitOptions options = {.role = "daemon", .config = &config};
+  (void)log_init(&options);
+}
+
+/**
+ * Stage 2: open the role file before daemonize() redirects stderr, so early
+ * startup failures reach disk. Configuration is applied later.
+ */
+static void init_daemon_logging(void) {
+  log_default_path("daemon", g_daemon_log_path, sizeof(g_daemon_log_path));
+  g_daemon_log_migrated = migrate_daemon_log(g_daemon_log_path);
+  if (g_daemon_log_migrated)
+    cdm_path_data_file("daemon.log", g_old_daemon_log_path,
+                       sizeof(g_old_daemon_log_path));
+
+  bool stderr_copy = isatty(STDIN_FILENO) || getenv("CDM_FOREGROUND") != NULL;
+  LogConfig config = {.stderr_copy = stderr_copy};
+  LogInitOptions options = {.role = "daemon", .config = &config};
+  (void)log_init(&options);
+}
+
 /* Public API */
 
 int run_daemon(void) {
+  init_logging_bootstrap();
   int lock_fd = -1;
   int lock_result = ipc_daemon_lock_acquire(&lock_fd);
   if (lock_result == 1) {
     pid_t existing_pid = 0;
     int probe = ipc_server_get_pid(&existing_pid);
+    LOG_DEBUG("Daemon lock is held; IPC probe result=%d", probe);
     if (probe == 1)
       fprintf(stderr, "cdm daemon: already running (pid %ld)\n",
               (long)existing_pid);
@@ -167,6 +268,7 @@ int run_daemon(void) {
     return 1;
   }
   if (lock_result != 0) {
+    LOG_DEBUG("Could not acquire the daemon lock");
     fprintf(stderr, "cdm daemon: could not acquire daemon lock\n");
     return 1;
   }
@@ -180,42 +282,37 @@ int run_daemon(void) {
     return 1;
   }
   if (probe < 0) {
+    LOG_DEBUG("Could not inspect the IPC listener: %s", strerror(errno));
     fprintf(stderr, "cdm daemon: could not inspect IPC listener: %s\n",
             strerror(errno));
     close(lock_fd);
     return 1;
   }
 
+  /* Resolve/migrate the data directory first so the old daemon.log, if any,
+     is visible to the log migration below. */
+  (void)get_data_dir();
+
+  /* Open the role log file before daemonize() redirects stderr. */
+  init_daemon_logging();
+
   /* Daemonise if stdin is not a terminal. Service managers that supervise a
      foreground process set CDM_FOREGROUND=1 and keep the PID they launched. */
   if (!isatty(STDIN_FILENO) && !getenv("CDM_FOREGROUND"))
     daemonize();
-
-  /* Initialise logging – log file lives inside the data directory. */
-  (void)get_data_dir();
-  char log_path[1024];
-  cdm_path_data_file("daemon.log", log_path, sizeof(log_path));
-
-#ifdef DM_DEBUG
-  LogLevel level = LOG_DEBUG;
-#else
-  LogLevel level = LOG_INFO;
-#endif
-
-  if (!log_init(log_path, level)) {
-    /* If we're daemonised, stderr already redirects to /dev/null;
-       this fprintf is a best‑effort warning. */
-    fprintf(stderr, "Warning: could not open log file %s\n", log_path);
-  }
-  if (g_data_dir_migrated)
-    LOG_INFO("Migrated data directory from ~/.local/share/downloadmgr to "
-             "~/.local/share/cdm");
 
   config_init(NULL);
   DownloadManagerConfig locale_config;
   config_get(&locale_config);
   tr_load_locale(locale_config.ui_locale);
   spawn_media_tools_init();
+
+  if (g_daemon_log_migrated)
+    LOG_INFO("Migrated daemon log from %s to %s", g_old_daemon_log_path,
+             g_daemon_log_path);
+  if (g_data_dir_migrated)
+    LOG_INFO("Migrated data directory from ~/.local/share/downloadmgr to "
+             "~/.local/share/cdm");
 
   /* Guard against multiple instances. */
   if (ipc_server_is_running()) {
@@ -254,7 +351,10 @@ int run_daemon(void) {
   signal(SIGPIPE, SIG_IGN);
 #endif
 
-  LOG_INFO("Daemon started, listening on socket, logging to %s", log_path);
+  const char *active_log = getenv("CDM_LOG_FILE");
+  if (!active_log || !active_log[0])
+    active_log = g_daemon_log_path;
+  LOG_INFO("Daemon started, listening on socket, logging to %s", active_log);
 
   /* Main event loop (tick ≈ 200 ms). */
   int iteration = 0;

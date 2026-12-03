@@ -64,6 +64,11 @@ typedef struct {
   char ui_locale[8]; // [ui] en|es; default en; takes effect after restart
   char scanner_command[1024]; // [security], empty disables scanning
   char scanner_args[2048]; // [security], optional arguments; may be sensitive
+  char log_level[16];      // [log] error|warn|info|debug|off
+  char log_categories[1024]; // [log] "engine=debug,ipc=warn"
+  char log_format[8];      // [log] text|json
+  int log_max_size_mb;     // [log] 1..100, default 5
+  int log_max_files;       // [log] 1..20, default 5
 } DownloadManagerConfig;
 
 bool config_post_action_enabled(const char *action);

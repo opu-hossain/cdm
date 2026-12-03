@@ -5,6 +5,9 @@
 
 #include "../persistence/export.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/log_sink.h"
+#include "../platform/paths.h"
+#include "../platform/thread.h"
 #include "../utils/config.h"
 #include "../utils/i18n.h"
 #include "../utils/log.h"
@@ -22,6 +25,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef CDM_VERSION
+#define CDM_VERSION "unknown"
+#endif
 
 /* Helpers */
 
@@ -695,6 +702,7 @@ static int config_export(int sock, int argc, char **argv) {
   cJSON *settings =
       reply ? cJSON_GetObjectItemCaseSensitive(reply, "config") : NULL;
   if (!cJSON_IsObject(settings)) {
+    LOG_DEBUG("Config export: daemon reply has no config object");
     fprintf(stderr, "Could not read settings from the daemon.\n");
     cJSON_Delete(reply);
     return 1;
@@ -716,6 +724,7 @@ static int config_export(int sock, int argc, char **argv) {
   cJSON_Delete(document);
   cJSON_Delete(reply);
   if (!ok) {
+    LOG_DEBUG("Config export failed for %s", destination);
     fputs("Could not export settings (output path or write error).\n", stderr);
     return 1;
   }
@@ -749,6 +758,7 @@ static int config_import(int sock, int argc, char **argv) {
   cJSON *document = cJSON_Parse(text);
   free(text);
   if (!document) {
+    LOG_DEBUG("Config import: invalid JSON in %s", source);
     fputs("Settings file is not valid JSON.\n", stderr);
     return 1;
   }
@@ -789,6 +799,7 @@ static int config_import(int sock, int argc, char **argv) {
   cJSON *version = reply ? cJSON_GetObjectItemCaseSensitive(reply, "version")
                          : NULL;
   if (!cJSON_IsObject(current) || !cJSON_IsNumber(version)) {
+    LOG_DEBUG("Config import: daemon reply has no config/version");
     fputs("Could not read settings from the daemon.\n", stderr);
     cJSON_Delete(document);
     cJSON_Delete(reply);
@@ -813,6 +824,7 @@ static int config_import(int sock, int argc, char **argv) {
   cJSON_Delete(document);
   cJSON_Delete(reply);
   if (!body) {
+    LOG_DEBUG("Config import: could not encode the settings update");
     fputs("Could not encode the settings update.\n", stderr);
     return 1;
   }
@@ -820,12 +832,14 @@ static int config_import(int sock, int argc, char **argv) {
   char *answer = config_exchange(sock, MSG_CONFIG_SET_V1, body);
   free(body);
   if (!answer) {
+    LOG_DEBUG("Config import: daemon did not answer the settings update");
     fputs("The daemon did not answer the settings update.\n", stderr);
     return 1;
   }
   cJSON *response = cJSON_Parse(answer);
   free(answer);
   if (!response) {
+    LOG_DEBUG("Config import: daemon returned malformed settings JSON");
     fputs("The daemon returned malformed settings JSON.\n", stderr);
     return 1;
   }
@@ -997,9 +1011,296 @@ static int run_config(int sock, int argc, char **argv) {
   return 1;
 }
 
+/* Log discovery and tailing ---------------------------------------------- */
+
+static int print_log_paths(void) {
+  static const char *const roles[] = {"daemon", "gui", "native-host",
+                                      "browser-popup", "cli"};
+  for (size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); i++) {
+    char path[1024];
+    log_default_path(roles[i], path, sizeof(path));
+    if (!path[0])
+      printf("%s\t(stderr)\t-\n", roles[i]);
+    else
+      printf("%s\t%s\t%s\n", roles[i], path,
+             access(path, F_OK) == 0 ? "present" : "missing");
+  }
+  const char *override = getenv("CDM_LOG_FILE");
+  if (override && override[0])
+    printf("override\t%s\t%s\n", override,
+           access(override, F_OK) == 0 ? "present" : "missing");
+  return 0;
+}
+
+static bool parse_tail_count(const char *text, int *out) {
+  if (!text || text[0] == '\0' || text[0] == '-')
+    return false;
+  errno = 0;
+  char *end = NULL;
+  long value = strtol(text, &end, 10);
+  if (errno == ERANGE || end == text || *end != '\0' || value <= 0 ||
+      value > 100000)
+    return false;
+  *out = (int)value;
+  return true;
+}
+
+/** Find the byte offset where the last `count` lines begin. */
+static long tail_start_offset(FILE *file, long size, int count) {
+  if (size <= 0)
+    return 0;
+
+  int threshold = count;
+  if (fseek(file, size - 1, SEEK_SET) == 0 && fgetc(file) == '\n')
+    threshold++;
+
+  long position = size;
+  int newlines = 0;
+  char buffer[4096];
+  while (position > 0) {
+    long chunk = position < (long)sizeof(buffer) ? position
+                                                 : (long)sizeof(buffer);
+    position -= chunk;
+    if (fseek(file, position, SEEK_SET) != 0)
+      return 0;
+    size_t got = fread(buffer, 1, (size_t)chunk, file);
+    for (size_t i = got; i > 0; i--) {
+      if (buffer[i - 1] == '\n') {
+        newlines++;
+        if (newlines == threshold)
+          return position + (long)i;
+      }
+    }
+  }
+  return 0;
+}
+
+static bool copy_from(FILE *file, long start) {
+  if (fseek(file, start, SEEK_SET) != 0)
+    return false;
+  char buffer[8192];
+  size_t got;
+  while ((got = fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    if (fwrite(buffer, 1, got, stdout) != got)
+      return false;
+  }
+  fflush(stdout);
+  return true;
+}
+
+static int tail_file(const char *path, int count, bool follow) {
+  FILE *file = fopen(path, "rb");
+  if (!file) {
+    fprintf(stderr, "cdm log: no log file at %s\n", path);
+    return 1;
+  }
+
+  if (fseek(file, 0, SEEK_END) != 0) {
+    fclose(file);
+    fprintf(stderr, "cdm log: could not read %s\n", path);
+    return 1;
+  }
+  long size = ftell(file);
+  if (size < 0)
+    size = 0;
+  long start = tail_start_offset(file, size, count);
+  if (!copy_from(file, start)) {
+    fclose(file);
+    fprintf(stderr, "cdm log: could not read %s\n", path);
+    return 1;
+  }
+  if (!follow) {
+    fclose(file);
+    return 0;
+  }
+
+  struct stat info;
+  if (fstat(fileno(file), &info) != 0) {
+    fclose(file);
+    fprintf(stderr, "cdm log: could not stat %s\n", path);
+    return 1;
+  }
+  long position = ftell(file);
+  if (position < 0)
+    position = size;
+
+  for (;;) {
+    if (!file) {
+      file = fopen(path, "rb");
+      if (!file) {
+        dm_thread_sleep_ms(250);
+        continue;
+      }
+      position = 0;
+      if (fstat(fileno(file), &info) != 0) {
+        fclose(file);
+        file = NULL;
+        continue;
+      }
+      continue;
+    }
+
+    dm_thread_sleep_ms(250);
+    struct stat current;
+    if (stat(path, &current) != 0) {
+      fclose(file);
+      file = NULL;
+      continue;
+    }
+    if (current.st_ino != info.st_ino || current.st_size < position) {
+      fclose(file);
+      file = NULL;
+      continue;
+    }
+    if (current.st_size > position) {
+      if (!copy_from(file, position))
+        break;
+      position = ftell(file);
+      if (position < 0)
+        position = current.st_size;
+      info = current;
+    }
+  }
+
+  if (file)
+    fclose(file);
+  return 0;
+}
+
+static const char *platform_name(void) {
+#if defined(__linux__)
+  return "linux";
+#elif defined(__APPLE__)
+  return "macos";
+#elif defined(_WIN32)
+  return "windows";
+#elif defined(__FreeBSD__)
+  return "freebsd";
+#else
+  return "unknown";
+#endif
+}
+
+static const char *arch_name(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+  return "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+  return "x86";
+#else
+  return "unknown";
+#endif
+}
+
+static void doctor_path(const char *label, const char *path) {
+  printf("  %-12s %s (%s)\n", label, path,
+         access(path, F_OK) == 0 ? "present" : "missing");
+}
+
+static int run_doctor(void) {
+  printf("version: %s\n", CDM_VERSION);
+  printf("platform: %s %s\n", platform_name(), arch_name());
+  printf("protocol: %d\n", IPC_PROTOCOL_VERSION);
+
+  char config_path[1024];
+  char data_dir[1024];
+  char state_dir[1024];
+  char socket_path[1024];
+  config_get_file_path(config_path, sizeof(config_path));
+  cdm_path_dir(CDM_PATH_DATA, data_dir, sizeof(data_dir));
+  cdm_path_dir(CDM_PATH_STATE, state_dir, sizeof(state_dir));
+  ipc_socket_path(socket_path, sizeof(socket_path));
+
+  puts("paths:");
+  doctor_path("config", config_path);
+  doctor_path("data", data_dir);
+  doctor_path("state", state_dir);
+  doctor_path("socket", socket_path);
+
+  pid_t pid = 0;
+  int daemon = ipc_server_get_pid(&pid);
+  if (daemon == 1)
+    printf("daemon: running (pid %ld)\n", (long)pid);
+  else if (daemon == 0)
+    puts("daemon: not running");
+  else
+    printf("daemon: probe failed (%s)\n", strerror(errno));
+
+  if (access(config_path, F_OK) != 0) {
+    puts("config: missing (defaults apply)");
+  } else {
+    char error[256] = {0};
+    if (config_check_file(config_path, error, sizeof(error)))
+      printf("config: ok (schema version %d)\n", config_schema_version());
+    else
+      printf("config: invalid: %s\n", error);
+  }
+
+  bool sink_available = cdm_log_sink_available();
+  const char *native = getenv("CDM_LOG_NATIVE");
+  bool sink_enabled = native && strcmp(native, "1") == 0;
+  printf("native log sink: %s, %s\n",
+         sink_available ? "available" : "unavailable",
+         sink_enabled ? "enabled" : "disabled (CDM_LOG_NATIVE=1)");
+
+  puts("logs:");
+  print_log_paths();
+
+  char daemon_log[1024];
+  log_default_path("daemon", daemon_log, sizeof(daemon_log));
+  puts("recent daemon log (last 100 lines):");
+  if (daemon_log[0] && access(daemon_log, F_OK) == 0)
+    (void)tail_file(daemon_log, 100, false);
+  else
+    puts("(missing)");
+  return 0;
+}
+
+static int run_log(int argc, char **argv) {
+  const char *sub = argc >= 3 ? argv[2] : "";
+  if (strcmp(sub, "path") == 0 && argc == 3)
+    return print_log_paths();
+
+  if (strcmp(sub, "tail") == 0) {
+    int count = 50;
+    bool follow = false;
+    for (int i = 3; i < argc; i++) {
+      if (strcmp(argv[i], "-f") == 0) {
+        follow = true;
+      } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+        if (!parse_tail_count(argv[++i], &count)) {
+          fprintf(stderr, "cdm log: -n needs a positive line count\n");
+          return 1;
+        }
+      } else {
+        fprintf(stderr, "Usage: cdm log <path|tail> [-n N] [-f]\n");
+        return 1;
+      }
+    }
+    const char *path = getenv("CDM_LOG_FILE");
+    char default_path[1024];
+    if (!path || !path[0]) {
+      log_default_path("daemon", default_path, sizeof(default_path));
+      path = default_path;
+    }
+    if (!path[0]) {
+      fprintf(stderr, "cdm log: no daemon log path\n");
+      return 1;
+    }
+    return tail_file(path, count, follow);
+  }
+
+  fprintf(stderr, "Usage: cdm log <path|tail> [-n N] [-f]\n");
+  return 1;
+}
+
 /* Public API */
 
 int run_cli(int argc, char **argv) {
+  if (argc >= 2)
+    log_context_set("cmd", argv[1]);
+
   /* `config path` is local state and works without a running daemon. */
   if (argc >= 3 && strcmp(argv[1], "config") == 0 &&
       strcmp(argv[2], "path") == 0) {
@@ -1007,6 +1308,19 @@ int run_cli(int argc, char **argv) {
     config_get_file_path(path, sizeof(path));
     puts(path);
     return 0;
+  }
+
+  /* Log discovery and tailing are local; no daemon is required. */
+  if (argc >= 2 && strcmp(argv[1], "log") == 0)
+    return run_log(argc, argv);
+
+  /* Doctor gathers local state and a daemon probe; it works while offline. */
+  if (argc >= 2 && strcmp(argv[1], "doctor") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Usage: cdm doctor\n");
+      return 1;
+    }
+    return run_doctor();
   }
 
   /* ---------- usage ---------- */
@@ -1022,7 +1336,9 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.help.list"));
     puts(tr("cli.help.export"));
     puts(tr("cli.help.import"));
+    puts(tr("cli.help.log"));
     puts("  config <get|set|check|path|export|import>  View or change daemon settings");
+    puts("  doctor                              Print paths, daemon status, and recent logs");
     return 1;
   }
 
@@ -1142,5 +1458,6 @@ int run_cli(int argc, char **argv) {
   }
 
   ipc_client_disconnect(sock);
+  log_context_clear();
   return ret;
 }

@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntField {
@@ -391,6 +391,81 @@ pub const FIELDS: &[FieldMeta] = &[
         computed: false,
         choices: &[],
     },
+    FieldMeta {
+        key: "log.level",
+        ty: FieldType::String,
+        default: "info",
+        min: 0,
+        max: 0,
+        max_len: 16,
+        section: "Logging",
+        label: "Log level",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &["error", "warn", "info", "debug", "off"],
+    },
+    FieldMeta {
+        key: "log.categories",
+        ty: FieldType::String,
+        default: "",
+        min: 0,
+        max: 0,
+        max_len: 1023,
+        section: "Logging",
+        label: "Per-category log levels",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "log.format",
+        ty: FieldType::String,
+        default: "text",
+        min: 0,
+        max: 0,
+        max_len: 8,
+        section: "Logging",
+        label: "Log record format",
+        apply: Apply::Restart,
+        restart_required: true,
+        secret: false,
+        computed: false,
+        choices: &["text", "json"],
+    },
+    FieldMeta {
+        key: "log.max_size_mb",
+        ty: FieldType::Integer,
+        default: "5",
+        min: 1,
+        max: 100,
+        max_len: 0,
+        section: "Logging",
+        label: "Maximum log file size (MiB)",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "log.max_files",
+        ty: FieldType::Integer,
+        default: "5",
+        min: 1,
+        max: 20,
+        max_len: 0,
+        section: "Logging",
+        label: "Number of rotated log files",
+        apply: Apply::Hot,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
 ];
 
 /// Look up generated metadata for a dotted settings key.
@@ -528,4 +603,38 @@ pub const SECURITY_SCANNER_COMMAND: StringField = StringField {
 pub const SECURITY_SCANNER_ARGS: StringField = StringField {
     default: "",
     max_len: 2047,
+};
+
+/// log.level
+pub const LOG_LEVEL: StringField = StringField {
+    default: "info",
+    max_len: 16,
+};
+pub const LOG_LEVEL_CHOICES: &[&str] = &["error", "warn", "info", "debug", "off"];
+
+/// log.categories
+pub const LOG_CATEGORIES: StringField = StringField {
+    default: "",
+    max_len: 1023,
+};
+
+/// log.format
+pub const LOG_FORMAT: StringField = StringField {
+    default: "text",
+    max_len: 8,
+};
+pub const LOG_FORMAT_CHOICES: &[&str] = &["text", "json"];
+
+/// log.max_size_mb
+pub const LOG_MAX_SIZE_MB: IntField = IntField {
+    default: 5,
+    min: 1,
+    max: 100,
+};
+
+/// log.max_files
+pub const LOG_MAX_FILES: IntField = IntField {
+    default: 5,
+    min: 1,
+    max: 20,
 };

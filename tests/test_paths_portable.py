@@ -85,19 +85,25 @@ def main(binary: str) -> None:
         try:
             wait_for_socket(runtime / "cdm.sock", daemon)
             portable_data = bindir / "cdm-portable" / "data"
+            portable_state = bindir / "cdm-portable" / "state"
             assert (portable_data / "downloads.db").exists()
-            assert (portable_data / "daemon.log").exists()
+            assert (portable_state / "daemon.log").exists()
+            assert not (portable_data / "daemon.log").exists()
             assert not (root / "home" / ".local" / "share" / "cdm").exists()
+            assert not (root / "home" / ".local" / "state" / "cdm").exists()
         finally:
             daemon.send_signal(signal.SIGTERM)
             daemon.wait(timeout=5)
             os.close(master)
 
-        # CDM_DATA_HOME and CDM_RUNTIME_DIR override the portable defaults.
+        # CDM_DATA_HOME, CDM_STATE_HOME, and CDM_RUNTIME_DIR override the
+        # portable defaults.
         data_override = root / "override-data"
+        state_override = root / "override-state"
         runtime_override = root / "override-runtime"
         runtime_override.mkdir(mode=0o700)
         env["CDM_DATA_HOME"] = str(data_override)
+        env["CDM_STATE_HOME"] = str(state_override)
         env["CDM_RUNTIME_DIR"] = str(runtime_override)
         master, slave = pty.openpty()
         daemon = subprocess.Popen(
@@ -111,7 +117,7 @@ def main(binary: str) -> None:
         try:
             wait_for_socket(runtime_override / "cdm.sock", daemon)
             assert (data_override / "downloads.db").exists()
-            assert (data_override / "daemon.log").exists()
+            assert (state_override / "daemon.log").exists()
         finally:
             daemon.send_signal(signal.SIGTERM)
             daemon.wait(timeout=5)

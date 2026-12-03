@@ -46,6 +46,8 @@ def main(host: str) -> None:
         assert messages[0]["type"] == "error" and messages[0]["error"] == "invalid JSON"
         assert messages[1]["type"] == "error"
         assert messages[1]["request_id"] == "second"
+        assert (Path(root) / ".local" / "state" / "cdm" /
+                "native-host.log").exists(), "native host did not create its log"
 
     with tempfile.TemporaryDirectory(prefix="cdm-host-locale-") as root:
         config_dir = Path(root) / ".local" / "share" / "cdm"

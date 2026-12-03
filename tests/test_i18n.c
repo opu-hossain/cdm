@@ -29,7 +29,10 @@ Test(i18n, quoted_dotted_keys_load_once_and_fall_back) {
   int log_fd = mkstemp(log_path);
   cr_assert_geq(log_fd, 0);
   close(log_fd);
-  cr_assert(log_init(log_path, LOG_DEBUG));
+  LogConfig log_config = {.level = "debug", .file = log_path,
+                          .stderr_copy = false};
+  LogInitOptions log_options = {.role = "tests", .config = &log_config};
+  cr_assert(log_init(&log_options));
   cr_assert_str_eq(tr("missing.key"), "missing.key");
   cr_assert_str_eq(tr("missing.key"), "missing.key");
   log_close();

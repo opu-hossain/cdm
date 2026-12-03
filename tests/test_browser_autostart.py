@@ -48,7 +48,7 @@ def main(native_host: str) -> None:
                 assert reply["type"] == "offer_registered", reply
                 assert reply["request_id"] == request_id, reply
             assert (runtime / "cdm.sock").exists()
-            log = Path(root) / ".local/share/cdm/daemon.log"
+            log = Path(root) / ".local/state/cdm/daemon.log"
             startup_lines = [line for line in log.read_text().splitlines()
                              if "Daemon started, listening" in line]
             assert len(startup_lines) == 1, startup_lines

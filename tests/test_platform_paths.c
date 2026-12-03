@@ -1,4 +1,5 @@
 #include "../src/platform/paths.h"
+#include "../src/vendor/cJSON.h"
 #include <criterion/criterion.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,6 +91,15 @@ Test(platform_paths, falls_back_to_xdg_then_home) {
   cr_assert_str_eq(out, expected);
 }
 
+Test(platform_paths, state_file_uses_state_directory) {
+  char out[1024];
+  cdm_path_state_file("daemon.log", out, sizeof(out));
+  char expected[1024];
+  snprintf(expected, sizeof(expected), "%s/.local/state/cdm/daemon.log",
+           test_root);
+  cr_assert_str_eq(out, expected);
+}
+
 Test(platform_paths, runtime_dir_override_and_fallback) {
   char runtime[512];
   snprintf(runtime, sizeof(runtime), "%s/runtime", test_root);
@@ -134,4 +144,87 @@ Test(platform_paths, legacy_config_path_stays_stable) {
   snprintf(expected, sizeof(expected), "%s/.local/share/cdm/config.toml",
            test_root);
   cr_assert_str_eq(out, expected);
+}
+
+static char *read_fixture(const char *name) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/fixtures/%s", CDM_TEST_SOURCE_DIR, name);
+  FILE *file = fopen(path, "rb");
+  cr_assert_not_null(file, "could not read %s", path);
+  cr_assert_eq(fseek(file, 0, SEEK_END), 0);
+  long length = ftell(file);
+  cr_assert_geq(length, 0);
+  rewind(file);
+  char *text = calloc((size_t)length + 1, 1);
+  cr_assert_not_null(text);
+  cr_assert_eq(fread(text, 1, (size_t)length, file), (size_t)length);
+  fclose(file);
+  return text;
+}
+
+static const char *json_string(const cJSON *object, const char *key) {
+  const cJSON *field = cJSON_GetObjectItemCaseSensitive(object, key);
+  return cJSON_IsString(field) ? field->valuestring : NULL;
+}
+
+Test(platform_paths, state_paths_match_the_shared_golden_table) {
+  char *text = read_fixture("log_paths.json");
+  cJSON *cases = cJSON_Parse(text);
+  cr_assert_not_null(cases, "invalid log_paths.json");
+  cr_assert(cJSON_IsArray(cases));
+
+  const cJSON *item = NULL;
+  cJSON_ArrayForEach(item, cases) {
+    const char *os = json_string(item, "os");
+    const char *expected = json_string(item, "expected");
+    const char *portable = json_string(item, "portable");
+    cr_assert_not_null(os);
+    cr_assert_not_null(expected);
+#if defined(__APPLE__)
+    const char *current_os = "macos";
+#elif defined(_WIN32)
+    const char *current_os = "windows";
+#else
+    const char *current_os = "linux";
+#endif
+    if (strcmp(os, current_os) != 0 || portable)
+      continue;
+
+    const char *home = json_string(item, "home");
+    const char *xdg = json_string(item, "xdg_state");
+    const char *cdm = json_string(item, "cdm_state");
+    const char *appdata = json_string(item, "appdata");
+    if (home)
+      cr_assert_eq(setenv("HOME", home, 1), 0);
+    else
+      unsetenv("HOME");
+#ifdef _WIN32
+    if (home)
+      cr_assert_eq(setenv("USERPROFILE", home, 1), 0);
+    else
+      unsetenv("USERPROFILE");
+#endif
+    if (xdg)
+      cr_assert_eq(setenv("XDG_STATE_HOME", xdg, 1), 0);
+    else
+      unsetenv("XDG_STATE_HOME");
+    if (cdm)
+      cr_assert_eq(setenv("CDM_STATE_HOME", cdm, 1), 0);
+    else
+      unsetenv("CDM_STATE_HOME");
+    if (appdata)
+      cr_assert_eq(setenv("APPDATA", appdata, 1), 0);
+    else
+      unsetenv("APPDATA");
+
+    char out[1024];
+    cdm_path_dir(CDM_PATH_STATE, out, sizeof(out));
+    cr_assert_str_eq(out, expected, "case for %s", os);
+  }
+
+  cJSON_Delete(cases);
+  free(text);
+  cr_assert_eq(setenv("HOME", test_root, 1), 0);
+  unsetenv("XDG_STATE_HOME");
+  unsetenv("CDM_STATE_HOME");
 }

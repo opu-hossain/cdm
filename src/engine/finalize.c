@@ -82,7 +82,7 @@ int engine_finalize(const char *dest_path, uint64_t expected_size,
   if (expected_size != 0) {
     uint64_t actual_size = file_get_size(dest_path);
     if (actual_size != expected_size) {
-      LOG_ERROR("Size mismatch! Expected %llu bytes, got %llu bytes.\n",
+      LOG_ERROR("Size mismatch! Expected %llu bytes, got %llu bytes.",
                 (unsigned long long)expected_size,
                 (unsigned long long)actual_size);
       return -1;
@@ -92,17 +92,17 @@ int engine_finalize(const char *dest_path, uint64_t expected_size,
   if (expected_sha256_hex && expected_sha256_hex[0] != '\0') {
     char actual_hex[65];
     if (compute_sha256_hex(dest_path, actual_hex) != 0) {
-      LOG_ERROR("Could not read %s to verify checksum\n", dest_path);
+      LOG_ERROR("Could not read %s to verify checksum", dest_path);
       return -1;
     }
     LOG_INFO("Actual SHA256: %s", actual_hex);
     LOG_INFO("Expected SHA256: %s", expected_sha256_hex);
     if (!hex_equals_ci(actual_hex, expected_sha256_hex)) {
-      LOG_ERROR("Checksum mismatch for %s: expected %s, got %s\n", dest_path,
+      LOG_ERROR("Checksum mismatch for %s: expected %s, got %s", dest_path,
                 expected_sha256_hex, actual_hex);
       return -1;
     }
-    LOG_INFO("Checksum verified for %s\n", dest_path);
+    LOG_INFO("Checksum verified for %s", dest_path);
   }
 
   return 0;

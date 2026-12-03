@@ -851,7 +851,7 @@ static bool retry_delay(HlsJob *job, uint64_t attempt) {
   return !stopped(job->download);
 }
 
-static int segment_job(void *arg) {
+static int segment_job_impl(void *arg) {
   HlsJob *job = arg;
   HlsSaved old = job->saved;
   job->saved.valid = false;
@@ -922,7 +922,7 @@ static int segment_job(void *arg) {
       WorkerPoolResult result = worker_pool_run(
           job->url, &range, 1, job->path, &job->download->bytes_downloaded,
           &job->download->cancel_requested, &job->download->pause_requested,
-          slots, job->speed_limit, &transfer, NULL);
+          slots, job->speed_limit, &transfer, NULL, job->download->id);
       ready = result.all_succeeded &&
               (!info.total_size || atomic_load(&progress) == info.total_size);
     }
@@ -944,6 +944,17 @@ static int segment_job(void *arg) {
     }
   }
   return -1;
+}
+
+static int segment_job(void *arg) {
+  HlsJob *job = arg;
+  char download_context[16];
+  snprintf(download_context, sizeof(download_context), "%u",
+           job->download->id);
+  log_context_set("download", download_context);
+  int result = segment_job_impl(arg);
+  log_context_clear();
+  return result;
 }
 
 static bool saved_string(cJSON *root, const char *name, char *out,

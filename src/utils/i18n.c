@@ -278,6 +278,7 @@ static const struct { const char *key, *value; } builtin[] = {
   {"cli.help.list", "  list [--offset N] [--limit N] [--status S]"},
   {"cli.help.export", "  export --out FILE [--include-history] [--include-secrets]"},
   {"cli.help.import", "  import --in FILE [--merge|--replace] [--yes]"},
+  {"cli.help.log", "  log <path|tail>      Show log paths or tail the daemon log"},
   {"cli.error.invalid_offset", "Invalid list offset:"},
   {"cli.error.invalid_limit", "List limit must be 1.."},
   {"cli.error.invalid_status", "Invalid list status"},

@@ -169,7 +169,8 @@ installation never edits a browser profile automatically.
   correct browser flag and ID. Restart the browser after registering the host.
 - **Popup cannot open:** cdm needs a graphical desktop session for SDL2. Run
   the daemon and browser as the same user and check
-  `~/.local/share/cdm/daemon.log` for IPC or download errors.
+  `~/.local/state/cdm/daemon.log`, `native-host.log`, and
+  `browser-popup.log` for IPC or download errors.
 - **Browser still has a partial file:** the browser may start writing before
   cancellation completes. Remove that partial browser file if it remains;
   cdm's chosen destination is separate.

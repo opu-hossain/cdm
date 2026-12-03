@@ -82,9 +82,10 @@ cdm config set downloads.max_concurrent 6
 cdm config check
 cdm config export cdm-settings.json
 cdm daemon status
+cdm log tail -n 50
 ```
 
-Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration lives in `~/.config/cdm/config.toml` (or the platform equivalent); the database and logs live in `~/.local/share/cdm/`. A `cdm.portable` marker next to the executable keeps all of them under a sibling `cdm-portable/` tree; `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`, `CDM_STATE_HOME`, and `CDM_RUNTIME_DIR` override individual locations. See [`docs/config.md`](docs/config.md) for every key, default, and range.
+Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm log path` lists each process log destination and `cdm log tail` reads the daemon log without requiring a running daemon; `cdm doctor` prints version, platform, paths, daemon status, config health, and recent log lines for support; `CDM_LOG_LEVEL=debug cdm daemon` enables one-off verbose logging and `CDM_LOG_NATIVE=1` also sends records to the platform log (`syslog`/`os_log`/`OutputDebugString`). `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration lives in `~/.config/cdm/config.toml` (or the platform equivalent), the database in `~/.local/share/cdm/`, and logs in `~/.local/state/cdm/`. A `cdm.portable` marker next to the executable keeps all of them under a sibling `cdm-portable/` tree; `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`, `CDM_STATE_HOME`, and `CDM_RUNTIME_DIR` override individual locations. See [`docs/config.md`](docs/config.md) for every key, default, and range.
 
 ## Browser integration
 

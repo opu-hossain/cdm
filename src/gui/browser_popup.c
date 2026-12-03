@@ -10,6 +10,7 @@
 #include "../utils/config.h"
 #include "../utils/format.h"
 #include "../utils/i18n.h"
+#include "../utils/log.h"
 #include "../utils/path.h"
 #include "../vendor/tinyfiledialogs.h"
 
@@ -491,25 +492,49 @@ static void draw_progress(struct nk_context *ctx, PopupState *state,
   }
 }
 
+static void init_popup_logging(void) {
+  DownloadManagerConfig settings;
+  config_get(&settings);
+  LogConfig log_config = {
+      .level = settings.log_level,
+      .categories = settings.log_categories,
+      .file = NULL,
+      .format = settings.log_format,
+      .max_bytes =
+          (unsigned long long)settings.log_max_size_mb * 1024ULL * 1024ULL,
+      .max_files = (unsigned)settings.log_max_files,
+      .stderr_copy = true,
+  };
+  LogInitOptions options = {.role = "popup", .config = &log_config};
+  (void)log_init(&options);
+}
+
 int run_browser_popup(uint32_t offer_id) {
+  init_popup_logging();
   uint16_t daemon_version = 1;
   int daemon = ipc_client_connect_compatible(1500, &daemon_version);
-  if (daemon < 0)
+  if (daemon < 0) {
+    LOG_WARN("Browser popup could not connect to the daemon for offer %u",
+             offer_id);
     return 1;
+  }
   PopupState state = {.progress_sock = -1};
   state.daemon_version = daemon_version;
   if (ipc_browser_get_offer(daemon, offer_id, &state.offer) != 0 ||
       state.offer.state != IPC_BROWSER_WAITING) {
+    LOG_WARN("Browser popup offer %u is unavailable", offer_id);
     ipc_client_disconnect(daemon);
     return 1;
   }
   if (daemon_version >= 8 &&
       ipc_browser_context_info_v1(daemon, offer_id, &state.context_flags) != 0) {
+    LOG_WARN("Browser popup could not read context for offer %u", offer_id);
     ipc_client_disconnect(daemon);
     return 1;
   }
   if (daemon_version >= 10 &&
       ipc_browser_kind_info_v1(daemon, offer_id, &state.media_kind) != 0) {
+    LOG_WARN("Browser popup could not read media kind for offer %u", offer_id);
     ipc_client_disconnect(daemon);
     return 1;
   }
@@ -537,12 +562,14 @@ int run_browser_popup(uint32_t offer_id) {
                                   .font_size = 13};
   GuiSdlBackend *backend = gui_sdl_backend_create(&settings);
   if (!backend) {
+    LOG_ERROR("Browser popup backend failed for offer %u", offer_id);
     ipc_client_disconnect(daemon);
     return 1;
   }
   struct nk_context *ctx = gui_sdl_backend_context(backend);
   popup_theme(ctx);
   report_popup_ready();
+  LOG_INFO("Browser popup started for offer %u", offer_id);
   while (!state.close && gui_sdl_backend_poll(backend)) {
     if (state.download_id)
       poll_progress(&state);

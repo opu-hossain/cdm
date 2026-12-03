@@ -48,11 +48,15 @@ Test(curl_client, failed_probe_does_not_log_signed_query) {
   int fd = mkstemp(path);
   cr_assert_geq(fd, 0);
   close(fd);
-  cr_assert(log_init(path, LOG_INFO));
+  LogConfig log_config = {.level = "info", .file = path,
+                          .stderr_copy = false};
+  LogInitOptions log_options = {.role = "tests", .config = &log_config};
+  cr_assert(log_init(&log_options));
   FileInfo info = {0};
   RequestContext context = {0};
-  (void)curl_client_head("http://127.0.0.1:1/manifest.m3u8?sec=synthetic-secret",
-                         &context, &info);
+  (void)curl_client_head(
+      "http://user:pass@127.0.0.1:1/manifest.m3u8?sec=synthetic-secret#frag",
+      &context, &info);
   log_close();
   FILE *file = fopen(path, "rb");
   cr_assert_not_null(file);
@@ -61,5 +65,8 @@ Test(curl_client, failed_probe_does_not_log_signed_query) {
   content[read] = '\0';
   cr_assert_eq(fclose(file), 0);
   cr_assert_null(strstr(content, "synthetic-secret"));
+  cr_assert_null(strstr(content, "user:pass"));
+  cr_assert_null(strstr(content, "frag"));
+  cr_assert_not_null(strstr(content, "127.0.0.1:1/manifest.m3u8"));
   unlink(path);
 }

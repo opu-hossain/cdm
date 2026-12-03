@@ -60,6 +60,11 @@ GOLDEN_VALUES = {
     "proxy.password": "fixture-secret",
     "security.scanner_command": "/bin/true",
     "security.scanner_args": "--scan",
+    "log.level": "debug",
+    "log.categories": "engine=debug,ipc=warn",
+    "log.format": "json",
+    "log.max_size_mb": 8,
+    "log.max_files": 3,
 }
 
 
@@ -409,7 +414,7 @@ def render_docs(schema: dict) -> str:
             "## File format",
             "",
             "```toml",
-            "config_version = 1",
+            f"config_version = {schema['config_version']}",
             "",
             "[downloads]",
             "max_concurrent = 3",

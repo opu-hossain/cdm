@@ -126,6 +126,7 @@
 "cli.help.list" = "  list [--offset N] [--limit N] [--status S]"
 "cli.help.export" = "  export --out ARCHIVO [--include-history] [--include-secrets]"
 "cli.help.import" = "  import --in ARCHIVO [--merge|--replace] [--yes]"
+"cli.help.log" = "  log <path|tail>      Mostrar rutas de registro o seguir el registro del daemon"
 "cli.error.invalid_offset" = "Desplazamiento de lista no válido:"
 "cli.error.invalid_limit" = "El límite de la lista debe estar entre 1 y"
 "cli.error.invalid_status" = "Estado de lista no válido"

@@ -53,7 +53,7 @@ static void on_rebalance_split(void *userdata, uint64_t victim_start,
   SplitCallbackCtx *sctx = (SplitCallbackCtx *)userdata;
   struct Download *d = sctx->d;
 
-  LOG_INFO("Download %u: rebalance split — chunk tail [%llu-%llu) handed off\n",
+  LOG_INFO("Download %u: rebalance split — chunk tail [%llu-%llu) handed off",
            d->id, (unsigned long long)new_start,
            (unsigned long long)(new_end - 1));
 
@@ -224,7 +224,7 @@ static int scan_published_outputs(struct Download *d) {
   return 0;
 }
 
-int engine_run_download(struct Download *d) {
+static int engine_run_download_impl(struct Download *d) {
   atomic_store(&d->finishing, false);
   const RequestOptions *request = d->request;
   /* Existing databases may contain jobs from the retired external site tool. */
@@ -252,10 +252,10 @@ int engine_run_download(struct Download *d) {
     return -4;
   }
 
-  LOG_INFO("Starting download %u\n", d->id);
+  LOG_INFO("Starting download %u", d->id);
 
   if (request && request->expected_sha256[0])
-    LOG_INFO("Download %u will verify SHA-256: %s\n", d->id,
+    LOG_INFO("Download %u will verify SHA-256: %s", d->id,
              request->expected_sha256);
 
   if (!is_valid_url(d->url)) {
@@ -325,7 +325,7 @@ int engine_run_download(struct Download *d) {
       return -1;
   }
 
-  LOG_INFO("Size: %llu bytes, Ranges: %s\n",
+  LOG_INFO("Size: %llu bytes, Ranges: %s",
            (unsigned long long)info.total_size,
            info.supports_ranges ? "yes" : "no");
 
@@ -338,7 +338,7 @@ int engine_run_download(struct Download *d) {
     bool impossible = on_disk > info.total_size;
     if (stale || impossible) {
       LOG_ERROR("Resume data for download %u is stale (size mismatch), "
-                "restarting from scratch\n",
+                "restarting from scratch",
                 d->id);
       clear_resume_state(d, true);
       resuming = false;
@@ -381,7 +381,7 @@ int engine_run_download(struct Download *d) {
       chunk_slot_for_range[n_ranges] = i;
       n_ranges++;
     }
-    LOG_INFO("Resuming download %u: %d of %d range(s) remaining\n", d->id,
+    LOG_INFO("Resuming download %u: %d of %d range(s) remaining", d->id,
              n_ranges, d->chunk_count);
 
     if (n_ranges == 0) {
@@ -391,7 +391,7 @@ int engine_run_download(struct Download *d) {
         clear_resume_state(d, true);
         return -2;
       }
-      LOG_INFO("Download complete: %s\n", d->dest_path);
+      LOG_INFO("Download complete: %s", d->dest_path);
       return scan_published_outputs(d);
     }
   } else {
@@ -413,18 +413,18 @@ int engine_run_download(struct Download *d) {
       ranges[0].unknown_size = info.total_size == 0;
     }
 
-    LOG_INFO("Using %d worker(s)\n", n_ranges);
+    LOG_INFO("Using %d worker(s)", n_ranges);
 
     int prealloc_rc = d->reserved_file && access(d->dest_path, F_OK) == 0
                           ? file_preallocate_reserved(d->dest_path,
                                                      info.total_size)
                           : file_preallocate(d->dest_path, info.total_size);
     if (prealloc_rc == -2) {
-      LOG_ERROR("Destination already exists, not retrying: %s\n", d->dest_path);
+      LOG_ERROR("Destination already exists, not retrying: %s", d->dest_path);
       return -3; // non-retryable, distinct from -2 (checksum/verification)
     }
     if (prealloc_rc != 0) {
-      LOG_ERROR("Failed to create output file: %s\n", d->dest_path);
+      LOG_ERROR("Failed to create output file: %s", d->dest_path);
       return -1;
     }
 
@@ -461,7 +461,7 @@ int engine_run_download(struct Download *d) {
   WorkerPoolResult result = worker_pool_run(
       d->url, ranges, n_ranges, d->dest_path, &d->bytes_downloaded,
       &d->cancel_requested, &d->pause_requested, chunk_progress_slots,
-      speed_limit, &req_ctx, pool);
+      speed_limit, &req_ctx, pool, d->id);
 
   /* Flush per‑chunk progress to DB regardless of outcome. */
   for (int i = 0; i < d->chunk_count; i++) {
@@ -482,14 +482,14 @@ int engine_run_download(struct Download *d) {
     dm_mutex_lock(mutex);
     clear_resume_state(d, true);
     dm_mutex_unlock(mutex);
-    return engine_run_download(d);
+    return engine_run_download_impl(d);
   }
 
   /* --- Fallback: single‑connection retry if parallel failed --- */
   bool tried_single_fallback = false;
   if (!result.all_succeeded && n_ranges > 1 && !user_stopped) {
     LOG_ERROR(
-        "Parallel download failed, retrying with a single connection...\n");
+        "Parallel download failed, retrying with a single connection...");
     tried_single_fallback = true;
     db_delete_chunks(d->id);
     memset(d->chunks, 0, sizeof(d->chunks));
@@ -507,27 +507,28 @@ int engine_run_download(struct Download *d) {
     result =
         worker_pool_run(d->url, &single_range, 1, d->dest_path,
                         &d->bytes_downloaded, &d->cancel_requested,
-                        &d->pause_requested, NULL, speed_limit, &req_ctx, NULL);
+                        &d->pause_requested, NULL, speed_limit, &req_ctx, NULL,
+                        d->id);
   }
 
   if (!result.all_succeeded) {
     if (tried_single_fallback && d->dest_path[0] != '\0')
       unlink(d->dest_path);
     if (user_stopped) {
-      LOG_WARN("Download %u %s by user\n", d->id,
+      LOG_WARN("Download %u %s by user", d->id,
                atomic_load(&d->cancel_requested) ? "canceled" : "paused");
     } else if (tried_single_fallback) {
       LOG_ERROR("Single-connection fallback failed; download %u will restart "
                 "from scratch\n", d->id);
     } else {
       LOG_ERROR("One or more workers failed — resume data retained "
-                "for download %u\n",
+                "for download %u",
                 d->id);
     }
     return -1;
   }
 
-  LOG_INFO("Downloaded %llu bytes\n",
+  LOG_INFO("Downloaded %llu bytes",
            (unsigned long long)result.total_bytes_downloaded);
 
   atomic_store(&d->finishing, true);
@@ -537,6 +538,17 @@ int engine_run_download(struct Download *d) {
     return -2;
   }
 
-  LOG_INFO("Download complete: %s\n", d->dest_path);
+  LOG_INFO("Download complete: %s", d->dest_path);
   return scan_published_outputs(d);
+}
+
+int engine_run_download(struct Download *d) {
+  if (!d)
+    return -1;
+  char download_context[16];
+  snprintf(download_context, sizeof(download_context), "%u", d->id);
+  log_context_set("download", download_context);
+  int result = engine_run_download_impl(d);
+  log_context_clear();
+  return result;
 }

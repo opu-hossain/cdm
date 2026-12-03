@@ -31,6 +31,10 @@ static const char *const k_ui_theme_choices[] =
     CDM_CONFIG_UI_THEME_CHOICES;
 static const char *const k_ui_locale_choices[] =
     CDM_CONFIG_UI_LOCALE_CHOICES;
+static const char *const k_log_level_choices[] =
+    CDM_CONFIG_LOG_LEVEL_CHOICES;
+static const char *const k_log_format_choices[] =
+    CDM_CONFIG_LOG_FORMAT_CHOICES;
 
 /* Global state (initialised once) */
 static int g_max_concurrent = CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_DEFAULT;
@@ -64,6 +68,12 @@ static char g_ui_locale[8] = "en";
 /* Config reload writes and engine workers read under g_network_mutex. */
 static char g_scanner_command[1024];
 static char g_scanner_args[2048];
+/* Logging settings are applied to the logger after the snapshot swap. */
+static char g_log_level[16] = CDM_CONFIG_LOG_LEVEL_DEFAULT;
+static char g_log_categories[1024] = CDM_CONFIG_LOG_CATEGORIES_DEFAULT;
+static char g_log_format[8] = CDM_CONFIG_LOG_FORMAT_DEFAULT;
+static int g_log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_DEFAULT;
+static int g_log_max_files = CDM_CONFIG_LOG_MAX_FILES_DEFAULT;
 static dm_mutex_t g_network_mutex;
 static once_flag g_network_once = ONCE_FLAG_INIT;
 /* Bumped whenever a configuration is applied; guarded by g_network_mutex. */
@@ -133,6 +143,14 @@ static void defaults_for(DownloadManagerConfig *config, char *dir,
            CDM_CONFIG_UI_THEME_DEFAULT);
   snprintf(config->ui_locale, sizeof(config->ui_locale), "%s",
            CDM_CONFIG_UI_LOCALE_DEFAULT);
+  snprintf(config->log_level, sizeof(config->log_level), "%s",
+           CDM_CONFIG_LOG_LEVEL_DEFAULT);
+  snprintf(config->log_categories, sizeof(config->log_categories), "%s",
+           CDM_CONFIG_LOG_CATEGORIES_DEFAULT);
+  snprintf(config->log_format, sizeof(config->log_format), "%s",
+           CDM_CONFIG_LOG_FORMAT_DEFAULT);
+  config->log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_DEFAULT;
+  config->log_max_files = CDM_CONFIG_LOG_MAX_FILES_DEFAULT;
 }
 
 static void get_config_path(char *out, size_t out_size) {
@@ -277,6 +295,14 @@ static void clamp_config(DownloadManagerConfig *config) {
     config->transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MIN;
   if (config->transfer_timeout_sec > CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MAX)
     config->transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_MAX;
+  if (config->log_max_size_mb < CDM_CONFIG_LOG_MAX_SIZE_MB_MIN)
+    config->log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_MIN;
+  if (config->log_max_size_mb > CDM_CONFIG_LOG_MAX_SIZE_MB_MAX)
+    config->log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_MAX;
+  if (config->log_max_files < CDM_CONFIG_LOG_MAX_FILES_MIN)
+    config->log_max_files = CDM_CONFIG_LOG_MAX_FILES_MIN;
+  if (config->log_max_files > CDM_CONFIG_LOG_MAX_FILES_MAX)
+    config->log_max_files = CDM_CONFIG_LOG_MAX_FILES_MAX;
 }
 
 /**
@@ -303,6 +329,12 @@ static void apply_config(const char *path,
   copy_string(g_scanner_command, sizeof(g_scanner_command),
               config->scanner_command);
   copy_string(g_scanner_args, sizeof(g_scanner_args), config->scanner_args);
+  copy_string(g_log_level, sizeof(g_log_level), config->log_level);
+  copy_string(g_log_categories, sizeof(g_log_categories),
+              config->log_categories);
+  copy_string(g_log_format, sizeof(g_log_format), config->log_format);
+  g_log_max_size_mb = config->log_max_size_mb;
+  g_log_max_files = config->log_max_files;
   g_proxy_mode = config->proxy_mode;
   copy_string(g_proxy_url, sizeof(g_proxy_url), config->proxy_url);
   copy_string(g_proxy_username, sizeof(g_proxy_username),
@@ -320,6 +352,17 @@ static void apply_config(const char *path,
   g_config_version++;
   g_config_initialized = true;
   dm_mutex_unlock(&g_network_mutex);
+
+  LogConfig log_config = {
+      .level = config->log_level,
+      .categories = config->log_categories,
+      .file = NULL,
+      .format = config->log_format,
+      .max_bytes = (unsigned long long)config->log_max_size_mb * 1024ULL * 1024ULL,
+      .max_files = (unsigned)config->log_max_files,
+      .stderr_copy = false,
+  };
+  (void)log_reconfigure(&log_config);
 }
 
 typedef enum {
@@ -440,6 +483,41 @@ static ConfigReadResult config_read_file(const char *path,
   toml_datum_t timeouts = toml_get(root, "timeouts");
   read_int(timeouts, "connect_sec", &loaded->connect_timeout_sec);
   read_int(timeouts, "transfer_sec", &loaded->transfer_timeout_sec);
+
+  toml_datum_t log_table = toml_get(root, "log");
+  char log_level[sizeof(loaded->log_level)] = {0};
+  read_string(log_table, "level", log_level, sizeof(log_level));
+  if (log_level[0] &&
+      value_in_choices(log_level, k_log_level_choices,
+                       sizeof(k_log_level_choices) /
+                           sizeof(k_log_level_choices[0]))) {
+    copy_string(loaded->log_level, sizeof(loaded->log_level), log_level);
+  } else if (log_level[0]) {
+    LOG_WARN("Invalid log level '%s'; using '%s'", log_level,
+             loaded->log_level);
+  }
+  char log_categories[sizeof(loaded->log_categories)] = {0};
+  read_string(log_table, "categories", log_categories,
+              sizeof(log_categories));
+  if (log_filter_valid(log_categories)) {
+    copy_string(loaded->log_categories, sizeof(loaded->log_categories),
+                log_categories);
+  } else {
+    LOG_WARN("Invalid log.categories; ignoring the filter");
+  }
+  char log_format[sizeof(loaded->log_format)] = {0};
+  read_string(log_table, "format", log_format, sizeof(log_format));
+  if (log_format[0] &&
+      value_in_choices(log_format, k_log_format_choices,
+                       sizeof(k_log_format_choices) /
+                           sizeof(k_log_format_choices[0]))) {
+    copy_string(loaded->log_format, sizeof(loaded->log_format), log_format);
+  } else if (log_format[0]) {
+    LOG_WARN("Invalid log format '%s'; using '%s'", log_format,
+             loaded->log_format);
+  }
+  read_int(log_table, "max_size_mb", &loaded->log_max_size_mb);
+  read_int(log_table, "max_files", &loaded->log_max_files);
 
   toml_datum_t proxy = toml_get(root, "proxy");
   ProxyMode proxy_mode = PROXY_NONE;
@@ -717,6 +795,12 @@ void config_get(DownloadManagerConfig *out) {
   copy_string(out->user_agent, sizeof(out->user_agent), g_user_agent);
   out->connect_timeout_sec = g_connect_timeout_sec;
   out->transfer_timeout_sec = g_transfer_timeout_sec;
+  copy_string(out->log_level, sizeof(out->log_level), g_log_level);
+  copy_string(out->log_categories, sizeof(out->log_categories),
+              g_log_categories);
+  copy_string(out->log_format, sizeof(out->log_format), g_log_format);
+  out->log_max_size_mb = g_log_max_size_mb;
+  out->log_max_files = g_log_max_files;
   dm_mutex_unlock(&g_network_mutex);
 }
 
@@ -760,6 +844,12 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   copy_string(out->user_agent, sizeof(out->user_agent), g_user_agent);
   out->connect_timeout_sec = g_connect_timeout_sec;
   out->transfer_timeout_sec = g_transfer_timeout_sec;
+  copy_string(out->log_level, sizeof(out->log_level), g_log_level);
+  copy_string(out->log_categories, sizeof(out->log_categories),
+              g_log_categories);
+  copy_string(out->log_format, sizeof(out->log_format), g_log_format);
+  out->log_max_size_mb = g_log_max_size_mb;
+  out->log_max_files = g_log_max_files;
   dm_mutex_unlock(&g_network_mutex);
 }
 
@@ -817,6 +907,24 @@ bool config_validate(const DownloadManagerConfig *config) {
            !string_fits(config->scanner_args,
                         sizeof(config->scanner_args),
                         CDM_CONFIG_SECURITY_SCANNER_ARGS_MAX_LEN) ||
+           !string_fits(config->log_level, sizeof(config->log_level),
+                        CDM_CONFIG_LOG_LEVEL_MAX_LEN) ||
+           !value_in_choices(config->log_level, k_log_level_choices,
+                             sizeof(k_log_level_choices) /
+                                 sizeof(k_log_level_choices[0])) ||
+           !string_fits(config->log_categories,
+                        sizeof(config->log_categories),
+                        CDM_CONFIG_LOG_CATEGORIES_MAX_LEN) ||
+           !log_filter_valid(config->log_categories) ||
+           !string_fits(config->log_format, sizeof(config->log_format),
+                        CDM_CONFIG_LOG_FORMAT_MAX_LEN) ||
+           !value_in_choices(config->log_format, k_log_format_choices,
+                             sizeof(k_log_format_choices) /
+                                 sizeof(k_log_format_choices[0])) ||
+           config->log_max_size_mb < CDM_CONFIG_LOG_MAX_SIZE_MB_MIN ||
+           config->log_max_size_mb > CDM_CONFIG_LOG_MAX_SIZE_MB_MAX ||
+           config->log_max_files < CDM_CONFIG_LOG_MAX_FILES_MIN ||
+           config->log_max_files > CDM_CONFIG_LOG_MAX_FILES_MAX ||
            config->connect_timeout_sec < CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MIN ||
            config->connect_timeout_sec > CDM_CONFIG_TIMEOUTS_CONNECT_SEC_MAX ||
            config->transfer_timeout_sec <
@@ -838,11 +946,17 @@ static void config_migrate_to_v1(cJSON *document) {
     cJSON_AddNumberToObject(document, "config_version", 1);
 }
 
+static void config_migrate_to_v2(cJSON *document) {
+  /* Version 2 adds [log]; merge_known() fills the new keys. */
+  (void)document;
+}
+
 static const struct {
   int from;
   ConfigMigrationFn apply;
 } k_config_migrations[] = {
     {0, config_migrate_to_v1},
+    {1, config_migrate_to_v2},
 };
 
 /** Read the document's `config_version`; a missing marker is legacy (0). */
@@ -1092,6 +1206,13 @@ static cJSON *config_json_object(const DownloadManagerConfig *config,
                           config->scanner_command);
   cJSON_AddStringToObject(security, "scanner_args", config->scanner_args);
 
+  cJSON *log = cJSON_AddObjectToObject(root, "log");
+  cJSON_AddStringToObject(log, "level", config->log_level);
+  cJSON_AddStringToObject(log, "categories", config->log_categories);
+  cJSON_AddStringToObject(log, "format", config->log_format);
+  cJSON_AddNumberToObject(log, "max_size_mb", config->log_max_size_mb);
+  cJSON_AddNumberToObject(log, "max_files", config->log_max_files);
+
   cJSON *proxy = cJSON_AddObjectToObject(root, "proxy");
   cJSON_AddNumberToObject(proxy, "mode", (int)config->proxy_mode);
   cJSON_AddStringToObject(proxy, "url", config->proxy_url);
@@ -1284,6 +1405,18 @@ static bool overlay_config_json(cJSON *root, DownloadManagerConfig *next,
                    error, error_size);
   json_read_string(group, "security", "scanner_args", next->scanner_args,
                    sizeof(next->scanner_args), &ok, error, error_size);
+
+  group = json_group(root, "log", &ok, error, error_size);
+  json_read_string(group, "log", "level", next->log_level,
+                   sizeof(next->log_level), &ok, error, error_size);
+  json_read_string(group, "log", "categories", next->log_categories,
+                   sizeof(next->log_categories), &ok, error, error_size);
+  json_read_string(group, "log", "format", next->log_format,
+                   sizeof(next->log_format), &ok, error, error_size);
+  json_read_int(group, "log", "max_size_mb", &next->log_max_size_mb, &ok,
+                error, error_size);
+  json_read_int(group, "log", "max_files", &next->log_max_files, &ok, error,
+                error_size);
 
   group = json_group(root, "proxy", &ok, error, error_size);
   int mode = (int)next->proxy_mode;

@@ -274,9 +274,13 @@ fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         let mut client = match IpcClient::connect_listener() {
             Ok(client) => client,
-            Err(_) => {
-                if was_connected && tx.send(DaemonEvent::Disconnected).is_err() {
-                    return;
+            Err(error) => {
+                tracing::debug!("daemon listener connect failed: {error}");
+                if was_connected {
+                    tracing::warn!("daemon connection lost; reconnecting");
+                    if tx.send(DaemonEvent::Disconnected).is_err() {
+                        return;
+                    }
                 }
                 was_connected = false;
                 thread::sleep(RECONNECT_DELAY);
@@ -284,9 +288,13 @@ fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
             }
         };
 
-        if client.subscribe().is_err() {
-            if was_connected && tx.send(DaemonEvent::Disconnected).is_err() {
-                return;
+        if let Err(error) = client.subscribe() {
+            tracing::debug!("daemon listener subscribe failed: {error}");
+            if was_connected {
+                tracing::warn!("daemon subscription lost; reconnecting");
+                if tx.send(DaemonEvent::Disconnected).is_err() {
+                    return;
+                }
             }
             was_connected = false;
             thread::sleep(RECONNECT_DELAY);
@@ -294,6 +302,7 @@ fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
         }
 
         if !was_connected {
+            tracing::info!("daemon listener connected");
             if tx.send(DaemonEvent::Connected).is_err() {
                 return;
             }
@@ -395,7 +404,7 @@ mod tests {
         let mut daemon = DaemonClient::connect().expect("connect to live daemon");
         let page = daemon.page(0, ipc::LIST_PAGE_MAX).expect("fetch live page");
         let categories = daemon.categories().expect("fetch live categories");
-        eprintln!(
+        tracing::info!(
             "live daemon: {} rows (total {}), {} categories",
             page.rows.len(),
             page.total,
@@ -407,7 +416,7 @@ mod tests {
         let mut connected = false;
         while std::time::Instant::now() < deadline && !connected {
             while let Some(event) = daemon.try_recv() {
-                eprintln!("live event: {event:?}");
+                tracing::info!("live event: {event:?}");
                 if event == DaemonEvent::Connected {
                     connected = true;
                 }
@@ -426,7 +435,7 @@ mod tests {
             let mut seen = false;
             while std::time::Instant::now() < deadline && !seen {
                 while let Some(event) = daemon.try_recv() {
-                    eprintln!("live event: {event:?}");
+                    tracing::info!("live event: {event:?}");
                     if event == DaemonEvent::Removed(1) {
                         seen = true;
                     }

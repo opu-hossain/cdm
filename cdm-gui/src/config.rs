@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn generated_schema_constants_match_the_reference_defaults() {
-        assert_eq!(schema::SCHEMA_VERSION, 1);
+        assert_eq!(schema::SCHEMA_VERSION, 2);
         assert_eq!(schema::DOWNLOADS_MAX_CONCURRENT.default, 3);
         assert_eq!(schema::DOWNLOADS_MAX_CONCURRENT.min, 1);
         assert_eq!(schema::DOWNLOADS_MAX_CONCURRENT.max, 64);

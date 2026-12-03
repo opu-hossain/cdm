@@ -9,6 +9,8 @@ set(TEST_SOURCES
     test_ipc.c
     test_curl_client.c
     test_log.c
+    test_log_category.c
+    test_redact.c
     test_thread.c
     test_tray.c
     test_spawn.c
@@ -43,6 +45,14 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
             CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
     if(TEST_NAME STREQUAL test_config)
+        target_compile_definitions(${TEST_NAME} PRIVATE
+            CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    if(TEST_NAME STREQUAL test_log)
+        target_compile_definitions(${TEST_NAME} PRIVATE
+            CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    if(TEST_NAME STREQUAL test_platform_paths)
         target_compile_definitions(${TEST_NAME} PRIVATE
             CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
@@ -112,6 +122,14 @@ if(UNIX AND NOT WIN32)
         add_test(NAME test_cli_config
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_config.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_cli_log
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_log.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_log_secrets
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_log_secrets.py
                          $<TARGET_FILE:cdm>)
         add_test(NAME test_paths_portable
                  COMMAND ${Python3_EXECUTABLE} -B

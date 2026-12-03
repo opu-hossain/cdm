@@ -99,8 +99,10 @@ static int ensure_daemon_running(void) {
 }
 
 int main(int argc, char **argv) {
-  /* Log to stderr by default (the daemon overrides this later). */
-  log_init(NULL, LOG_INFO);
+  /* CLI diagnostics go to stderr; the daemon replaces this with a file. */
+  LogConfig log_config = {.file = "", .stderr_copy = true};
+  LogInitOptions log_options = {.role = "cli", .config = &log_config};
+  (void)log_init(&log_options);
 
   /* Lifecycle commands do not need configuration; run_daemon loads it. */
   if (argc >= 2 &&
@@ -114,6 +116,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Usage: cdm daemon [enable|disable|status]\n");
     return 2;
   }
+
+  if (argc >= 2 && strcmp(argv[1], "log") == 0)
+    return run_cli(argc, argv);
+
+  if (argc >= 2 && strcmp(argv[1], "doctor") == 0)
+    return run_cli(argc, argv);
 
   config_init(NULL);
   DownloadManagerConfig locale_config;
@@ -138,6 +146,9 @@ int main(int argc, char **argv) {
   }
 
   if (strcmp(mode, "cli") == 0) {
+    if (argc >= 3 && (strcmp(argv[2], "log") == 0 ||
+                      strcmp(argv[2], "doctor") == 0))
+      return run_cli(argc - 1, argv + 1);
     if (ensure_daemon_running() != 0)
       return 1;
     return run_cli(argc - 1, argv + 1);
@@ -166,10 +177,12 @@ int main(int argc, char **argv) {
     return browser_install_main(argc - 1, argv + 1);
 
   /* User-friendly usage (not a log message). */
-  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli|config]\n", argv[0]);
+  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli|config|log|doctor]\n", argv[0]);
   fprintf(stderr, "  daemon  — Run in background or manage login autostart\n");
   fprintf(stderr, "  gui     — Open the Rust graphical client (default)\n");
   fprintf(stderr, "  cli     — Command-line interface\n");
   fprintf(stderr, "  config  — View or change daemon settings\n");
+  fprintf(stderr, "  log     — Show log paths or tail the daemon log\n");
+  fprintf(stderr, "  doctor  — Print diagnostics for support\n");
   return 1;
 }

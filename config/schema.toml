@@ -17,7 +17,7 @@
 # from $HOME) and the value below is only a placeholder.
 
 schema_version = 1
-config_version = 1
+config_version = 2
 
 [[field]]
 key = "downloads.max_concurrent"
@@ -290,3 +290,67 @@ apply = "hot"
 restart_required = false
 secret = true
 since = 1
+
+[[field]]
+key = "log.level"
+type = "string"
+default = "info"
+max_length = 16
+choices = ["error", "warn", "info", "debug", "off"]
+section = "Logging"
+label = "Log level"
+apply = "hot"
+restart_required = false
+secret = false
+since = 2
+
+[[field]]
+key = "log.categories"
+type = "string"
+default = ""
+max_length = 1023
+section = "Logging"
+label = "Per-category log levels"
+apply = "hot"
+restart_required = false
+secret = false
+since = 2
+
+[[field]]
+key = "log.format"
+type = "string"
+default = "text"
+max_length = 8
+choices = ["text", "json"]
+section = "Logging"
+label = "Log record format"
+apply = "restart"
+restart_required = true
+secret = false
+since = 2
+
+[[field]]
+key = "log.max_size_mb"
+type = "integer"
+default = 5
+min = 1
+max = 100
+section = "Logging"
+label = "Maximum log file size (MiB)"
+apply = "hot"
+restart_required = false
+secret = false
+since = 2
+
+[[field]]
+key = "log.max_files"
+type = "integer"
+default = 5
+min = 1
+max = 20
+section = "Logging"
+label = "Number of rotated log files"
+apply = "hot"
+restart_required = false
+secret = false
+since = 2

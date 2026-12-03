@@ -91,7 +91,9 @@ WorkerPoolResult worker_pool_run(const char *url, const Range *ranges,
                                  _Atomic uint64_t **chunk_progress_slots,
                                  uint64_t total_speed_limit_bps,
                                  const RequestContext *ctx_in,
-                                 RebalancePool *rebalance) {
+                                 RebalancePool *rebalance,
+                                 uint32_t download_id) {
+  (void)download_id;
   (void)url;
   (void)ranges;
   (void)total_bytes_downloaded;

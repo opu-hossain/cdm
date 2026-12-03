@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "../utils/log.h"
+#include "../utils/redact.h"
 
 /* RebalancePool – internal slot type */
 
@@ -215,6 +216,7 @@ typedef struct {
   const RequestContext *request_ctx;
   RebalancePool *pool;
   int slot_index;
+  uint32_t download_id;
   bool truncated; // stopped early due to rebalance shrink
   bool range_invalidated;
 } WorkerContext;
@@ -294,7 +296,8 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
  * Execute a single HTTP request for the current segment.
  */
 static void run_one_segment(WorkerContext *ctx) {
-  const char *log_url = "[REDACTED]";
+  char log_url[2048];
+  log_redact_url(ctx->url, log_url, sizeof(log_url));
   ctx->succeeded = false;
   ctx->truncated = false;
   atomic_store(&ctx->bytes_done, 0);
@@ -429,6 +432,9 @@ static void run_one_segment(WorkerContext *ctx) {
 static int worker_thread_function(void *arg) {
   WorkerContext *ctx = (WorkerContext *)arg;
   bool overall_ok = true;
+  char download_context[16];
+  snprintf(download_context, sizeof(download_context), "%u", ctx->download_id);
+  log_context_set("download", download_context);
 
   for (;;) {
     run_one_segment(ctx);
@@ -457,6 +463,7 @@ static int worker_thread_function(void *arg) {
   }
 
   ctx->succeeded = overall_ok;
+  log_context_clear();
   return overall_ok ? 0 : -1;
 }
 
@@ -468,7 +475,7 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
                 _Atomic bool *cancel_flag, _Atomic bool *pause_flag,
                 _Atomic uint64_t **chunk_progress_slots,
                 uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
-                RebalancePool *rebalance) {
+                RebalancePool *rebalance, uint32_t download_id) {
 
   WorkerPoolResult result = {.all_succeeded = true,
                              .total_bytes_downloaded = 0};
@@ -512,6 +519,7 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
     contexts[i].request_ctx = ctx_in;
     contexts[i].pool = rebalance;
     contexts[i].slot_index = i;
+    contexts[i].download_id = download_id;
     if (dm_thread_create(&threads[i], worker_thread_function, &contexts[i]) !=
         0) {
       LOG_ERROR("failed to create worker thread %d", i);

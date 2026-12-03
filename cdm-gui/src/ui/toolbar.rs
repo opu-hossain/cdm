@@ -234,6 +234,7 @@ pub(super) fn actionbar(model: &AppModel, cx: &mut Context<RootView>) -> Div {
         }))
         .child(separator(palette))
         .child(settings_action_button(cx))
+        .child(diagnostics_action_button(cx))
         .child(
             div()
                 .ml_auto()
@@ -291,6 +292,30 @@ fn settings_action_button(cx: &mut Context<RootView>) -> Stateful<Div> {
         })
         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
         .child("Settings")
+}
+
+fn diagnostics_action_button(cx: &mut Context<RootView>) -> Stateful<Div> {
+    let palette = colors();
+    div()
+        .id("action-diagnostics")
+        .px(px(10.))
+        .min_w(px(32.))
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .text_size(px(13.))
+        .text_color(color(palette.muted))
+        .cursor_pointer()
+        .debug_selector(|| "action-diagnostics".to_string())
+        .hover(|style| {
+            style
+                .bg(color(palette.surface2))
+                .text_color(color(palette.text))
+        })
+        .on_click(cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)))
+        .child("Copy diagnostics")
 }
 
 fn action_button(
@@ -356,6 +381,25 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(view.read_with(cx, |view, _| view.settings_open));
         assert!(cx.debug_bounds("settings-save").is_some());
+    }
+
+    #[gpui::test]
+    fn diagnostics_button_copies_support_text(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx
+            .debug_bounds("action-diagnostics")
+            .expect("diagnostics button is rendered");
+        cx.simulate_click(button.center(), Modifiers::none());
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("diagnostics copied to the clipboard");
+        assert!(text.contains("cdm-gui "));
+        assert!(text.contains("daemon: "));
+        assert!(text.contains("config version: "));
+        let downloads = view.read_with(cx, |view, _| view.model.downloads.rows().len());
+        assert!(text.contains(&format!("downloads: {downloads}")));
     }
 
     #[gpui::test]

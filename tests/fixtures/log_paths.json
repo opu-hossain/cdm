@@ -1,0 +1,92 @@
+[
+  {
+    "os": "linux",
+    "home": "/home/u",
+    "xdg_state": null,
+    "cdm_state": null,
+    "appdata": null,
+    "portable": null,
+    "expected": "/home/u/.local/state/cdm"
+  },
+  {
+    "os": "linux",
+    "home": "/home/u",
+    "xdg_state": "/xdg/state",
+    "cdm_state": null,
+    "appdata": null,
+    "portable": null,
+    "expected": "/xdg/state/cdm"
+  },
+  {
+    "os": "linux",
+    "home": "/home/u",
+    "xdg_state": null,
+    "cdm_state": "/override/state",
+    "appdata": null,
+    "portable": null,
+    "expected": "/override/state"
+  },
+  {
+    "os": "linux",
+    "home": "/home/u",
+    "xdg_state": null,
+    "cdm_state": null,
+    "appdata": null,
+    "portable": "/app/cdm-portable",
+    "expected": "/app/cdm-portable/state"
+  },
+  {
+    "os": "linux",
+    "home": "/home/u",
+    "xdg_state": "/xdg/state",
+    "cdm_state": "/override/state",
+    "appdata": null,
+    "portable": "/app/cdm-portable",
+    "expected": "/override/state"
+  },
+  {
+    "os": "macos",
+    "home": "/Users/u",
+    "xdg_state": null,
+    "cdm_state": null,
+    "appdata": null,
+    "portable": null,
+    "expected": "/Users/u/Library/Logs/cdm"
+  },
+  {
+    "os": "macos",
+    "home": "/Users/u",
+    "xdg_state": null,
+    "cdm_state": null,
+    "appdata": null,
+    "portable": "/Applications/cdm-portable",
+    "expected": "/Applications/cdm-portable/state"
+  },
+  {
+    "os": "windows",
+    "home": "C:\\Users\\u",
+    "xdg_state": null,
+    "cdm_state": null,
+    "appdata": "C:\\Users\\u\\AppData\\Roaming",
+    "portable": null,
+    "expected": "C:\\Users\\u\\AppData\\Roaming\\cdm"
+  },
+  {
+    "os": "windows",
+    "home": "C:\\Users\\u",
+    "xdg_state": null,
+    "cdm_state": null,
+    "appdata": "C:\\Users\\u\\AppData\\Roaming",
+    "portable": "C:\\app\\cdm-portable",
+    "expected": "C:\\app\\cdm-portable\\state"
+  },
+  {
+    "os": "windows",
+    "home": "C:\\Users\\u",
+    "xdg_state": null,
+    "cdm_state": "D:\\logs",
+    "appdata": "C:\\Users\\u\\AppData\\Roaming",
+    "portable": null,
+    "expected": "D:\\logs"
+  }
+]

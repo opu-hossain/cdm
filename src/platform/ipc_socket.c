@@ -119,6 +119,12 @@ static void get_socket_path(char *out, size_t out_size) {
   out[out_size - 1] = '\0';
 }
 
+void ipc_socket_path(char *out, size_t out_size) {
+  if (!out || out_size == 0)
+    return;
+  get_socket_path(out, out_size);
+}
+
 int ipc_daemon_lock_acquire(int *fd_out) {
   if (!fd_out)
     return -1;
@@ -1517,7 +1523,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     break;
   }
   default:
-    LOG_WARN("Unknown message type: %d\n", hdr->type);
+    LOG_WARN("Unknown message type: %d", hdr->type);
     break;
   }
 }
@@ -1656,7 +1662,7 @@ int ipc_server_start(void) {
 
   call_once(&g_client_mutex_once, initialize_client_mutex);
 
-  LOG_DEBUG("IPC server: Listening on %s\n", socket_path);
+  LOG_DEBUG("IPC server: Listening on %s", socket_path);
   return 0;
 }
 
@@ -1785,7 +1791,7 @@ int ipc_client_connect(void) {
     close(fd);
     return -1;
   }
-  LOG_DEBUG("IPC client connected, fd=%d\n", fd);
+  LOG_DEBUG("IPC client connected, fd=%d", fd);
   return fd;
 }
 
