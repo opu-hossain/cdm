@@ -393,7 +393,7 @@ jobs:
           pacman -Qpi "$new_path" >/dev/null
           listing="$(mktemp)"
           trap 'rm -f "$listing"' EXIT
-          pacman -Qpl "$new_path" > "$listing"
+          pacman -Qplq "$new_path" > "$listing"
           grep -qx '/usr/bin/cdm' "$listing"
           grep -qx '/usr/bin/cdm-gui' "$listing"
 
