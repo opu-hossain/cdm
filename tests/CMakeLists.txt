@@ -166,6 +166,10 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_update_apply.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_build_rust_gui_flags
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_build_rust_gui_flags.py
+                         ${CMAKE_COMMAND})
         add_test(NAME test_release_bump
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_release_bump.py)

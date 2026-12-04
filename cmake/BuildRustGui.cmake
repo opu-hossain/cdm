@@ -1,17 +1,19 @@
 # Build the Rust/GPUI desktop client.
 #
-# Cargo occasionally links a fresh `wayland-backend` build before the native
-# log shim from its build script is recorded in the crate metadata. The result
-# is an undefined `wl_log_trampoline_to_rust_client` symbol under ld.lld (seen
-# in Arch packaging). Rebuild wayland-backend serially after the first attempt
-# so the shim is picked up, then report a real failure if it still fails.
+# Arch's makepkg enables LTO by default, so CFLAGS contains `-flto`. The `cc`
+# crate compiles wayland-backend's C log shim with those flags; the archive then
+# holds GCC LTO bitcode that rust-lld (the default linker since Rust 1.90)
+# cannot consume, and linking fails with an undefined
+# `wl_log_trampoline_to_rust_client`. Cargo does not enable LTO for the Rust
+# side of this build, so strip the LTO flags from the C/C++ environment before
+# invoking cargo instead of inheriting makepkg's package-wide setting.
 #
 # Arguments:
 #   CARGO_EXECUTABLE  cargo binary
 #   MANIFEST          path to cdm-gui/Cargo.toml
 #   SOURCE_BINARY     cargo output binary
 #   DESTINATION       path to copy the binary to
-#   LOG_DIR           directory for first/second attempt logs
+#   LOG_DIR           directory for cargo logs
 
 foreach(required CARGO_EXECUTABLE MANIFEST SOURCE_BINARY DESTINATION LOG_DIR)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
@@ -19,13 +21,19 @@ foreach(required CARGO_EXECUTABLE MANIFEST SOURCE_BINARY DESTINATION LOG_DIR)
     endif()
 endforeach()
 
-function(cdm_run_cargo result_var)
-    set(_jobs_args)
-    if(ARGC GREATER 1)
-        set(_jobs_args --jobs "${ARGV1}")
+function(cdm_strip_lto var)
+    if(DEFINED ENV{${var}})
+        string(REGEX REPLACE "(^| )-flto[^ ]*( |$)" " " _flags "$ENV{${var}}")
+        set(ENV{${var}} "${_flags}")
     endif()
+endfunction()
+
+cdm_strip_lto(CFLAGS)
+cdm_strip_lto(CXXFLAGS)
+
+function(cdm_run_cargo result_var)
     execute_process(
-        COMMAND "${CARGO_EXECUTABLE}" build --release --locked ${_jobs_args}
+        COMMAND "${CARGO_EXECUTABLE}" build --release --locked
                 --manifest-path "${MANIFEST}"
         RESULT_VARIABLE result
         OUTPUT_FILE "${LOG_DIR}/cargo-gui.log"
@@ -45,24 +53,9 @@ function(cdm_run_cargo result_var)
     set(${result_var} "${result}" PARENT_SCOPE)
 endfunction()
 
-cdm_run_cargo(first_result)
-if(NOT first_result EQUAL 0)
-    message(STATUS "Retrying cargo build once (Wayland link-shim workaround)")
-    # `cargo clean -p` does not remove dependency artifacts, so delete the
-    # wayland-backend output and fingerprints directly and let cargo rebuild
-    # them from the cached build-script output.
-    get_filename_component(_profile_dir "${SOURCE_BINARY}" DIRECTORY)
-    file(REMOVE_RECURSE "${_profile_dir}/build/wayland-backend")
-    file(GLOB _wayland_artifacts
-        "${_profile_dir}/deps/*wayland_backend*"
-        "${_profile_dir}/.fingerprint/wayland-backend-*")
-    if(_wayland_artifacts)
-        file(REMOVE_RECURSE ${_wayland_artifacts})
-    endif()
-    cdm_run_cargo(second_result 1)
-    if(NOT second_result EQUAL 0)
-        message(FATAL_ERROR "Rust GUI build failed after retry")
-    endif()
+cdm_run_cargo(build_result)
+if(NOT build_result EQUAL 0)
+    message(FATAL_ERROR "Rust GUI build failed")
 endif()
 
 execute_process(
