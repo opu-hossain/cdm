@@ -47,6 +47,10 @@ docs/agent-task-brief-template.md
 docs/agent-task-queue.md
 docs/open-questions.md
 
+# Local agent tooling
+.agents/
+skills-lock.json
+
 # Editor and OS files
 *.swp
 *.swo
