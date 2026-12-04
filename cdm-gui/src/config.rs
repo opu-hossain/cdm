@@ -223,8 +223,8 @@ impl UiSettings {
 
     /// Validate the edited fields and return the JSON groups to send.
     ///
-    /// Groups the dialog does not edit (post actions, security, locale) are
-    /// omitted; the daemon preserves their stored values.
+    /// Groups the dialog does not edit (post actions, security) are omitted;
+    /// the daemon preserves their stored values.
     pub fn to_request_config(&self) -> Result<Value, String> {
         let values = self.validate()?;
         let mut proxy = json!({
@@ -711,7 +711,7 @@ mod tests {
         );
         assert_eq!(apply_hint("downloads.max_concurrent"), None);
         assert_eq!(
-            apply_hint("ui.locale"),
+            apply_hint("log.format"),
             Some("Restart cdm to apply this change.")
         );
         assert_eq!(field_label("missing.key"), "missing.key");
@@ -766,9 +766,8 @@ mod tests {
             let actual = request[group].as_object().expect("request group");
             let expected = golden[group].as_object().expect("golden group");
             for (key, value) in expected {
-                // has_password is a GET-only flag; locale is not editable in
-                // the Rust dialog yet.
-                if key == "has_password" || (group == "ui" && key == "locale") {
+                // has_password is a GET-only flag.
+                if key == "has_password" {
                     continue;
                 }
                 assert_eq!(

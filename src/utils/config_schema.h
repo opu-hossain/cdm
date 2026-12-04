@@ -76,12 +76,6 @@
 #define CDM_CONFIG_UI_THEME_CHOICES {"system", "light", "dark"}
 #define CDM_CONFIG_UI_THEME_CHOICE_COUNT 3
 
-/* ui.locale */
-#define CDM_CONFIG_UI_LOCALE_DEFAULT "en"
-#define CDM_CONFIG_UI_LOCALE_MAX_LEN 7
-#define CDM_CONFIG_UI_LOCALE_CHOICES {"en", "es"}
-#define CDM_CONFIG_UI_LOCALE_CHOICE_COUNT 2
-
 /* proxy.mode */
 #define CDM_CONFIG_PROXY_MODE_DEFAULT 0
 #define CDM_CONFIG_PROXY_MODE_MIN 0

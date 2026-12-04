@@ -74,7 +74,6 @@ static cJSON *make_settings(bool secrets) {
             add_bool(actions, "allow_command", config.allow_command) &&
             add_bool(ui, "clipboard_monitor", config.clipboard_monitor) &&
             add_string(ui, "theme", config.ui_theme) &&
-            add_string(ui, "locale", config.ui_locale) &&
             add_number(proxy, "mode", config.proxy_mode) &&
             add_string(security, "scanner_command",
                        secrets ? config.scanner_command : "") &&
@@ -291,6 +290,7 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
   static const char *const tkeys[] = {"max_speed_bytes_per_sec"};
   static const char *const timekeys[] = {"connect_sec", "transfer_sec"};
   static const char *const akeys[] = {"allow_shutdown", "allow_sleep", "allow_command"};
+  /* Legacy 0.3.1 exports may still carry ui.locale; accept and ignore it. */
   static const char *const uikeys[] = {"clipboard_monitor", "theme", "locale"};
   static const char *const skeys[] = {"use_yt_dlp", "yt_dlp_path", "yt_dlp_format"};
   static const char *const pkeys[] = {"mode", "url", "username", "password"};
@@ -306,7 +306,6 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
     return false;
   config_get(config);
   memcpy(config->ui_theme, "system", sizeof("system"));
-  memcpy(config->ui_locale, "en", sizeof("en"));
   config->scanner_command[0] = '\0';
   config->scanner_args[0] = '\0';
   int proxy_mode = 0;
@@ -338,8 +337,6 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
             json_bool(ui, "clipboard_monitor", &config->clipboard_monitor) &&
             json_text(ui, "theme", config->ui_theme,
                       sizeof(config->ui_theme), false) &&
-            json_text(ui, "locale", config->ui_locale,
-                      sizeof(config->ui_locale), false) &&
             json_text(security, "scanner_command", config->scanner_command,
                       sizeof(config->scanner_command), false) &&
             json_text(security, "scanner_args", config->scanner_args,

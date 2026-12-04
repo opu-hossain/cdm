@@ -38,7 +38,6 @@ plaintext value in the `0600` file. Ordinary JSON export omits secrets.
 | `post_actions.allow_command` | boolean | false | true / false | Post actions | hot |  | 1 |
 | `ui.clipboard_monitor` | boolean | false | true / false | General | hot |  | 1 |
 | `ui.theme` | string | `system` | system, light, dark | General | hot |  | 1 |
-| `ui.locale` | string | `en` | en, es | General | restart |  | 1 |
 | `proxy.mode` | integer | 0 | 0, 1, 2 | Proxy | hot |  | 1 |
 | `proxy.url` | string | (empty) | up to 511 characters | Proxy | hot |  | 1 |
 | `proxy.username` | string | (empty) | up to 127 characters | Proxy | hot |  | 1 |

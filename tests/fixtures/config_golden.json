@@ -24,8 +24,7 @@
   },
   "ui": {
     "clipboard_monitor": true,
-    "theme": "light",
-    "locale": "es"
+    "theme": "light"
   },
   "proxy": {
     "mode": 1,

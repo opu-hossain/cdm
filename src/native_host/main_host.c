@@ -713,9 +713,6 @@ int main(void) {
                                 .config = &log_config};
   (void)log_init(&log_options);
   config_init(NULL);
-  DownloadManagerConfig locale_config;
-  config_get(&locale_config);
-  tr_load_locale(locale_config.ui_locale);
   LOG_INFO("Native host started (protocol %u)", IPC_PROTOCOL_VERSION);
   setvbuf(stdin, NULL, _IONBF, 0);
   for (;;) {

@@ -53,7 +53,6 @@ GOLDEN_VALUES = {
     "post_actions.allow_command": True,
     "ui.clipboard_monitor": True,
     "ui.theme": "light",
-    "ui.locale": "es",
     "proxy.mode": 1,
     "proxy.url": "http://127.0.0.1:3128",
     "proxy.username": "fixture-user",

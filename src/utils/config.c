@@ -30,8 +30,6 @@
 /* Generated defaults, ranges, and allowed values live in config_schema.h. */
 static const char *const k_ui_theme_choices[] =
     CDM_CONFIG_UI_THEME_CHOICES;
-static const char *const k_ui_locale_choices[] =
-    CDM_CONFIG_UI_LOCALE_CHOICES;
 static const char *const k_log_level_choices[] =
     CDM_CONFIG_LOG_LEVEL_CHOICES;
 static const char *const k_log_format_choices[] =
@@ -69,7 +67,6 @@ static bool g_allow_command;
 static bool g_clipboard_monitor;
 /* Shared config snapshots and reload protect this setting with g_network_mutex. */
 static char g_ui_theme[8] = "system";
-static char g_ui_locale[8] = "en";
 /* Config reload writes and engine workers read under g_network_mutex. */
 static char g_scanner_command[1024];
 static char g_scanner_args[2048];
@@ -154,8 +151,6 @@ static void defaults_for(DownloadManagerConfig *config, char *dir,
   config->transfer_timeout_sec = CDM_CONFIG_TIMEOUTS_TRANSFER_SEC_DEFAULT;
   snprintf(config->ui_theme, sizeof(config->ui_theme), "%s",
            CDM_CONFIG_UI_THEME_DEFAULT);
-  snprintf(config->ui_locale, sizeof(config->ui_locale), "%s",
-           CDM_CONFIG_UI_LOCALE_DEFAULT);
   snprintf(config->log_level, sizeof(config->log_level), "%s",
            CDM_CONFIG_LOG_LEVEL_DEFAULT);
   snprintf(config->log_categories, sizeof(config->log_categories), "%s",
@@ -357,7 +352,6 @@ static void apply_config(const char *path,
   g_allow_command = config->allow_command;
   g_clipboard_monitor = config->clipboard_monitor;
   copy_string(g_ui_theme, sizeof(g_ui_theme), config->ui_theme);
-  copy_string(g_ui_locale, sizeof(g_ui_locale), config->ui_locale);
   copy_string(g_scanner_command, sizeof(g_scanner_command),
               config->scanner_command);
   copy_string(g_scanner_args, sizeof(g_scanner_args), config->scanner_args);
@@ -507,12 +501,6 @@ static ConfigReadResult config_read_file(const char *path,
                        sizeof(k_ui_theme_choices) /
                            sizeof(k_ui_theme_choices[0])))
     copy_string(loaded->ui_theme, sizeof(loaded->ui_theme), ui_theme);
-  char ui_locale[sizeof(loaded->ui_locale)] = {0};
-  read_string(ui, "locale", ui_locale, sizeof(ui_locale));
-  if (value_in_choices(ui_locale, k_ui_locale_choices,
-                       sizeof(k_ui_locale_choices) /
-                           sizeof(k_ui_locale_choices[0])))
-    copy_string(loaded->ui_locale, sizeof(loaded->ui_locale), ui_locale);
 
   toml_datum_t security = toml_get(root, "security");
   read_string(security, "scanner_command", loaded->scanner_command,
@@ -854,7 +842,6 @@ void config_get(DownloadManagerConfig *out) {
   out->allow_command = g_allow_command;
   out->clipboard_monitor = g_clipboard_monitor;
   copy_string(out->ui_theme, sizeof(out->ui_theme), g_ui_theme);
-  copy_string(out->ui_locale, sizeof(out->ui_locale), g_ui_locale);
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
@@ -911,7 +898,6 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   out->allow_command = g_allow_command;
   out->clipboard_monitor = g_clipboard_monitor;
   copy_string(out->ui_theme, sizeof(out->ui_theme), g_ui_theme);
-  copy_string(out->ui_locale, sizeof(out->ui_locale), g_ui_locale);
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
@@ -989,11 +975,6 @@ bool config_validate(const DownloadManagerConfig *config) {
            !value_in_choices(config->ui_theme, k_ui_theme_choices,
                              sizeof(k_ui_theme_choices) /
                                  sizeof(k_ui_theme_choices[0])) ||
-           !string_fits(config->ui_locale, sizeof(config->ui_locale),
-                        CDM_CONFIG_UI_LOCALE_MAX_LEN) ||
-           !value_in_choices(config->ui_locale, k_ui_locale_choices,
-                             sizeof(k_ui_locale_choices) /
-                                 sizeof(k_ui_locale_choices[0])) ||
            !string_fits(config->scanner_command,
                         sizeof(config->scanner_command),
                         CDM_CONFIG_SECURITY_SCANNER_COMMAND_MAX_LEN) ||
@@ -1321,7 +1302,6 @@ static cJSON *config_json_object(const DownloadManagerConfig *config,
   cJSON *ui = cJSON_AddObjectToObject(root, "ui");
   cJSON_AddBoolToObject(ui, "clipboard_monitor", config->clipboard_monitor);
   cJSON_AddStringToObject(ui, "theme", config->ui_theme);
-  cJSON_AddStringToObject(ui, "locale", config->ui_locale);
 
   cJSON *security = cJSON_AddObjectToObject(root, "security");
   cJSON_AddStringToObject(security, "scanner_command",
@@ -1527,8 +1507,6 @@ static bool overlay_config_json(cJSON *root, DownloadManagerConfig *next,
                  &ok, error, error_size);
   json_read_string(group, "ui", "theme", next->ui_theme,
                    sizeof(next->ui_theme), &ok, error, error_size);
-  json_read_string(group, "ui", "locale", next->ui_locale,
-                   sizeof(next->ui_locale), &ok, error, error_size);
 
   group = json_group(root, "security", &ok, error, error_size);
   json_read_string(group, "security", "scanner_command",

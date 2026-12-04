@@ -29,7 +29,6 @@ allow_command = true
 [ui]
 clipboard_monitor = true
 theme = "light"
-locale = "es"
 
 [proxy]
 mode = 1

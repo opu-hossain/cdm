@@ -207,19 +207,6 @@ secret = false
 since = 1
 
 [[field]]
-key = "ui.locale"
-type = "string"
-default = "en"
-max_length = 7
-choices = ["en", "es"]
-section = "General"
-label = "Interface language"
-apply = "restart"
-restart_required = true
-secret = false
-since = 1
-
-[[field]]
 key = "proxy.mode"
 type = "integer"
 default = 0

@@ -73,8 +73,8 @@ These are not hypothetical; each one is visible in the current source.
    (for example URL-to-filename derivation). Every new setting must be added in
    at least four places: C struct, C loader, C writer, Rust loader/writer/UI.
 9. **Dead settings are exposed or loaded.** Rust loads `[ui] theme` but always
-   renders the dark palette. The settings UI currently hides theme and locale
-   because they are not implemented. Loading settings that have no effect is
+   renders the dark palette. The settings UI currently hides theme because it
+   is not implemented. Loading settings that have no effect is
    worse than not loading them.
 10. **No CLI config surface.** There is no `cdm config get/set/list/check/path`,
     so scripting and headless setup require hand-editing TOML.
@@ -136,7 +136,7 @@ Global defaults stay in TOML.
 
 ### Split "preferences" from "window state"
 
-- **Preferences** (network, retries, proxy, theme, locale, clipboard monitor)
+- **Preferences** (network, retries, proxy, theme, clipboard monitor)
   live in `config.toml` and are owned by the daemon.
 - **Ephemeral UI state** (window size/position, last tab, selected category,
   sort column, column widths) lives in a separate `ui-state.json` owned by the
@@ -245,7 +245,6 @@ username = ""
 [ui]
 clipboard_monitor = false
 theme = "dark"      # system | light | dark
-locale = "en"
 
 [post_actions]
 allow_shutdown = false
@@ -357,7 +356,7 @@ Classify every setting:
   clipboard monitor, user agent, theme (GUI-side).
 - **New downloads only**: max connections per download and other values
   snapshotted when a download starts.
-- **Restart required**: locale (CLI messages), DB path if it ever becomes
+- **Restart required**: DB path if it ever becomes
   configurable, autostart, anything that changes process-wide resources.
 
 `MSG_CONFIG_SET_V1` returns which values applied, which need a restart, and any
@@ -449,8 +448,7 @@ cdm config export/import FILE   # versioned, secrets redacted by default
 - Show parse/validation diagnostics from the daemon instead of a generic error.
 - Provide "Open config file" and "Reset to defaults" actions.
 - Only expose settings that actually work. Apply the theme palette and system
-  detection before exposing theme; expose locale only when the Rust UI has
-  translations. The Rust client now exposes theme and keeps locale hidden.
+  detection before exposing theme. The Rust client now exposes theme.
 - Add keyboard traversal (Tab/Shift+Tab), Enter to save, Escape to cancel, and
   accessible labels.
 - Use native folder pickers through a platform adapter. On Linux, prefer the
@@ -532,12 +530,9 @@ saved theme on cancel. `scripts/generate-config-schema.py` now also emits
 `config/schema.toml`. `cdm config export FILE` writes a versioned,
 settings-only JSON file with secrets omitted, and `cdm config import FILE`
 validates the keys and applies the file through the daemon without touching
-download history. `ui.locale` stays hidden in the Rust client: the Spanish
-catalog covers the C CLI/browser strings, but the GPUI client has no translated
-catalog yet, so exposing the setting would promise behavior it cannot deliver.
+download history.
 
-- Apply theme and system dark-mode detection; add locale only with real
-  translations.
+- Apply theme and system dark-mode detection.
 - Add schema-driven UI metadata if it has proven useful.
 - Add a config import/export flow separate from download history.
 

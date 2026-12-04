@@ -287,21 +287,6 @@ pub const FIELDS: &[FieldMeta] = &[
         choices: &["system", "light", "dark"],
     },
     FieldMeta {
-        key: "ui.locale",
-        ty: FieldType::String,
-        default: "en",
-        min: 0,
-        max: 0,
-        max_len: 7,
-        section: "General",
-        label: "Interface language",
-        apply: Apply::Restart,
-        restart_required: true,
-        secret: false,
-        computed: false,
-        choices: &["en", "es"],
-    },
-    FieldMeta {
         key: "proxy.mode",
         ty: FieldType::Integer,
         default: "0",
@@ -634,13 +619,6 @@ pub const UI_THEME: StringField = StringField {
     max_len: 7,
 };
 pub const UI_THEME_CHOICES: &[&str] = &["system", "light", "dark"];
-
-/// ui.locale
-pub const UI_LOCALE: StringField = StringField {
-    default: "en",
-    max_len: 7,
-};
-pub const UI_LOCALE_CHOICES: &[&str] = &["en", "es"];
 
 /// proxy.mode
 pub const PROXY_MODE: IntField = IntField {

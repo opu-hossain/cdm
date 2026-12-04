@@ -55,7 +55,7 @@ Implement in this dependency order:
 | `src/platform/tray.c:7-11`, `:190-280` use StatusNotifier/GLib D-Bus; `src/daemon/daemon.c:35-84` owns action requests. | OS tray adapter behind `src/platform/tray.h`; callbacks post atomic requests to daemon owner. | macOS menu-bar adapter behind same header; daemon/GUI process ownership must be settled. | Pause/resume/quit work without cross-thread queue mutations. |
 | `src/utils/notify.c:7-59` uses libnotify or a silent stub. | Add native toast adapter with app identity and permission/activation handling. | Add native user-notification adapter with authorization handling. | Complete/error notifications work and degrade quietly when denied. |
 | `src/native_host/browser_install.c:14-93`, `:174`; `src/native_host/main_host.c:19-20`, `:46-90` assume Linux manifest dirs, `/` and `select`. | Resolve per-browser Windows manifest registration and absolute `.exe` paths; set stdin/stdout binary mode; replace `select` polling. | Resolve per-browser macOS manifest dirs and app-bundle executable path; `select` may remain. | Chromium-family/Firefox host handshake and popup handoff pass with real browsers. |
-| `src/utils/config.c:95-118`, `src/utils/i18n.c:330-341`, `src/gui/theme.c:73-104` use Linux config/data/catalog paths and XDG portal. | `%APPDATA%`/local app data policy, bundle-relative locale, OS theme query. | `~/Library/Application Support` policy, bundle-relative locale, OS theme query. | Config and Spanish locale survive restart; theme auto follows desktop preference. |
+| `src/utils/config.c:95-118`, `src/gui/theme.c:73-104` use Linux config/data paths and XDG portal. | `%APPDATA%`/local app data policy, OS theme query. | `~/Library/Application Support` policy, OS theme query. | Config survives restart; theme auto follows desktop preference. |
 
 The Windows named-pipe design must supply its own security descriptor: the
 documented default pipe ACL can grant read access beyond the owner
@@ -151,7 +151,7 @@ AppImage, zip, MSI, and DMG channels.
 | Unit tests: thread, file, config, DB, IPC codec, curl, engine | Run all; use 127.0.0.1 fixtures | Run all; use 127.0.0.1 fixtures |
 | Integration: daemon singleton, CLI, GUI, native host | Test under a standard user with non-ASCII/space paths | Test under a standard user with a signed bundle path |
 | Media: HLS/DASH/site resume, ffmpeg, scanner quarantine | Test cancellation and process-tree cleanup | Test cancellation and launchd process ownership |
-| Desktop: autostart, tray, notification, locale/theme | Interactive session required | Interactive session required |
+| Desktop: autostart, tray, notification, theme | Interactive session required | Interactive session required |
 | Browser registration | Installed Chromium-family and Firefox; confirm absolute host path | Installed Chromium-family and Firefox; confirm bundle host path |
 | Update check | Same manifest/policy core; confirm the x64/arm64 asset and `unknown` install-source fallback | Confirm the universal/arm64 asset and `app-bundle` detection |
 | Update apply/rollback | Versioned directory + directory link; helper waits for daemon exit, swaps, relaunches; expect refusal for `msi`/`winget` | `.app` bundle swap retains the previous bundle; rollback relaunches; expect refusal for `pkg`/`brew` |

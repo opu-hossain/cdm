@@ -31,6 +31,10 @@ release workflow publishes that section as the GitHub release body.
 - Dependabot configuration for GitHub Actions and the `cdm-gui` Cargo workspace, a supported-versions table and response timelines in `SECURITY.md`, and the detailed process in `docs/security-response.md`.
 - A two-minor-line deprecation and compatibility policy (`docs/deprecation-policy.md`); `scripts/version.py` computes `min_supported`, and generated update manifests publish it automatically instead of pinning it to the release version.
 
+### Removed
+
+- The Spanish translation catalog, `[ui] locale` setting, and GUI language selector. cdm now ships a single English UI; existing `locale` keys in `config.toml` and older JSON exports are accepted but ignored.
+
 ### Security
 
 - Stable release tags must have a signature that `git verify-tag` accepts, and update manifests can carry a feed-wide `kill_switch` to pause a bad release without deleting assets.
