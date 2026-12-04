@@ -34,15 +34,15 @@
 //! `&mut self`. If a request fails mid-reply the stream is out of sync; call
 //! [`IpcClient::reconnect`] (or drop the client) before sending more commands.
 
-#![allow(dead_code)] // Wired up by the GPUI views in a later migration step.
+// The client mirrors the daemon's full command surface; not every request is
+// used by the desktop UI yet.
+#![allow(dead_code)]
+
+mod transport;
 
 use serde_json::{Map, Value};
-use std::env;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,9 +84,6 @@ pub const MAX_V2_STATUS_LEN: usize = 24;
 
 /// Capacity of `IpcProgressV2.error`, including the C-side NUL.
 pub const MAX_V2_ERROR_LEN: usize = 256;
-
-/// `sun_path` capacity on Linux; the socket path must be strictly shorter.
-const SUN_PATH_MAX: usize = 108;
 
 /// The daemon parses add options into an 8192-byte stack buffer.
 const MAX_OPTIONS_JSON: usize = 8192;
@@ -791,7 +788,7 @@ trait ByteSource {
     fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<()>;
 }
 
-impl ByteSource for UnixStream {
+impl ByteSource for transport::Stream {
     fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<()> {
         self.read_exact(buf).map_err(IpcError::Io)
     }
@@ -1108,45 +1105,15 @@ pub fn decode_category_records(count: u32, bytes: &[u8]) -> Result<Vec<CategoryR
 /// Resolve the daemon socket using the same precedence as `get_socket_path()`:
 /// `$XDG_RUNTIME_DIR/cdm.sock`, then `$HOME/.local/share/cdm/ipc.sock`, then
 /// `/tmp/cdm_<uid>.sock`. A path that does not fit `sockaddr_un::sun_path`
-/// falls through to the next candidate.
+/// falls through to the next candidate. The per-target details live in
+/// [`transport`] so the protocol and UI stay platform-neutral.
 pub fn socket_path() -> Result<PathBuf> {
-    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR") {
-        let runtime_dir = PathBuf::from(runtime_dir);
-        if runtime_dir.is_absolute() {
-            let candidate = runtime_dir.join("cdm.sock");
-            if path_fits_sun_path(&candidate) {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    if let Some(home) = env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        if home.is_absolute() {
-            let candidate = home.join(".local/share/cdm/ipc.sock");
-            if path_fits_sun_path(&candidate) {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    Ok(PathBuf::from(format!("/tmp/cdm_{}.sock", current_uid()?)))
-}
-
-fn path_fits_sun_path(path: &Path) -> bool {
-    path.as_os_str().as_bytes().len() < SUN_PATH_MAX
-}
-
-/// Linux-only UID lookup that avoids pulling in `libc`.
-fn current_uid() -> Result<u32> {
-    std::fs::metadata("/proc/self")
-        .map(|meta| meta.uid())
-        .map_err(|err| IpcError::Protocol(format!("cannot determine uid: {err}")))
+    transport::socket_path().map_err(IpcError::Io)
 }
 
 /// A connected, version-negotiated daemon connection.
 pub struct IpcClient {
-    stream: UnixStream,
+    stream: transport::Stream,
     version: u16,
     path: PathBuf,
     timeout: Duration,
@@ -1500,18 +1467,13 @@ impl IpcClient {
     }
 }
 
-fn open_stream(path: &PathBuf, timeout: Duration) -> Result<UnixStream> {
-    let stream = UnixStream::connect(path).map_err(IpcError::Io)?;
-    if !timeout.is_zero() {
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-    }
-    Ok(stream)
+fn open_stream(path: &Path, timeout: Duration) -> Result<transport::Stream> {
+    transport::connect(path, timeout).map_err(IpcError::Io)
 }
 
 /// Connect and exchange `MSG_HELLO`. On failure, reconnect once and assume
 /// protocol v1, matching `ipc_client_connect_compatible()`.
-fn open_and_negotiate(path: &PathBuf, timeout: Duration) -> Result<(UnixStream, u16)> {
+fn open_and_negotiate(path: &Path, timeout: Duration) -> Result<(transport::Stream, u16)> {
     let mut stream = open_stream(path, timeout)?;
     if stream.write_all(&encode_hello()).is_ok()
         && let Ok(version) = read_u16(&mut stream)
@@ -1528,11 +1490,15 @@ fn open_and_negotiate(path: &PathBuf, timeout: Duration) -> Result<(UnixStream, 
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+// IPC unit tests use Unix socket pairs. Gate them with the transport target so
+// a future Windows `cargo check --tests` does not need a fake endpoint; the
+// codecs themselves stay portable.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::Value;
     use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     use std::thread;
 
     fn push_row(
@@ -1957,7 +1923,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 1,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -1991,7 +1957,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 1,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2004,7 +1970,7 @@ mod tests {
     fn commands_gate_on_daemon_version() {
         let (client, _server) = UnixStream::pair().unwrap();
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 3,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2176,7 +2142,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 2,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2217,7 +2183,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 2,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2246,7 +2212,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 2,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2285,7 +2251,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 18,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2299,7 +2265,7 @@ mod tests {
     fn config_get_requires_protocol_v18() {
         let (client, _server) = UnixStream::pair().unwrap();
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 17,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2328,7 +2294,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 18,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2379,7 +2345,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 19,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2390,7 +2356,7 @@ mod tests {
 
         let (client, _server) = UnixStream::pair().unwrap();
         let mut old = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 18,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
@@ -2419,7 +2385,7 @@ mod tests {
         });
 
         let mut ipc = IpcClient {
-            stream: client,
+            stream: Box::new(client),
             version: 19,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),

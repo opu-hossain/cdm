@@ -31,41 +31,62 @@ static void print_version(void) {
 
 /**
  * Replace this process with the Rust/GPUI frontend.
- * Look at $CDM_GUI_BINARY, then next to the current executable, then $PATH.
- * Returns only when cdm-gui cannot be executed.
+ *
+ * Candidates are tried in order: $CDM_GUI_BINARY, a sibling of the current
+ * executable, then `cdm-gui` on $PATH. Each candidate must answer the same
+ * IPC protocol version as this binary, so a stale client from another install
+ * cannot run against the current daemon. An explicit $CDM_GUI_BINARY is
+ * authoritative: when it is set, no other location is tried.
+ *
+ * Returns only when no usable cdm-gui could be executed.
  */
 static void exec_rust_gui(void) {
+  char *const gui_argv[] = {(char *)"cdm-gui", NULL};
+  char candidate[1024] = {0};
+
+  const char *override = getenv("CDM_GUI_BINARY");
+  if (override && override[0] != '\0') {
+    if (spawn_query_ipc_protocol(override, 1500) == IPC_PROTOCOL_VERSION)
+      execv(override, gui_argv);
+    return;
+  }
+
   char exe_path[1024] = {0};
   get_self_exe_path(exe_path, sizeof(exe_path));
-
-  char candidate[1024] = {0};
-  const char *override = getenv("CDM_GUI_BINARY");
-  if (override && override[0] != '\0')
-    snprintf(candidate, sizeof(candidate), "%s", override);
-
-  if (candidate[0] == '\0' && exe_path[0] != '\0') {
+  if (exe_path[0] != '\0') {
     char *slash = strrchr(exe_path, '/');
     if (slash) {
       size_t dir_len = (size_t)(slash - exe_path) + 1;
       if (dir_len + strlen("cdm-gui") < sizeof(candidate)) {
         memcpy(candidate, exe_path, dir_len);
         strcpy(candidate + dir_len, "cdm-gui");
+        if (spawn_query_ipc_protocol(candidate, 1500) == IPC_PROTOCOL_VERSION)
+          execv(candidate, gui_argv);
       }
     }
   }
 
-  char *const gui_argv[] = {(char *)"cdm-gui", NULL};
-  if (candidate[0] != '\0')
+  if (spawn_find_in_path("cdm-gui", candidate, sizeof(candidate)) &&
+      spawn_query_ipc_protocol(candidate, 1500) == IPC_PROTOCOL_VERSION)
     execv(candidate, gui_argv);
-  execvp("cdm-gui", gui_argv);
 }
 
-/** Report that the desktop client is built/installed separately from `cdm`. */
+/** Report that a matching desktop client could not be found. */
 static int gui_unavailable(void) {
+  const char *override = getenv("CDM_GUI_BINARY");
+  if (override && override[0] != '\0') {
+    fprintf(stderr,
+            "cdm: $CDM_GUI_BINARY=%s does not speak IPC protocol v%d.\n",
+            override, IPC_PROTOCOL_VERSION);
+    return 1;
+  }
   fprintf(stderr,
-          "cdm: cdm-gui was not found. Build it with "
-          "`cmake -DDOWNLOADMGR_BUILD_RUST_GUI=ON`, or install cdm-gui "
-          "next to cdm or on PATH.\n");
+          "cdm: cdm-gui was not found or does not speak IPC protocol v%d.\n"
+          "     Looked next to cdm and on PATH. Build it with "
+          "`cmake -DDOWNLOADMGR_BUILD_RUST_GUI=ON`,\n"
+          "     install a matching cdm-gui next to cdm, or set "
+          "CDM_GUI_BINARY.\n",
+          IPC_PROTOCOL_VERSION);
   return 1;
 }
 

@@ -74,6 +74,9 @@ casting Windows `HANDLE` to POSIX `int`; provide a transport handle type or
 platform-specific transport module and keep message framing tests shared.
 Preserve HELLO/version negotiation, limits, malformed-frame rejection, event
 subscription, and browser offer expiry. `docs/ipc.md` is the wire reference.
+The Rust client already keeps this seam in `cdm-gui/src/ipc/transport.rs`
+(Unix `AF_UNIX` today, `Unsupported` elsewhere); see
+[`docs/ui/cross-platform.md`](ui/cross-platform.md) for the GUI module map.
 
 Windows: choose one same-user pipe name (containing the logged-on user SID or
 equivalent opaque identifier) and reject remote pipe clients; use an explicit

@@ -94,7 +94,15 @@ def main(cdm: str) -> None:
     with tempfile.TemporaryDirectory(prefix="cdm-update-cli-") as temporary:
         root = Path(temporary)
         state_home = root / "state"
-        env = dict(os.environ, HOME=temporary, XDG_STATE_HOME=str(state_home))
+        runtime_home = root / "runtime"
+        runtime_home.mkdir()
+        env = dict(
+            os.environ,
+            HOME=temporary,
+            XDG_RUNTIME_DIR=str(runtime_home),
+            XDG_STATE_HOME=str(state_home),
+            DOWNLOADMGR_ROOT=temporary,
+        )
         env.pop("XDG_CONFIG_HOME", None)
         env.pop("XDG_DATA_HOME", None)
         env.pop("XDG_CACHE_HOME", None)

@@ -182,6 +182,13 @@ impl DaemonClient {
         self.events.try_recv().ok()
     }
 
+    /// Protocol version negotiated on the command socket (`1` for pre-HELLO
+    /// daemons). Used as a version fallback when the daemon does not answer the
+    /// update-status message.
+    pub fn protocol_version(&self) -> u16 {
+        self.command.version()
+    }
+
     /// Fetch one page including sizes and category IDs.
     pub fn page(&mut self, offset: u32, limit: u32) -> ipc::Result<Page> {
         self.retry(|client| client.list_page_with_category(offset, limit))

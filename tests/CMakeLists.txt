@@ -150,6 +150,9 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_config_schema.py
                          ${CMAKE_SOURCE_DIR})
+        add_test(NAME test_ipc_protocol_sync
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_ipc_protocol_sync.py)
         add_test(NAME test_cli_export
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_export.py

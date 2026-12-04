@@ -58,6 +58,68 @@ static void ffmpeg_script(const char *path, const char *script) {
   close(fd);
 }
 
+Test(spawn, find_in_path_resolves_executables) {
+  char root[] = "/tmp/cdm-path-search-XXXXXX";
+  cr_assert_not_null(mkdtemp(root));
+  char tool[256], resolved[1024];
+  int n = snprintf(tool, sizeof(tool), "%s/cdm-test-tool", root);
+  cr_assert_gt(n, 0);
+  cr_assert_lt((size_t)n, sizeof(tool));
+  ffmpeg_script(tool, "#!/bin/sh\nexit 0\n");
+
+  char old_path[4096] = {0};
+  const char *path = getenv("PATH");
+  if (path) {
+    strncpy(old_path, path, sizeof(old_path) - 1);
+    old_path[sizeof(old_path) - 1] = '\0';
+  }
+  cr_assert_eq(setenv("PATH", root, 1), 0);
+  cr_assert(spawn_find_in_path("cdm-test-tool", resolved, sizeof(resolved)));
+  cr_assert_str_eq(resolved, tool);
+  cr_assert_not(
+      spawn_find_in_path("cdm-missing-tool", resolved, sizeof(resolved)));
+  /* A name with a slash is an explicit path, not a PATH lookup. */
+  cr_assert(spawn_find_in_path(tool, resolved, sizeof(resolved)));
+
+  if (old_path[0])
+    cr_assert_eq(setenv("PATH", old_path, 1), 0);
+  else
+    unsetenv("PATH");
+  unlink(tool);
+  rmdir(root);
+}
+
+Test(spawn, query_ipc_protocol_reads_version_and_times_out) {
+  char root[] = "/tmp/cdm-ipc-probe-XXXXXX";
+  cr_assert_not_null(mkdtemp(root));
+  char current[256], older[256], hanging[256];
+  int n = snprintf(current, sizeof(current), "%s/cdm-gui-current", root);
+  cr_assert_gt(n, 0);
+  cr_assert_lt((size_t)n, sizeof(current));
+  n = snprintf(older, sizeof(older), "%s/cdm-gui-older", root);
+  cr_assert_gt(n, 0);
+  cr_assert_lt((size_t)n, sizeof(older));
+  n = snprintf(hanging, sizeof(hanging), "%s/cdm-gui-hang", root);
+  cr_assert_gt(n, 0);
+  cr_assert_lt((size_t)n, sizeof(hanging));
+
+  ffmpeg_script(current, "#!/bin/sh\nprintf '19\\n'\n");
+  ffmpeg_script(older, "#!/bin/sh\nprintf '18\\n'\n");
+  ffmpeg_script(hanging, "#!/bin/sh\nexec /bin/sleep 5\n");
+
+  cr_assert_eq(spawn_query_ipc_protocol(current, 1000), 19);
+  cr_assert_eq(spawn_query_ipc_protocol(older, 1000), 18);
+  cr_assert_eq(
+      spawn_query_ipc_protocol("/definitely/missing/cdm-gui", 1000), -1);
+  cr_assert_eq(spawn_query_ipc_protocol(hanging, 200), -1);
+  cr_assert_eq(spawn_query_ipc_protocol("", 1000), -1);
+
+  unlink(current);
+  unlink(older);
+  unlink(hanging);
+  rmdir(root);
+}
+
 Test(spawn, ffmpeg_fixed_argv_cache_and_exit_status) {
   char root[] = "/tmp/cdm-ffmpeg-test-XXXXXX";
   cr_assert_not_null(mkdtemp(root));

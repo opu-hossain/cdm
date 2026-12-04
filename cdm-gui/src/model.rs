@@ -1,29 +1,30 @@
-//! UI state model ported from `src/gui/gui_model.c`, `src/gui/gui_model.h`,
-//! and the filter/dialog state in `src/gui/gui_nuklear.c`.
+//! UI state model for the desktop client.
 //!
 //! Everything here is plain data plus pure transitions: no sockets, no GPUI,
-//! and no Nuklear. The GPUI views read these values and send commands through
+//! and no window handles. The views read these values and send commands through
 //! the IPC client; they never mutate daemon state directly.
 //!
 //! # Fidelity notes
 //!
 //! * Rows are capped at [`MAX_ROWS`], queues at [`MAX_QUEUES`], and categories
-//!   at [`MAX_CATEGORIES`], matching the C fixed-size arrays.
-//! * [`Model::apply_snapshot`] reproduces the C merge: a row keeps the newer
-//!   v2 metrics/error from the previous snapshot when the ID still exists, and
-//!   keeps the newer progress only when the status is unchanged.
+//!   at [`MAX_CATEGORIES`], matching the daemon's list bounds.
+//! * [`Model::apply_snapshot`] keeps the newer v2 metrics/error from the
+//!   previous snapshot when the ID still exists, and keeps the newer progress
+//!   only when the status is unchanged.
 //! * The v1 status update clears v2 fields and sets `eta_seconds` to
-//!   [`UNKNOWN_ETA`], exactly like `gui_model_apply_status_update`.
+//!   [`UNKNOWN_ETA`].
 //! * The search matches the file name or destination path, case-insensitively,
-//!   and an empty query matches everything (`row_matches` in the C UI).
+//!   and an empty query matches everything.
 
-#![allow(dead_code)] // Wired up by the GPUI views in a later migration step.
+// Queue and category editing state is retained for a later surface; the
+// desktop client currently exposes only the Add download flow.
+#![allow(dead_code)]
 
 use std::fmt;
 
-/// `GUI_MODEL_MAX_ROWS`.
+/// Maximum downloads retained by the model.
 pub const MAX_ROWS: usize = 256;
-/// `GUI_MODEL_MAX_QUEUES`.
+/// Maximum queues retained by the model.
 pub const MAX_QUEUES: usize = 64;
 /// `IPC_CATEGORY_MAX`.
 pub const MAX_CATEGORIES: usize = 256;
@@ -231,10 +232,215 @@ impl Tab {
     }
 }
 
-/// Toolbar state: active tab, category (`None` = all), and search text.
+/// Additional exact-status refinement within the active sidebar tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Downloading,
+    Paused,
+    Queued,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl StatusFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Downloading,
+        Self::Paused,
+        Self::Queued,
+        Self::Completed,
+        Self::Failed,
+        Self::Canceled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Queued => "Queued",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Canceled => "Canceled",
+        }
+    }
+
+    fn matches(self, row: &DownloadRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Downloading => row.status == Status::Active,
+            Self::Paused => row.status == Status::Paused,
+            Self::Queued => row.status == Status::Queued,
+            Self::Completed => row.status == Status::Done,
+            Self::Failed => row.status == Status::Error,
+            Self::Canceled => row.status == Status::Canceled,
+        }
+    }
+}
+
+/// Extension-based file-type refinement, independent of daemon categories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FileTypeFilter {
+    #[default]
+    AllTypes,
+    Videos,
+    PackagesArchives,
+    Other,
+}
+
+impl FileTypeFilter {
+    pub const ALL: [Self; 4] = [
+        Self::AllTypes,
+        Self::Videos,
+        Self::PackagesArchives,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllTypes => "All types",
+            Self::Videos => "Videos",
+            Self::PackagesArchives => "Packages & Archives",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PackagesArchives => "Packages",
+            _ => self.label(),
+        }
+    }
+
+    fn matches(self, row: &DownloadRow) -> bool {
+        match self {
+            Self::AllTypes => true,
+            Self::Videos => file_class(row.filename()) == FileClass::Video,
+            Self::PackagesArchives => file_class(row.filename()) == FileClass::PackageArchive,
+            Self::Other => file_class(row.filename()) == FileClass::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileClass {
+    Video,
+    PackageArchive,
+    Other,
+}
+
+fn file_class(filename: &str) -> FileClass {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "mpg" | "mpeg" | "wmv" | "flv" | "3gp"
+        | "ts" | "m2ts" => FileClass::Video,
+        "apk" | "zip" | "tar" | "iso" | "img" | "7z" | "rar" | "gz" | "tgz" | "bz2" | "xz"
+        | "zst" | "exe" | "msi" | "appimage" | "deb" | "rpm" | "dmg" | "pkg" => {
+            FileClass::PackageArchive
+        }
+        _ => FileClass::Other,
+    }
+}
+
+/// Ordering applied after every active filter has selected the visible rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DownloadSort {
+    #[default]
+    Default,
+    NameAscending,
+    NameDescending,
+    SizeDescending,
+    SizeAscending,
+    Status,
+}
+
+impl DownloadSort {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::NameAscending,
+        Self::NameDescending,
+        Self::SizeDescending,
+        Self::SizeAscending,
+        Self::Status,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Newest first (default)",
+            Self::NameAscending => "Name (A → Z)",
+            Self::NameDescending => "Name (Z → A)",
+            Self::SizeDescending => "Size (Largest first)",
+            Self::SizeAscending => "Size (Smallest first)",
+            Self::Status => "Status",
+        }
+    }
+
+    pub fn button_label(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::NameAscending => Some("Name A–Z"),
+            Self::NameDescending => Some("Name Z–A"),
+            Self::SizeDescending => Some("Size ↓"),
+            Self::SizeAscending => Some("Size ↑"),
+            Self::Status => Some("Status"),
+        }
+    }
+
+    fn sort(self, rows: &mut Vec<&DownloadRow>) {
+        use std::cmp::Reverse;
+
+        match self {
+            Self::Default => {}
+            Self::NameAscending => {
+                rows.sort_by_cached_key(|row| (row.filename().to_lowercase(), row.id));
+            }
+            Self::NameDescending => {
+                rows.sort_by_cached_key(|row| (Reverse(row.filename().to_lowercase()), row.id));
+            }
+            Self::SizeDescending => {
+                rows.sort_by_key(|row| (Reverse(row.total_bytes), row.id));
+            }
+            Self::SizeAscending => {
+                rows.sort_by_key(|row| (row.total_bytes, row.id));
+            }
+            Self::Status => {
+                rows.sort_by_cached_key(|row| {
+                    (
+                        status_rank(&row.status),
+                        row.filename().to_lowercase(),
+                        row.id,
+                    )
+                });
+            }
+        }
+    }
+}
+
+fn status_rank(status: &Status) -> u8 {
+    match status {
+        Status::Active => 0,
+        Status::Queued => 1,
+        Status::Paused => 2,
+        Status::Done => 3,
+        Status::Error => 4,
+        Status::Canceled => 5,
+        Status::Unknown(_) => 6,
+    }
+}
+
+/// Collection constraints: sidebar tab, optional refinements, daemon category,
+/// and search text. Sorting is owned by [`Model`] and applied afterwards.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilterState {
     tab: Tab,
+    status: StatusFilter,
+    file_type: FileTypeFilter,
     category: Option<u32>,
     search: String,
 }
@@ -250,6 +456,32 @@ impl FilterState {
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+    }
+
+    pub fn status(&self) -> StatusFilter {
+        self.status
+    }
+
+    pub fn set_status(&mut self, status: StatusFilter) {
+        self.status = status;
+    }
+
+    pub fn file_type(&self) -> FileTypeFilter {
+        self.file_type
+    }
+
+    pub fn set_file_type(&mut self, file_type: FileTypeFilter) {
+        self.file_type = file_type;
+    }
+
+    pub fn has_refinements(&self) -> bool {
+        self.status != StatusFilter::All || self.file_type != FileTypeFilter::AllTypes
+    }
+
+    /// Reset only the section-menu refinements, preserving sidebar and search.
+    pub fn reset_refinements(&mut self) {
+        self.status = StatusFilter::All;
+        self.file_type = FileTypeFilter::AllTypes;
     }
 
     /// `None` means all categories. Category `0` is the C sentinel for "all",
@@ -276,7 +508,7 @@ impl FilterState {
     }
 
     pub fn matches(&self, row: &DownloadRow) -> bool {
-        if !self.tab.matches(row) {
+        if !self.tab.matches(row) || !self.status.matches(row) || !self.file_type.matches(row) {
             return false;
         }
         if let Some(category) = self.category
@@ -965,6 +1197,7 @@ pub struct Model {
     queues: Vec<Queue>,
     categories: Vec<Category>,
     pub filter: FilterState,
+    sort: DownloadSort,
     pub dialogs: DialogState,
     selected_id: Option<u32>,
 }
@@ -1018,14 +1251,31 @@ impl Model {
         self.categories.iter().find(|category| category.id == id)
     }
 
+    pub fn sort(&self) -> DownloadSort {
+        self.sort
+    }
+
+    pub fn set_sort(&mut self, sort: DownloadSort) {
+        self.sort = sort;
+    }
+
     pub fn visible_rows(&self) -> Vec<&DownloadRow> {
-        self.filter.visible(&self.rows)
+        let mut rows = self.filter.visible(&self.rows);
+        self.sort.sort(&mut rows);
+        rows
     }
 
     pub fn visible_count(&self) -> usize {
         self.rows
             .iter()
             .filter(|row| self.filter.matches(row))
+            .count()
+    }
+
+    pub fn visible_active_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.status == Status::Active && self.filter.matches(row))
             .count()
     }
 
@@ -1380,6 +1630,20 @@ impl AppModel {
         self.downloads.visible_count()
     }
 
+    pub fn visible_active_count(&self) -> usize {
+        self.downloads.visible_active_count()
+    }
+
+    /// Number of rows currently transferring. Paused, queued, and finished
+    /// rows are deliberately excluded so the status bar reports real activity.
+    pub fn active_count(&self) -> usize {
+        self.downloads
+            .rows()
+            .iter()
+            .filter(|row| row.status == Status::Active)
+            .count()
+    }
+
     pub fn selected_row(&self) -> Option<&DownloadRow> {
         self.downloads
             .selected_id()
@@ -1624,8 +1888,75 @@ mod tests {
         filter.set_tab(Tab::Downloading);
         filter.set_category(Some(7));
         filter.set_search("report");
+        filter.set_status(StatusFilter::Downloading);
+        filter.set_file_type(FileTypeFilter::Other);
+        assert!(filter.has_refinements());
         let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
         assert_eq!(ids, vec![1]);
+
+        filter.set_file_type(FileTypeFilter::Videos);
+        assert!(filter.visible(&rows).is_empty());
+        filter.reset_refinements();
+        assert!(!filter.has_refinements());
+        assert_eq!(filter.tab(), Tab::Downloading);
+        assert_eq!(filter.search(), "report");
+        let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn status_refinements_match_each_exact_status() {
+        let rows = vec![
+            row(1, Status::Active, "active"),
+            row(2, Status::Paused, "paused"),
+            row(3, Status::Queued, "queued"),
+            row(4, Status::Done, "done"),
+            row(5, Status::Error, "error"),
+            row(6, Status::Canceled, "canceled"),
+        ];
+        let mut filter = FilterState::new();
+        for (status, expected_id) in [
+            (StatusFilter::Downloading, 1),
+            (StatusFilter::Paused, 2),
+            (StatusFilter::Queued, 3),
+            (StatusFilter::Completed, 4),
+            (StatusFilter::Failed, 5),
+            (StatusFilter::Canceled, 6),
+        ] {
+            filter.set_status(status);
+            let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+            assert_eq!(ids, vec![expected_id], "{}", status.label());
+        }
+        filter.set_status(StatusFilter::All);
+        assert_eq!(filter.visible(&rows).len(), rows.len());
+    }
+
+    #[test]
+    fn file_type_refinements_cover_videos_packages_and_other() {
+        let rows = vec![
+            row(1, Status::Done, "movie.MP4"),
+            row(2, Status::Done, "clip.webm"),
+            row(3, Status::Done, "installer.apk"),
+            row(4, Status::Done, "archive.zip"),
+            row(5, Status::Done, "image.iso"),
+            row(6, Status::Done, "installer.AppImage"),
+            row(7, Status::Done, "backup.tar"),
+            row(8, Status::Done, "music.mp3"),
+            row(9, Status::Done, "document.pdf"),
+            row(10, Status::Done, "README"),
+        ];
+        let mut filter = FilterState::new();
+        for (file_type, expected) in [
+            (FileTypeFilter::Videos, vec![1, 2]),
+            (FileTypeFilter::PackagesArchives, vec![3, 4, 5, 6, 7]),
+            (FileTypeFilter::Other, vec![8, 9, 10]),
+        ] {
+            filter.set_file_type(file_type);
+            let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+            assert_eq!(ids, expected, "{}", file_type.label());
+        }
+        filter.set_file_type(FileTypeFilter::AllTypes);
+        assert_eq!(filter.visible(&rows).len(), rows.len());
     }
 
     #[test]
@@ -1636,6 +1967,79 @@ mod tests {
         assert_eq!(filter.search().chars().count(), MAX_SEARCH_CHARS);
         filter.clear_search();
         assert!(filter.search().is_empty());
+    }
+
+    // -- Sorting ------------------------------------------------------------
+
+    fn sorting_rows() -> Vec<DownloadRow> {
+        let mut rows = vec![
+            row(1, Status::Active, "beta.mp4"),
+            row(2, Status::Done, "Alpha.zip"),
+            row(3, Status::Paused, "alpha.mkv"),
+            row(4, Status::Queued, "Gamma.pdf"),
+        ];
+        for (row, size) in rows.iter_mut().zip([100, 300, 200, 0]) {
+            row.total_bytes = size;
+        }
+        rows
+    }
+
+    fn visible_ids(model: &Model) -> Vec<u32> {
+        model.visible_rows().iter().map(|row| row.id).collect()
+    }
+
+    #[test]
+    fn default_name_and_size_sorts_are_deterministic() {
+        let mut model = Model::new();
+        model.set_rows(sorting_rows());
+        assert_eq!(visible_ids(&model), vec![1, 2, 3, 4]);
+
+        for (sort, expected) in [
+            (DownloadSort::NameAscending, vec![3, 2, 1, 4]),
+            (DownloadSort::NameDescending, vec![4, 1, 2, 3]),
+            (DownloadSort::SizeDescending, vec![2, 3, 1, 4]),
+            (DownloadSort::SizeAscending, vec![4, 1, 3, 2]),
+        ] {
+            model.set_sort(sort);
+            assert_eq!(visible_ids(&model), expected, "{}", sort.label());
+        }
+
+        model.set_sort(DownloadSort::Default);
+        assert_eq!(visible_ids(&model), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn status_sort_groups_rows_in_workflow_order() {
+        let mut model = Model::new();
+        model.set_rows(vec![
+            row(1, Status::Unknown("VERIFYING".to_string()), "unknown"),
+            row(2, Status::Canceled, "canceled"),
+            row(3, Status::Error, "failed"),
+            row(4, Status::Done, "done"),
+            row(5, Status::Paused, "paused"),
+            row(6, Status::Queued, "queued"),
+            row(7, Status::Active, "beta"),
+            row(8, Status::Active, "alpha"),
+        ]);
+        model.set_sort(DownloadSort::Status);
+        assert_eq!(visible_ids(&model), vec![8, 7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn filtering_precedes_sorting_and_drives_visible_counts() {
+        let mut model = Model::new();
+        model.set_rows(sorting_rows());
+        model.filter.set_file_type(FileTypeFilter::Videos);
+        model.set_sort(DownloadSort::NameAscending);
+
+        assert_eq!(visible_ids(&model), vec![3, 1]);
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.visible_active_count(), 1);
+
+        model.filter.set_status(StatusFilter::Paused);
+        assert_eq!(visible_ids(&model), vec![3]);
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.visible_active_count(), 0);
     }
 
     // -- Snapshot merge -----------------------------------------------------
@@ -1984,6 +2388,16 @@ mod tests {
         assert_eq!(active.speed_bps, 3_400_000);
         assert_eq!(active.eta_seconds, 9);
         assert_eq!(app.downloads.row(5).unwrap().error, "connection reset");
+    }
+
+    #[test]
+    fn active_count_counts_only_transferring_rows() {
+        let mut app = AppModel::mock();
+        assert_eq!(app.active_count(), 1);
+        app.downloads.apply_optimistic(3, Status::Active);
+        assert_eq!(app.active_count(), 2);
+        app.downloads.apply_optimistic(2, Status::Paused);
+        assert_eq!(app.active_count(), 1);
     }
 
     #[test]

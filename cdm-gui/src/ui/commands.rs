@@ -1,0 +1,428 @@
+//! One command policy for the toolbar, row menu, and keyboard bindings.
+//!
+//! Every row command's label, icon, enabled state, and destructive treatment
+//! is derived here from the row model. The toolbar buttons, both row menu
+//! entry points, and the list key bindings dispatch through the same policy,
+//! so a command cannot be enabled in one surface and disabled in another.
+
+use crate::ipc::AddOptions;
+use crate::model::{DownloadRow, Status};
+use gpui_kit::assets::IconName;
+use gpui_kit::{Context, Window};
+
+use super::RootView;
+use super::root::command_applies;
+
+/// Index of the first row-mutation command in [`row_commands`]. The menu keeps
+/// the C UI's grouping: inspection commands come first, then a separator
+/// before cancel/remove/delete.
+const MENU_SEPARATOR_INDEX: usize = 5;
+
+/// Actions offered by the row command policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowCommand {
+    Open,
+    Pause,
+    Resume,
+    Redownload,
+    OpenFolder,
+    CopyUrl,
+    Details,
+    RefreshUrl,
+    Cancel,
+    Remove,
+    DeleteFile,
+}
+
+/// One command as it should appear on every surface for a given row.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowCommandSpec {
+    pub command: RowCommand,
+    pub label: &'static str,
+    pub icon: IconName,
+    pub enabled: bool,
+    pub danger: bool,
+    /// The menu draws a separator before this item.
+    pub separator_before: bool,
+}
+
+/// Build the row's commands in display order. Kept pure so the enable rules
+/// can be asserted without a window.
+pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
+    let done = row.status.is_done();
+    let paused = row.status == Status::Paused;
+    let active = row.status == Status::Active;
+    let removable = !active;
+
+    let mut items = Vec::with_capacity(8);
+    if done {
+        items.push(command(
+            RowCommand::Open,
+            "Open",
+            IconName::ExternalLink,
+            true,
+        ));
+    } else if row.can_pause() {
+        items.push(command(RowCommand::Pause, "Pause", IconName::Pause, true));
+    } else if paused {
+        items.push(command(RowCommand::Resume, "Resume", IconName::Play, true));
+    } else {
+        items.push(command(
+            RowCommand::Redownload,
+            "Re-download",
+            IconName::RotateCcw,
+            true,
+        ));
+    }
+    items.push(command(
+        RowCommand::OpenFolder,
+        "Open folder",
+        IconName::FolderOpen,
+        true,
+    ));
+    if done {
+        items.push(command(
+            RowCommand::Redownload,
+            "Re-download",
+            IconName::RotateCcw,
+            true,
+        ));
+    } else {
+        items.push(command(
+            RowCommand::CopyUrl,
+            "Copy URL",
+            IconName::Copy,
+            true,
+        ));
+    }
+    items.push(command(
+        RowCommand::Details,
+        "Show details",
+        IconName::Info,
+        true,
+    ));
+    items.push(command(
+        RowCommand::RefreshUrl,
+        "Refresh URL",
+        IconName::RefreshCw,
+        !active,
+    ));
+    if row.can_pause() || paused {
+        items.push(command(
+            RowCommand::Cancel,
+            "Cancel",
+            IconName::CircleX,
+            true,
+        ));
+    }
+    items.push(command(
+        RowCommand::Remove,
+        "Remove from list",
+        IconName::ListX,
+        removable,
+    ));
+    items.push(RowCommandSpec {
+        danger: true,
+        ..command(
+            RowCommand::DeleteFile,
+            "Delete file",
+            IconName::Trash,
+            removable,
+        )
+    });
+    if let Some(item) = items.get_mut(MENU_SEPARATOR_INDEX) {
+        item.separator_before = true;
+    }
+    items
+}
+
+/// The spec for one command, if the row status offers it at all.
+pub(super) fn command_spec(row: &DownloadRow, command: RowCommand) -> Option<RowCommandSpec> {
+    row_commands(row)
+        .into_iter()
+        .find(|spec| spec.command == command)
+}
+
+/// Whether `command` is offered and enabled for `row`. The toolbar and the
+/// keyboard bindings use this instead of duplicating status rules.
+pub(super) fn command_enabled(row: Option<&DownloadRow>, command: RowCommand) -> bool {
+    row.and_then(|row| command_spec(row, command))
+        .is_some_and(|spec| spec.enabled)
+}
+
+fn command(
+    command: RowCommand,
+    label: &'static str,
+    icon: IconName,
+    enabled: bool,
+) -> RowCommandSpec {
+    RowCommandSpec {
+        command,
+        label,
+        icon,
+        enabled,
+        danger: false,
+        separator_before: false,
+    }
+}
+
+impl RootView {
+    /// Run one command for `row_id`. Shared by the toolbar, the `...` menu,
+    /// the right-click menu, and the list keyboard bindings; commands the
+    /// policy disables are ignored even if a caller reaches this directly.
+    pub(super) fn run_row_command(
+        &mut self,
+        row_id: u32,
+        command: RowCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.details = None;
+        let Some(row) = self.model.downloads.row(row_id).cloned() else {
+            cx.notify();
+            return;
+        };
+        let Some(spec) = command_spec(&row, command) else {
+            cx.notify();
+            return;
+        };
+        if !spec.enabled {
+            cx.notify();
+            return;
+        }
+        match command {
+            RowCommand::Open => open_path(&row.dest_path, false),
+            RowCommand::OpenFolder => open_path(&row.dest_path, true),
+            RowCommand::CopyUrl => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(row.url.clone()))
+            }
+            RowCommand::Pause => self.pause_download(row_id),
+            RowCommand::Resume => self.resume_download(row_id),
+            RowCommand::Cancel => self.cancel_download(row_id),
+            RowCommand::Redownload => self.redownload(&row),
+            RowCommand::RefreshUrl => {
+                let applied = command_applies(
+                    self.daemon
+                        .as_mut()
+                        .map(|daemon| daemon.refresh_url(row_id)),
+                );
+                if applied {
+                    self.model.downloads.sync_selection();
+                }
+            }
+            RowCommand::Details => {
+                self.show_details(row_id, window, cx);
+            }
+            RowCommand::Remove => {
+                let removed = command_applies(
+                    self.daemon
+                        .as_mut()
+                        .map(|daemon| daemon.remove(row_id, false)),
+                );
+                if removed {
+                    self.model.downloads.remove_row(row_id);
+                    self.model.downloads.sync_selection();
+                }
+            }
+            RowCommand::DeleteFile => {
+                self.open_delete_confirm(row_id, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Queue the row's URL again with the same destination path.
+    fn redownload(&mut self, row: &DownloadRow) {
+        let url = row.url.clone();
+        let dest_path = row.dest_path.clone();
+        let outcome = self
+            .daemon
+            .as_mut()
+            .map(|daemon| daemon.add_download(&url, &dest_path, &AddOptions::default(), false));
+        match outcome {
+            Some(Ok(outcome)) if outcome.result.is_ok() && outcome.id != 0 => {
+                self.model
+                    .downloads
+                    .add_local_row(outcome.id, url, dest_path);
+            }
+            None if !self.live => {
+                let id = self.next_local_id();
+                self.model.downloads.add_local_row(id, url, dest_path);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Launch the desktop opener on `path`, or on its parent when `folder`.
+pub(super) fn open_path(path: &str, folder: bool) {
+    let target = if folder {
+        match parent_dir(path) {
+            Some(parent) => parent,
+            None => return,
+        }
+    } else {
+        path
+    };
+    if target.is_empty() {
+        return;
+    }
+    crate::platform::open_path(target);
+}
+
+/// Destination folder of an absolute path. Relative paths have no folder to
+/// open, matching the C UI's rejection of a missing separator.
+fn parent_dir(path: &str) -> Option<&str> {
+    match path.rsplit_once('/') {
+        Some(("", _)) => Some("/"),
+        Some((parent, _)) if !parent.is_empty() => Some(parent),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Dialog;
+    use gpui_kit::test::TestWindowExt as _;
+
+    fn row(status: Status) -> DownloadRow {
+        DownloadRow::new(7, 0, "https://example.com/a.zip", "/tmp/a.zip", status, 0.0)
+    }
+
+    fn labels(items: &[RowCommandSpec]) -> Vec<&'static str> {
+        items.iter().map(|item| item.label).collect()
+    }
+
+    #[test]
+    fn done_rows_offer_open_and_redownload() {
+        let items = row_commands(&row(Status::Done));
+        assert_eq!(
+            labels(&items),
+            [
+                "Open",
+                "Open folder",
+                "Re-download",
+                "Show details",
+                "Refresh URL",
+                "Remove from list",
+                "Delete file",
+            ]
+        );
+        assert!(items[5].separator_before);
+    }
+
+    #[test]
+    fn active_rows_pause_and_cannot_be_removed() {
+        let items = row_commands(&row(Status::Active));
+        assert_eq!(items[0].label, "Pause");
+        assert_eq!(items[1].label, "Open folder");
+        assert_eq!(items[2].label, "Copy URL");
+        assert!(!items[4].enabled, "refresh URL is disabled while active");
+        assert_eq!(items[5].label, "Cancel");
+        assert!(items[5].separator_before);
+        assert!(!items[6].enabled, "remove is disabled while active");
+        assert!(!items[7].enabled, "delete is disabled while active");
+        assert!(items[7].danger, "delete file is destructive");
+    }
+
+    #[test]
+    fn paused_rows_resume_and_cancel() {
+        let items = row_commands(&row(Status::Paused));
+        assert_eq!(items[0].label, "Resume");
+        assert_eq!(items[5].label, "Cancel");
+        assert!(items[6].enabled);
+        assert!(items[7].enabled);
+    }
+
+    #[test]
+    fn error_rows_can_redownload() {
+        let items = row_commands(&row(Status::Error));
+        assert_eq!(items[0].label, "Re-download");
+        assert_eq!(items[2].label, "Copy URL");
+        assert!(!items.iter().any(|item| item.label == "Cancel"));
+    }
+
+    #[test]
+    fn policy_reports_shared_enable_rules() {
+        let active = row(Status::Active);
+        let paused = row(Status::Paused);
+        let done = row(Status::Done);
+
+        assert!(command_enabled(Some(&active), RowCommand::Pause));
+        assert!(!command_enabled(Some(&active), RowCommand::Resume));
+        assert!(command_enabled(Some(&active), RowCommand::Cancel));
+        assert!(!command_enabled(Some(&active), RowCommand::DeleteFile));
+
+        assert!(!command_enabled(Some(&paused), RowCommand::Pause));
+        assert!(command_enabled(Some(&paused), RowCommand::Resume));
+        assert!(command_enabled(Some(&paused), RowCommand::Cancel));
+
+        assert!(!command_enabled(Some(&done), RowCommand::Pause));
+        assert!(command_enabled(Some(&done), RowCommand::DeleteFile));
+        assert!(!command_enabled(None, RowCommand::Pause));
+    }
+
+    #[test]
+    fn open_folder_uses_the_parent_directory() {
+        assert_eq!(parent_dir("/tmp/a.zip"), Some("/tmp"));
+        assert_eq!(parent_dir("/a.zip"), Some("/"));
+        assert_eq!(parent_dir("a.zip"), None);
+    }
+
+    #[gpui_kit::test]
+    fn list_keys_toggle_pause_through_the_policy(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let row = cx.debug_bounds("download-2").expect("row is rendered");
+        cx.simulate_click(row.center(), gpui_kit::Modifiers::none());
+        cx.update(|window, cx| window.press("space", cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .model
+                .downloads
+                .row(2)
+                .unwrap()
+                .status
+                .clone()),
+            Status::Paused
+        );
+
+        cx.update(|window, cx| window.press("space", cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .model
+                .downloads
+                .row(2)
+                .unwrap()
+                .status
+                .clone()),
+            Status::Active
+        );
+    }
+
+    #[gpui_kit::test]
+    fn delete_key_follows_the_policy(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        let (view, cx) = crate::ui::add_root_window(cx);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // Active rows cannot delete their file: the key is a no-op.
+        let row = cx.debug_bounds("download-2").expect("row is rendered");
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.update(|window, cx| window.press("delete", cx));
+        assert!(!view.read_with(cx, |view, _| {
+            view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
+        }));
+
+        // Completed rows can.
+        let row = cx.debug_bounds("download-1").expect("row is rendered");
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.update(|window, cx| window.press("delete", cx));
+        assert!(view.read_with(cx, |view, _| {
+            view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
+        }));
+    }
+}

@@ -1,15 +1,21 @@
 //! Dismissible update banner.
 //!
-//! The banner is a passive notification. All update state and network policy
-//! live in the daemon; clicking "Check again" sends `MSG_UPDATE_CHECK_V1`.
+//! The banner is a passive notification built from the `Alert` primitive. All
+//! update state and network policy live in the daemon; clicking "Check again"
+//! sends `MSG_UPDATE_CHECK_V1`, and Settings → Updates remains the permanent
+//! place to review the full status.
 
-use std::process::{Command, Stdio};
-
-use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    alert::Alert,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+};
+use gpui_kit::{Context, Div, IntoElement, Stateful, div, prelude::*};
 
 use crate::model::AppModel;
 
-use super::{RootView, color, colors};
+use super::RootView;
 
 /// Render the banner when a newer release is available and not dismissed.
 pub(super) fn update_banner(
@@ -21,111 +27,73 @@ pub(super) fn update_banner(
     if !status.banner_visible() || dismissed == Some(status.latest_version.as_str()) {
         return None;
     }
-    let palette = colors();
-    let guidance = status.guidance();
+    let border = cx.theme().border;
+    let notes = status.notes_url.clone();
+
     Some(
         div()
             .id("update-banner")
             .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(18.))
-            .py(px(9.))
+            .items_start()
+            .gap_2()
+            .px_4()
+            .py_2()
             .flex_shrink_0()
-            .bg(color(palette.surface2))
             .border_b_1()
-            .border_color(color(palette.border))
+            .border_color(border)
             .debug_selector(|| "update-banner".to_string())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(status.banner_text()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(color(palette.muted))
-                            .child(guidance),
-                    ),
-            )
-            .child(banner_button("update-banner-notes", "Release notes", cx, {
-                let notes = status.notes_url.clone();
-                move |_, _| open_url(&notes)
-            }))
-            .child(banner_button(
-                "update-banner-check",
-                "Check again",
-                cx,
-                |this, cx| this.check_for_updates(true, cx),
+            .child(div().flex_1().min_w_0().child(
+                Alert::info("update-banner-alert", status.guidance()).title(status.banner_text()),
             ))
-            .child(banner_button(
-                "update-banner-dismiss",
-                "Dismiss",
-                cx,
-                |this, cx| this.dismiss_update_banner(cx),
-            )),
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(banner_action(
+                        "update-banner-notes",
+                        Button::new("update-banner-notes")
+                            .small()
+                            .outline()
+                            .label("Release notes")
+                            .on_click(move |_, _, _| crate::platform::open_url(&notes)),
+                    ))
+                    .child(banner_action(
+                        "update-banner-check",
+                        Button::new("update-banner-check")
+                            .small()
+                            .outline()
+                            .label("Check again")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.check_for_updates(true, window, cx);
+                            })),
+                    ))
+                    .child(banner_action(
+                        "update-banner-dismiss",
+                        Button::new("update-banner-dismiss")
+                            .small()
+                            .ghost()
+                            .label("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_update_banner(cx))),
+                    )),
+            ),
     )
 }
 
-fn banner_button(
-    id: &'static str,
-    label: &'static str,
-    cx: &mut Context<RootView>,
-    action: impl Fn(&mut RootView, &mut Context<RootView>) + 'static,
-) -> Stateful<Div> {
-    let palette = colors();
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(12.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .bg(color(palette.surface))
-        .text_color(color(palette.text))
-        .text_size(px(12.))
-        .cursor_pointer()
-        .hover(|style| style.bg(color(palette.border)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                action(this, cx);
-                cx.stop_propagation();
-            }),
-        )
-        .debug_selector(move || id.to_string())
-        .child(label)
-}
-
-/// Open a release-notes URL with the desktop opener.
-fn open_url(url: &str) {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return;
-    }
-    let _ = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+/// Wrap a banner button so its existing `update-banner-*` debug selector
+/// points at the same hit target the tests click.
+fn banner_action(id: &'static str, button: Button) -> impl IntoElement {
+    div().debug_selector(move || id.to_string()).child(button)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::UpdateStatus;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Modifiers, TestAppContext};
 
-    fn draw(cx: &mut gpui::VisualTestContext) {
+    fn draw(cx: &mut gpui_kit::VisualTestContext) {
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
@@ -142,10 +110,13 @@ mod tests {
         });
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn banner_shows_for_an_available_release_and_dismisses(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        view.update(cx, |view, _| show_available(view));
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update(cx, |view, cx| {
+            show_available(view);
+            cx.notify();
+        });
         draw(cx);
         assert!(
             cx.debug_bounds("update-banner").is_some(),
@@ -167,9 +138,9 @@ mod tests {
         );
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn banner_hides_when_the_build_is_up_to_date(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update(cx, |view, _| {
             view.model.update = Some(UpdateStatus {
                 ok: true,
@@ -182,5 +153,58 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("update-banner").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn banner_actions_stay_reachable_at_the_minimum_width(cx: &mut TestAppContext) {
+        use crate::ui::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
+        use gpui_kit::{px, size};
+
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update(cx, |view, cx| {
+            show_available(view);
+            cx.notify();
+        });
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let banner = cx
+            .debug_bounds("update-banner")
+            .expect("the banner is rendered");
+        assert!(banner.size.width <= viewport.width + px(1.));
+        for selector in [
+            "update-banner-notes",
+            "update-banner-check",
+            "update-banner-dismiss",
+        ] {
+            let action = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is rendered"));
+            assert!(
+                action.origin.x + action.size.width <= viewport.width + px(1.),
+                "{selector} must stay reachable at the minimum window width"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn check_again_reports_a_disconnected_daemon(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update(cx, |view, cx| {
+            show_available(view);
+            cx.notify();
+        });
+        draw(cx);
+
+        let check = cx
+            .debug_bounds("update-banner-check")
+            .expect("check button is rendered");
+        cx.simulate_click(check.center(), Modifiers::none());
+        draw(cx);
+
+        let notices = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(notices, 1, "the check result should be a notification");
     }
 }

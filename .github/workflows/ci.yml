@@ -93,6 +93,14 @@ jobs:
         working-directory: cdm-gui
         run: cargo fmt --check
 
+      - name: Check UI platform isolation
+        working-directory: cdm-gui
+        run: |
+          if grep -RInE 'cfg\((target_os|unix|windows)' src/ui src/model.rs; then
+            echo "::error::platform cfg found in UI/model; use src/platform.rs or the IPC transport seam"
+            exit 1
+          fi
+
       - name: Lint
         working-directory: cdm-gui
         run: cargo clippy --all-targets --locked
@@ -100,6 +108,43 @@ jobs:
       - name: Test
         working-directory: cdm-gui
         run: cargo test --locked
+
+      - name: Build GUI binary
+        working-directory: cdm-gui
+        run: cargo build --locked
+
+      - name: GUI smoke (X11)
+        working-directory: cdm-gui
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb
+          set +e
+          xvfb-run -a timeout 10s ./target/debug/cdm-gui
+          status=$?
+          set -e
+          # 124 is timeout: the process stayed up until the deadline.
+          test "$status" -eq 124
+
+      - name: GUI smoke (Wayland)
+        working-directory: cdm-gui
+        run: |
+          sudo apt-get install -y --no-install-recommends weston
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless-backend.so --renderer=pixman \
+            --socket=cdm-ci --width=1280 --height=800 \
+            --log=/tmp/weston.log &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/cdm-ci" ] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/cdm-ci"
+          set +e
+          env -u DISPLAY WAYLAND_DISPLAY=cdm-ci timeout 10s ./target/debug/cdm-gui
+          status=$?
+          set -e
+          test "$status" -eq 124
 
   fedora-rpm:
     name: Fedora 44 (RPM dry run)

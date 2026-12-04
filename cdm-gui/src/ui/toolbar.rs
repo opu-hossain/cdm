@@ -1,416 +1,560 @@
-use crate::model::{AppModel, MAX_SEARCH_CHARS, Status, Tab};
-use crate::theme::ThemePalette;
-use gpui::{
-    Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Stateful, Window, div,
-    prelude::*, px,
+use crate::model::{AppModel, DownloadSort, FileTypeFilter, StatusFilter, Tab};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputState},
+    label::Label,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+};
+use gpui_kit::{
+    Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement, Role,
+    Stateful, Styled, TestSupportExt as _, WeakEntity, Window, div, prelude::*,
 };
 
-use super::RootView;
-use super::color;
-use super::colors;
-use super::dialogs::text_content;
-use super::editing::{EditResult, EditState, TextTarget};
+use super::commands::{RowCommand, command_enabled};
+use super::{RootView, actions};
 
-/// Brand, status tabs, search field, and connection indicator.
+/// Search and download actions. This bar belongs to the main content pane;
+/// settings and the theme preference remain in the sidebar's Settings view.
 pub(super) fn topbar(
     model: &AppModel,
-    search_focus: &FocusHandle,
-    edit: &EditState,
-    window: &Window,
-    cx: &mut Context<RootView>,
-) -> Div {
-    let palette = colors();
-    let active = model.downloads.filter.tab();
-
-    let mut tabs = Vec::new();
-    for (tab, label) in [
-        (Tab::All, "All"),
-        (Tab::Downloading, "Downloading"),
-        (Tab::Completed, "Completed"),
-    ] {
-        tabs.push(tab_button(tab, label, active == tab, cx));
-    }
-
-    div()
-        .flex()
-        .items_center()
-        .gap(px(24.))
-        .px(px(18.))
-        .h(px(52.))
-        .flex_shrink_0()
-        .bg(color(palette.surface))
-        .border_b_1()
-        .border_color(color(palette.border))
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(15.))
-                .child("CDM"),
-        )
-        .child(div().flex().gap(px(4.)).children(tabs))
-        .child(search_box(model, search_focus, edit, window, cx))
-        .child(connection_status(model, palette))
-}
-
-fn tab_button(
-    tab: Tab,
-    label: &'static str,
-    active: bool,
+    search_input: &Entity<InputState>,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    let palette = colors();
-    div()
-        .id(format!("tab-{label}"))
-        .px(px(14.))
-        .py(px(8.))
-        .rounded(px(7.))
-        .text_size(px(13.))
-        .cursor_pointer()
-        .when(active, |element| {
-            element
-                .bg(color(palette.surface2))
-                .text_color(color(palette.text))
-        })
-        .when(!active, |element| {
-            element
-                .text_color(color(palette.muted))
-                .hover(|style| style.text_color(color(palette.text)))
-        })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.model.downloads.filter.set_tab(tab);
-            this.model.downloads.sync_selection();
-            cx.notify();
-        }))
-        .child(label)
-}
-
-fn search_box(
-    model: &AppModel,
-    focus: &FocusHandle,
-    edit: &EditState,
-    window: &Window,
-    cx: &mut Context<RootView>,
-) -> Stateful<Div> {
-    let palette = colors();
-    let query = model.downloads.filter.search().to_string();
-    let has_query = !query.is_empty();
-    let focused = focus.is_focused(window);
-    let cursor = focused
-        .then(|| edit.cursor_for(TextTarget::Search))
-        .flatten();
-    let focus_handle = focus.clone();
-
-    div()
-        .id("search")
-        .flex_1()
-        .max_w(px(340.))
-        .ml_auto()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(12.))
-        .h(px(32.))
-        .rounded(px(7.))
-        .bg(color(palette.bg))
-        .border_1()
-        .border_color(if focused {
-            color(palette.accent)
-        } else {
-            color(palette.border)
-        })
-        .overflow_hidden()
-        .cursor_text()
-        .track_focus(focus)
-        .relative()
-        .debug_selector(|| "search".to_string())
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                let query = this.model.downloads.filter.search().to_string();
-                window.focus(&focus_handle, cx);
-                this.place_text_cursor(TextTarget::Search, &query, event.position.x, window);
-                cx.notify();
-            }),
-        )
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-            if event.keystroke.key == "escape" {
-                this.model.downloads.filter.clear_search();
-                this.begin_text_edit(TextTarget::Search, "");
-                this.model.downloads.sync_selection();
-                cx.notify();
-                return;
-            }
-            let current = this.model.downloads.filter.search().to_string();
-            if let EditResult::Changed(query) =
-                this.edit_text(TextTarget::Search, &current, MAX_SEARCH_CHARS, event, cx)
-            {
-                this.model.downloads.filter.set_search(&query);
-            }
-            this.model.downloads.sync_selection();
-            cx.notify();
-        }))
-        .child(text_content(
-            &query,
-            "Search downloads…",
-            cursor,
-            has_query,
-            palette,
-        ))
-        .child(super::editing::input_handler_canvas(
-            TextTarget::Search,
-            focus,
-            cx.entity(),
-        ))
-        .when(has_query, |element| {
-            element.child(
-                div()
-                    .id("clear-search")
-                    .px(px(4.))
-                    .cursor_pointer()
-                    .text_color(color(palette.muted))
-                    .hover(|style| style.text_color(color(palette.text)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model.downloads.filter.clear_search();
-                        this.begin_text_edit(TextTarget::Search, "");
-                        this.model.downloads.sync_selection();
-                        cx.notify();
-                    }))
-                    .child("×"),
-            )
-        })
-}
-
-fn connection_status(model: &AppModel, palette: &ThemePalette) -> impl IntoElement {
-    let (label, tone) = if model.connected {
-        ("Connected", palette.green)
-    } else {
-        ("Disconnected", palette.red)
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .text_size(px(13.))
-        .text_color(color(tone))
-        .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(color(tone)))
-        .child(label)
-}
-
-/// The slim action strip above the download table.
-pub(super) fn actionbar(model: &AppModel, cx: &mut Context<RootView>) -> Div {
-    let palette = colors();
     let selected = model.selected_row();
-    let can_pause = selected.map(|row| row.can_pause()).unwrap_or(false);
-    let can_resume = selected
-        .map(|row| row.status == Status::Paused)
-        .unwrap_or(false);
-    let can_cancel = can_pause || can_resume;
+    let can_pause = command_enabled(selected, RowCommand::Pause);
+    let can_delete = command_enabled(selected, RowCommand::DeleteFile);
+    let background = cx.theme().background;
+    let border = cx.theme().border;
+    let soft_danger = cx.theme().red_light;
+    let danger_text = cx.theme().danger;
 
     div()
+        .id("topbar")
+        .debug_selector(|| "topbar".to_string())
         .flex()
         .items_center()
-        .gap(px(4.))
-        .px(px(16.))
-        .py(px(8.))
+        .gap_2()
+        .px_6()
+        .py_3()
         .flex_shrink_0()
+        .bg(background)
         .border_b_1()
-        .border_color(color(palette.border))
-        .child(add_download_button(cx))
-        .child(action_button("Cancel", can_cancel, cx, |this| {
-            if let Some(id) = this.model.downloads.selected_id() {
-                this.cancel_download(id);
-            }
-        }))
-        .child(separator(palette))
-        .child(action_button("Pause", can_pause, cx, |this| {
-            if let Some(id) = this.model.downloads.selected_id() {
-                this.pause_download(id);
-            }
-        }))
-        .child(action_button("Resume", can_resume, cx, |this| {
-            if let Some(id) = this.model.downloads.selected_id() {
-                this.resume_download(id);
-            }
-        }))
-        .child(separator(palette))
-        .child(settings_action_button(cx))
-        .child(diagnostics_action_button(cx))
+        .border_color(border)
+        .child(
+            Input::new(search_input)
+                .id("search")
+                .small()
+                .cleanable(true)
+                .prefix(IconName::Search)
+                .flex_1()
+                .min_w_0()
+                .max_w_96(),
+        )
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
                 .ml_auto()
-                .text_size(px(12.))
-                .text_color(color(palette.muted))
-                .child(format!("{} downloads", model.visible_count())),
+                .child(toolbar_slot(
+                    "action-add",
+                    Button::new("action-add")
+                        .icon(IconName::Plus)
+                        .label("Add download")
+                        .small()
+                        .tooltip("Add download")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_add_download(&actions::AddDownload, window, cx);
+                        })),
+                ))
+                .child(toolbar_slot(
+                    "action-pause",
+                    Button::new("action-pause")
+                        .icon(IconName::Pause)
+                        .label("Pause")
+                        .small()
+                        .tooltip("Pause the selected download")
+                        .disabled(!can_pause)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(id) = this.model.downloads.selected_id() {
+                                this.run_row_command(id, RowCommand::Pause, window, cx);
+                            }
+                        })),
+                ))
+                .child(toolbar_slot(
+                    "action-delete",
+                    Button::new("action-delete")
+                        .icon(IconName::Trash)
+                        .label("Delete file")
+                        .small()
+                        .tooltip("Delete the selected file")
+                        .disabled(!can_delete)
+                        .bg(soft_danger)
+                        .text_color(danger_text)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(id) = this.model.downloads.selected_id() {
+                                this.open_delete_confirm(id, window, cx);
+                            }
+                        })),
+                )),
         )
 }
 
-fn add_download_button(cx: &mut Context<RootView>) -> Stateful<Div> {
-    let palette = colors();
-    div()
-        .id("action-add")
-        .px(px(10.))
-        .min_w(px(32.))
-        .h(px(32.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(7.))
-        .text_size(px(13.))
-        .text_color(color(palette.muted))
-        .cursor_pointer()
-        .debug_selector(|| "action-add".to_string())
-        .hover(|style| {
-            style
-                .bg(color(palette.surface2))
-                .text_color(color(palette.text))
-        })
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_add_download(window, cx);
-        }))
-        .child("Add")
-}
-
-fn settings_action_button(cx: &mut Context<RootView>) -> Stateful<Div> {
-    let palette = colors();
-    div()
-        .id("action-settings")
-        .px(px(10.))
-        .min_w(px(32.))
-        .h(px(32.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(7.))
-        .text_size(px(13.))
-        .text_color(color(palette.muted))
-        .cursor_pointer()
-        .debug_selector(|| "action-settings".to_string())
-        .hover(|style| {
-            style
-                .bg(color(palette.surface2))
-                .text_color(color(palette.text))
-        })
-        .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
-        .child("Settings")
-}
-
-fn diagnostics_action_button(cx: &mut Context<RootView>) -> Stateful<Div> {
-    let palette = colors();
-    div()
-        .id("action-diagnostics")
-        .px(px(10.))
-        .min_w(px(32.))
-        .h(px(32.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(7.))
-        .text_size(px(13.))
-        .text_color(color(palette.muted))
-        .cursor_pointer()
-        .debug_selector(|| "action-diagnostics".to_string())
-        .hover(|style| {
-            style
-                .bg(color(palette.surface2))
-                .text_color(color(palette.text))
-        })
-        .on_click(cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)))
-        .child("Copy diagnostics")
-}
-
-fn action_button(
-    label: &'static str,
-    enabled: bool,
-    cx: &mut Context<RootView>,
-    action: impl Fn(&mut RootView) + 'static,
-) -> Stateful<Div> {
-    let palette = colors();
-    let foreground = if enabled {
-        palette.muted
-    } else {
-        palette.disabled
+/// The section heading and the local collection controls below the toolbar.
+pub(super) fn section_header(model: &AppModel, cx: &mut Context<RootView>) -> impl IntoElement {
+    let heading = match model.downloads.filter.tab() {
+        Tab::Downloading => "Downloading",
+        Tab::Completed => "Completed",
+        Tab::All | Tab::Queues => "All downloads",
     };
+    let subtitle = format!(
+        "{} downloads · {} active",
+        model.visible_count(),
+        model.visible_active_count()
+    );
+    let status = model.downloads.filter.status();
+    let file_type = model.downloads.filter.file_type();
+    let sort = model.downloads.sort();
+    let border = cx.theme().border;
+    let muted_foreground = cx.theme().muted_foreground;
+    let view = cx.entity().downgrade();
+    let filter_view = view.clone();
+    let sort_view = view;
+
     div()
-        .id(format!("action-{label}"))
-        .px(px(10.))
-        .min_w(px(32.))
-        .h(px(32.))
+        .id("section-header")
+        .debug_selector(|| "section-header".to_string())
         .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(7.))
-        .text_size(px(13.))
-        .text_color(color(foreground))
-        .when(enabled, |element| {
-            element.cursor_pointer().hover(|style| {
-                style
-                    .bg(color(palette.surface2))
-                    .text_color(color(palette.text))
-            })
-        })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if enabled {
-                action(this);
-                cx.notify();
-            }
-        }))
-        .child(label)
+        .items_end()
+        .justify_between()
+        .gap_4()
+        .px_6()
+        .pt_4()
+        .pb_3()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(border)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    Label::new(heading)
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate(),
+                )
+                .child(
+                    div()
+                        .id("section-subtitle")
+                        .debug_selector(|| "section-subtitle".to_string())
+                        .role(Role::Label)
+                        .aria_label(subtitle.clone())
+                        .child(Label::new(subtitle).text_sm().text_color(muted_foreground))
+                        .test_support(),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(toolbar_slot(
+                    "action-filter",
+                    Button::new("action-filter")
+                        .outline()
+                        .small()
+                        .icon(IconName::SlidersHorizontal)
+                        .label(filter_button_label(status, file_type))
+                        .tooltip("Filter downloads by status or file type")
+                        .dropdown_menu(move |menu, _, _| {
+                            build_filter_menu(menu, filter_view.clone(), status, file_type)
+                        }),
+                ))
+                .child(toolbar_slot(
+                    "action-sort",
+                    Button::new("action-sort")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowDownWideNarrow)
+                        .label(sort_button_label(sort))
+                        .tooltip("Sort downloads")
+                        .dropdown_menu(move |menu, _, _| {
+                            build_sort_menu(menu, sort_view.clone(), sort)
+                        }),
+                )),
+        )
 }
 
-fn separator(palette: &ThemePalette) -> impl IntoElement {
+fn filter_button_label(status: StatusFilter, file_type: FileTypeFilter) -> String {
+    match (status, file_type) {
+        (StatusFilter::All, FileTypeFilter::AllTypes) => "Filter".to_string(),
+        (StatusFilter::All, file_type) => format!("Filter · {}", file_type.short_label()),
+        (status, FileTypeFilter::AllTypes) => format!("Filter · {}", status.label()),
+        _ => "Filter · 2 active".to_string(),
+    }
+}
+
+fn sort_button_label(sort: DownloadSort) -> String {
+    sort.button_label()
+        .map(|label| format!("Sort: {label}"))
+        .unwrap_or_else(|| "Sort".to_string())
+}
+
+#[derive(Clone, Copy)]
+enum FilterChoice {
+    Status(StatusFilter),
+    FileType(FileTypeFilter),
+    Reset,
+}
+
+fn build_filter_menu(
+    mut menu: PopupMenu,
+    view: WeakEntity<RootView>,
+    status: StatusFilter,
+    file_type: FileTypeFilter,
+) -> PopupMenu {
+    let is_default = status == StatusFilter::All && file_type == FileTypeFilter::AllTypes;
+    menu = menu
+        .accessibility_label("Filter downloads")
+        .item(filter_menu_item(
+            "All",
+            is_default,
+            FilterChoice::Reset,
+            view.clone(),
+        ))
+        .separator()
+        .item(PopupMenuItem::label("By status"));
+    for option in StatusFilter::ALL.into_iter().skip(1) {
+        menu = menu.item(filter_menu_item(
+            option.label(),
+            option == status,
+            FilterChoice::Status(option),
+            view.clone(),
+        ));
+    }
+    menu = menu.separator().item(PopupMenuItem::label("By file type"));
+    for option in FileTypeFilter::ALL {
+        menu = menu.item(filter_menu_item(
+            option.label(),
+            option == file_type,
+            FilterChoice::FileType(option),
+            view.clone(),
+        ));
+    }
+    if !is_default {
+        menu = menu.separator().item(filter_menu_item(
+            "Reset filters",
+            false,
+            FilterChoice::Reset,
+            view,
+        ));
+    }
+    menu
+}
+
+fn filter_menu_item(
+    label: &'static str,
+    checked: bool,
+    choice: FilterChoice,
+    view: WeakEntity<RootView>,
+) -> PopupMenuItem {
+    PopupMenuItem::new(label)
+        .checked(checked)
+        .on_click(move |_, _, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |this, cx| match choice {
+                    FilterChoice::Status(status) => this.set_status_filter(status, cx),
+                    FilterChoice::FileType(file_type) => this.set_file_type_filter(file_type, cx),
+                    FilterChoice::Reset => this.reset_download_filters(cx),
+                });
+            }
+        })
+}
+
+fn build_sort_menu(
+    mut menu: PopupMenu,
+    view: WeakEntity<RootView>,
+    current: DownloadSort,
+) -> PopupMenu {
+    menu = menu.accessibility_label("Sort downloads");
+    for sort in DownloadSort::ALL {
+        let item_view = view.clone();
+        menu = menu.item(
+            PopupMenuItem::new(sort.label())
+                .checked(sort == current)
+                .on_click(move |_, _, cx| {
+                    if let Some(view) = item_view.upgrade() {
+                        view.update(cx, |this, cx| this.set_sort(sort, cx));
+                    }
+                }),
+        );
+    }
+    menu
+}
+
+/// Wrap a toolbar button so the existing `action-*` debug selectors keep
+/// pointing at the same hit target the tests click.
+fn toolbar_slot(id: &'static str, button: impl IntoElement) -> impl IntoElement {
     div()
-        .w(px(1.))
-        .h(px(20.))
-        .mx(px(6.))
-        .bg(color(palette.border))
+        .id((id, 0u32))
+        .debug_selector(move || id.to_string())
+        .child(button)
+}
+
+/// Focus the search input, preserving the same focus path as Ctrl/Cmd+F.
+pub(crate) fn focus_search_input(
+    search_input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<RootView>,
+) {
+    search_input.update(cx, |state, cx| state.focus(window, cx));
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::RootView;
-    use gpui::{ClipboardItem, Modifiers, TestAppContext};
+    use crate::model::MAX_SEARCH_CHARS;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{ClipboardItem, Modifiers, TestAppContext};
 
-    #[gpui::test]
-    fn settings_button_opens_editable_settings(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let button = cx
-            .debug_bounds("action-settings")
-            .expect("settings button is rendered");
-        cx.simulate_click(button.center(), Modifiers::none());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+    fn draw(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn click_menu_item(cx: &mut gpui_kit::VisualTestContext, label: &str) {
+        let at = cx.update(|window, _| {
+            window
+                .within("popup-menu")
+                .find_by_label(label)
+                .bounds()
+                .center()
+        });
+        cx.simulate_click(at, Modifiers::none());
+        draw(cx);
+    }
+
+    fn click_sidebar_item(cx: &mut gpui_kit::VisualTestContext, label: &str) {
+        let at = cx.update(|window, _| {
+            window
+                .within("sidebar")
+                .find_by_label(label)
+                .bounds()
+                .center()
+        });
+        cx.simulate_click(at, Modifiers::none());
+        draw(cx);
+    }
+
+    fn assert_subtitle(cx: &mut gpui_kit::VisualTestContext, expected: &str) {
+        assert_eq!(
+            cx.update(|window, _| { window.find("section-subtitle").label().map(str::to_string) }),
+            Some(expected.to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_settings_opens_editable_settings(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        click_sidebar_item(cx, "Settings");
         assert!(view.read_with(cx, |view, _| view.settings_open));
         assert!(cx.debug_bounds("settings-save").is_some());
     }
 
-    #[gpui::test]
-    fn diagnostics_button_copies_support_text(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let button = cx
-            .debug_bounds("action-diagnostics")
-            .expect("diagnostics button is rendered");
-        cx.simulate_click(button.center(), Modifiers::none());
-        let text = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .expect("diagnostics copied to the clipboard");
-        assert!(text.contains("cdm-gui "));
-        assert!(text.contains("daemon: "));
-        assert!(text.contains("config version: "));
-        let downloads = view.read_with(cx, |view, _| view.model.downloads.rows().len());
-        assert!(text.contains(&format!("downloads: {downloads}")));
+    #[gpui_kit::test]
+    fn toolbar_actions_follow_the_selected_row(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+
+        let row = cx.debug_bounds("download-1").expect("completed row");
+        cx.simulate_click(row.center(), Modifiers::none());
+        draw(cx);
+        cx.update(|window, cx| window.click("action-delete", cx));
+        draw(cx);
+        assert!(view.read_with(cx, |view, _| {
+            view.model
+                .downloads
+                .dialogs
+                .is_open(crate::model::Dialog::DeleteConfirm)
+        }));
+
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        let row = cx.debug_bounds("download-2").expect("active row");
+        cx.simulate_click(row.center(), Modifiers::none());
+        draw(cx);
+        cx.update(|window, cx| window.click("action-pause", cx));
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .model
+                .downloads
+                .row(2)
+                .expect("row")
+                .status
+                .clone()),
+            crate::model::Status::Paused
+        );
     }
 
-    #[gpui::test]
-    fn search_accepts_clipboard_paste(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let search = cx.debug_bounds("search").expect("search field is rendered");
-        cx.simulate_click(search.center(), Modifiers::none());
-        cx.write_to_clipboard(ClipboardItem::new_string("clipboard search".to_string()));
-        cx.simulate_keystrokes("ctrl-v");
+    #[gpui_kit::test]
+    fn topbar_keeps_only_download_actions(cx: &mut TestAppContext) {
+        let (_view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
 
+        for selector in ["action-add", "action-pause", "action-delete"] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(cx.update(|window, _| window.try_find("action-settings").is_none()));
+        assert!(cx.update(|window, _| window.try_find("theme-toggle").is_none()));
+        let topbar = cx.debug_bounds("topbar").expect("topbar is rendered");
+        let delete = cx
+            .debug_bounds("action-delete")
+            .expect("delete action is rendered");
+        assert!(delete.right() <= topbar.right());
+    }
+
+    #[gpui_kit::test]
+    fn status_filter_menu_updates_rows_counts_and_reset(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+
+        cx.update(|window, cx| window.click("action-filter", cx));
+        draw(cx);
+        click_menu_item(cx, "Paused");
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.filter.status()),
+            crate::model::StatusFilter::Paused
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                view.model
+                    .visible_downloads()
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>()
+            }),
+            vec![3, 9]
+        );
+        assert!(cx.update(|window, _| window.try_find_by_label("Filter · Paused").is_some()));
+        assert_subtitle(cx, "2 downloads · 0 active");
+
+        cx.update(|window, cx| window.click("action-filter", cx));
+        draw(cx);
+        click_menu_item(cx, "Reset filters");
+        assert_eq!(view.read_with(cx, |view, _| view.model.visible_count()), 10);
+        assert!(!view.read_with(cx, |view, _| {
+            view.model.downloads.filter.has_refinements()
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn type_filter_composes_with_search_and_sidebar(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+
+        cx.update(|window, cx| window.click("action-filter", cx));
+        draw(cx);
+        click_menu_item(cx, "Videos");
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                view.model
+                    .visible_downloads()
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>()
+            }),
+            vec![2, 9]
+        );
+
+        cx.update(|window, cx| window.click("search", cx));
+        cx.update(|window, cx| window.input("documentary", cx));
+        draw(cx);
+        assert_eq!(view.read_with(cx, |view, _| view.model.visible_count()), 1);
+        assert_subtitle(cx, "1 downloads · 0 active");
+
+        click_sidebar_item(cx, "Completed");
+        assert_eq!(view.read_with(cx, |view, _| view.model.visible_count()), 0);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.filter.file_type()),
+            crate::model::FileTypeFilter::Videos
+        );
+        assert_subtitle(cx, "0 downloads · 0 active");
+    }
+
+    #[gpui_kit::test]
+    fn sort_menu_applies_named_size_and_default_orders(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+
+        cx.update(|window, cx| window.click("action-sort", cx));
+        draw(cx);
+        click_menu_item(cx, "Name (A → Z)");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.sort()),
+            crate::model::DownloadSort::NameAscending
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.visible_downloads()[0].id),
+            7
+        );
+        assert!(cx.update(|window, _| window.try_find_by_label("Sort: Name A–Z").is_some()));
+
+        cx.update(|window, cx| window.click("action-sort", cx));
+        draw(cx);
+        click_menu_item(cx, "Size (Largest first)");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.visible_downloads()[0].id),
+            9
+        );
+
+        cx.update(|window, cx| window.click("action-sort", cx));
+        draw(cx);
+        click_menu_item(cx, "Newest first (default)");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.visible_downloads()[0].id),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn search_input_filters_clears_and_pastes(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+
+        cx.update(|window, cx| window.click("search", cx));
+        cx.update(|window, cx| window.input("report", cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .model
+                .downloads
+                .filter
+                .search()
+                .to_string()),
+            "report"
+        );
+
+        cx.update(|window, cx| window.press("escape", cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .model
+                .downloads
+                .filter
+                .search()
+                .to_string()),
+            ""
+        );
+
+        cx.write_to_clipboard(ClipboardItem::new_string("clipboard search".to_string()));
+        cx.update(|window, cx| window.press("ctrl-v", cx));
+        cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |view, _| view
                 .model
@@ -420,5 +564,59 @@ mod tests {
                 .to_string()),
             "clipboard search"
         );
+    }
+
+    #[gpui_kit::test]
+    fn search_input_caps_at_the_model_limit(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        cx.update(|window, cx| window.click("search", cx));
+
+        let long = "x".repeat(MAX_SEARCH_CHARS + 40);
+        cx.update(|window, cx| window.input(&long, cx));
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .model
+                .downloads
+                .filter
+                .search()
+                .chars()
+                .count()),
+            MAX_SEARCH_CHARS
+        );
+        let value = cx.update(|window, _| {
+            window
+                .find("search")
+                .value()
+                .unwrap_or_default()
+                .to_string()
+        });
+        assert_eq!(value.chars().count(), MAX_SEARCH_CHARS);
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_open_add_and_focus_search(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+
+        cx.update(|window, cx| window.click("search", cx));
+        // Move focus away from the field, then prove the shortcut brings it
+        // back.
+        cx.update(|window, cx| window.press("tab", cx));
+        cx.update(|window, cx| window.press("ctrl-f", cx));
+        assert_eq!(
+            cx.update(|window, _| window.find("search").focused()),
+            Some(true)
+        );
+
+        cx.update(|window, cx| window.press("ctrl-n", cx));
+        draw(cx);
+        assert!(view.read_with(cx, |view, _| {
+            view.model
+                .downloads
+                .dialogs
+                .is_open(crate::model::Dialog::AddDownload)
+        }));
     }
 }

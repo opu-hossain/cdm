@@ -2,18 +2,23 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonClient, DaemonEvent, REFRESH_INTERVAL};
 use crate::ipc::LIST_PAGE_MAX;
-use crate::model::{AppModel, Category, DownloadRow, Status, default_download_folder};
-use crate::theme::ThemeId;
-use gpui::{
-    ClipboardItem, Context, FocusHandle, PathPromptOptions, Render, Window, div, prelude::*, px,
+use crate::model::{
+    AppModel, Category, DownloadRow, DownloadSort, FileTypeFilter, MAX_SEARCH_CHARS, Status,
+    StatusFilter, Tab, default_download_folder,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex,
+    input::{InputEvent, InputState},
+    notification::Notification,
+};
+use gpui_kit::{
+    ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, Render, ScrollStrategy,
+    Subscription, Window, div, prelude::*,
 };
 
-use super::editing::{EditState, TextTarget};
-use super::menu::{self, RowMenu};
-use super::{
-    FONT_FAMILY, appearance_is_dark, color, colors, dialogs, set_active_theme, settings, sidebar,
-    table, toolbar,
-};
+use super::commands::{self, RowCommand, command_enabled};
+use super::sidebar::SidebarTarget;
+use super::{actions, dialogs, sidebar, statusbar, table, theme_bridge, toolbar};
 
 /// Fast poll cadence for listener events; snapshots refresh less often.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -22,8 +27,10 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 pub struct RootView {
     pub(crate) model: AppModel,
     pub(crate) daemon: Option<DaemonClient>,
-    pub(crate) search_focus: FocusHandle,
-    pub(crate) dialog_focus: dialogs::DialogFocus,
+    /// Search field state. The component owns editing, IME, selection, and the
+    /// clear button; changes are mirrored into the model filter.
+    search_input: Entity<InputState>,
+    _search_subscription: Subscription,
     pub(crate) dialog_error: Option<String>,
     pub(crate) settings: crate::config::UiSettings,
     /// Version of the settings snapshot last seen from the daemon; sent back
@@ -34,11 +41,19 @@ pub struct RootView {
     /// Theme saved before the dialog opened, so Cancel restores the live look
     /// instead of keeping an unsaved preview.
     pub(crate) saved_theme: String,
+    /// Last OS appearance seen by the window observer. `ui.theme = system`
+    /// resolves against this value.
+    pub(crate) system_is_dark: bool,
     pub(crate) browser_confirm: Option<dialogs::BrowserConfirmState>,
-    /// Caret/selection for the field that currently has keyboard focus.
-    pub(crate) edit_state: EditState,
-    /// The open row context menu, if any.
-    pub(crate) menu: Option<RowMenu>,
+    /// Focus target for the navigable download list.
+    pub(crate) list_focus: FocusHandle,
+    /// Scroll position of the virtualized download list, retained across
+    /// progress and snapshot notifications.
+    pub(crate) list_scroll: VirtualListScrollHandle,
+    /// Focus target for the navigable sidebar filter list.
+    pub(crate) sidebar_focus: FocusHandle,
+    /// Keyboard cursor inside the sidebar, kept by domain identity.
+    pub(crate) sidebar_target: SidebarTarget,
     /// Download targeted by the delete-file confirmation.
     pub(crate) delete_confirm_id: Option<u32>,
     /// Persisted request options for the open details dialog, when fetched.
@@ -48,11 +63,14 @@ pub struct RootView {
     pub(crate) live: bool,
     /// Latest version whose update banner the user dismissed.
     pub(crate) update_banner_dismissed: Option<String>,
+    /// Whether the first frame has reported window scale and rem metrics.
+    window_metrics_logged: bool,
 }
 
 impl RootView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let live = !cfg!(test);
+        let system_is_dark = theme_bridge::appearance_is_dark(window.appearance());
         let (mut model, mut daemon) = if live {
             connect_live()
         } else {
@@ -77,30 +95,395 @@ impl RootView {
         if daemon.is_none() {
             tracing::warn!("startup could not connect to the daemon; retrying in the background");
         }
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search downloads…")
+                .clean_on_escape()
+        });
+        let search_subscription = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input: &Entity<InputState>, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_search(input, window, cx);
+                }
+            },
+        );
         let mut view = Self {
             model,
             daemon,
-            search_focus: cx.focus_handle(),
-            dialog_focus: dialogs::DialogFocus::new(cx),
+            search_input,
+            _search_subscription: search_subscription,
             dialog_error: None,
             settings,
             config_version,
             settings_open: false,
             settings_message: None,
             saved_theme,
+            system_is_dark,
             browser_confirm: None,
-            edit_state: EditState::default(),
-            menu: None,
+            list_focus: cx.focus_handle(),
+            list_scroll: VirtualListScrollHandle::new(),
+            sidebar_focus: cx.focus_handle(),
+            sidebar_target: SidebarTarget::Status(Tab::All),
             delete_confirm_id: None,
             details: None,
             live,
             update_banner_dismissed: None,
+            window_metrics_logged: false,
         };
+        view.apply_theme(cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let system_is_dark = theme_bridge::appearance_is_dark(window.appearance());
+            if this.system_is_dark != system_is_dark {
+                this.system_is_dark = system_is_dark;
+                this.apply_theme(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         if view.live {
             view.refresh_update_status();
             view.start_sync(cx);
         }
         view
+    }
+
+    /// Push the persisted theme setting into the global GPUI Kit theme.
+    pub(crate) fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        theme_bridge::apply(
+            crate::theme::ThemeId::from_text(&self.settings.theme),
+            self.system_is_dark,
+            cx,
+        );
+    }
+
+    /// Mirror the search field into the model filter, enforcing the C buffer's
+    /// 255-character cap on the component state as well.
+    fn sync_search(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = input.read(cx).value();
+        let capped: String = value.chars().take(MAX_SEARCH_CHARS).collect();
+        if capped != value.as_ref() {
+            let capped = capped.clone();
+            input.update(cx, |state, cx| state.set_value(capped, window, cx));
+        }
+        self.model.downloads.filter.set_search(&capped);
+        self.model.downloads.sync_selection();
+        cx.notify();
+    }
+
+    pub(crate) fn on_add_download(
+        &mut self,
+        _: &actions::AddDownload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_add_download(window, cx);
+    }
+
+    pub(crate) fn on_settings(
+        &mut self,
+        _: &actions::Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+    }
+
+    fn on_focus_search(
+        &mut self,
+        _: &actions::FocusSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_search(window, cx);
+    }
+
+    /// Move keyboard focus into the search field for the Focus Search shortcut.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        toolbar::focus_search_input(&self.search_input, window, cx);
+    }
+
+    pub(crate) fn set_status_filter(&mut self, status: StatusFilter, cx: &mut Context<Self>) {
+        self.model.downloads.filter.set_status(status);
+        self.collection_changed(cx);
+    }
+
+    pub(crate) fn set_file_type_filter(
+        &mut self,
+        file_type: FileTypeFilter,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.downloads.filter.set_file_type(file_type);
+        self.collection_changed(cx);
+    }
+
+    /// Reset section refinements without clearing the sidebar tab or search.
+    pub(crate) fn reset_download_filters(&mut self, cx: &mut Context<Self>) {
+        self.model.downloads.filter.reset_refinements();
+        self.collection_changed(cx);
+    }
+
+    pub(crate) fn set_sort(&mut self, sort: DownloadSort, cx: &mut Context<Self>) {
+        self.model.downloads.set_sort(sort);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn collection_changed(&mut self, cx: &mut Context<Self>) {
+        self.model.downloads.sync_selection();
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn on_diagnostics(
+        &mut self,
+        _: &actions::Diagnostics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_diagnostics(window, cx);
+    }
+
+    fn on_escape(&mut self, _: &actions::Escape, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_overlay(window, cx);
+    }
+
+    /// Toggle the selected row between pause and resume. Which command applies
+    /// comes from the shared row command policy, not from this handler.
+    fn on_toggle_pause(
+        &mut self,
+        _: &actions::TogglePause,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.model.selected_row().cloned() else {
+            return;
+        };
+        let command = if command_enabled(Some(&row), RowCommand::Pause) {
+            RowCommand::Pause
+        } else if command_enabled(Some(&row), RowCommand::Resume) {
+            RowCommand::Resume
+        } else {
+            return;
+        };
+        self.run_row_command(row.id, command, window, cx);
+    }
+
+    /// Delete the selected row's file, when the shared policy allows it.
+    fn on_delete_selected(
+        &mut self,
+        _: &actions::DeleteSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.model.selected_row().cloned() else {
+            return;
+        };
+        if command_enabled(Some(&row), RowCommand::DeleteFile) {
+            self.open_delete_confirm(row.id, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Every sidebar destination in keyboard order.
+    fn sidebar_targets(&self) -> Vec<SidebarTarget> {
+        vec![
+            SidebarTarget::Status(Tab::All),
+            SidebarTarget::Status(Tab::Downloading),
+            SidebarTarget::Status(Tab::Completed),
+            SidebarTarget::Settings,
+        ]
+    }
+
+    /// Keep the keyboard cursor valid.
+    fn normalize_sidebar_target(&mut self) {
+        let targets = self.sidebar_targets();
+        if !targets.contains(&self.sidebar_target) {
+            self.sidebar_target = SidebarTarget::Status(Tab::All);
+        }
+    }
+
+    /// Apply a sidebar filter, move the keyboard cursor onto it, and hand focus
+    /// to the sidebar panel so arrows continue from the same place.
+    pub(crate) fn activate_sidebar_target(
+        &mut self,
+        target: SidebarTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_target = target;
+        match target {
+            SidebarTarget::Status(tab) => self.model.downloads.filter.set_tab(tab),
+            SidebarTarget::Settings => {
+                self.sidebar_focus.focus(window, cx);
+                self.open_settings(window, cx);
+                return;
+            }
+        }
+        self.model.downloads.sync_selection();
+        self.sidebar_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Select `row_id` and hand keyboard focus to the list, so arrows continue
+    /// from the clicked row.
+    pub(crate) fn select_row(&mut self, row_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.downloads.select(Some(row_id));
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Select the visible row at `index`, clamped to the current result set,
+    /// and keep it in view. `usize::MAX` selects the last row.
+    pub(crate) fn select_list_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = {
+            let rows = self.model.visible_downloads();
+            if rows.is_empty() {
+                None
+            } else {
+                let index = index.min(rows.len() - 1);
+                Some((index, rows[index].id))
+            }
+        };
+        match target {
+            Some((index, id)) => {
+                self.model.downloads.select(Some(id));
+                self.list_scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            }
+            None => self.model.downloads.select(None),
+        }
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Move the selection by `delta` visible rows. With no selection, Down
+    /// starts at the first row and Up starts at the last one.
+    pub(crate) fn step_list(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let target = {
+            let rows = self.model.visible_downloads();
+            if rows.is_empty() {
+                None
+            } else {
+                let current = self
+                    .model
+                    .downloads
+                    .selected_id()
+                    .and_then(|id| rows.iter().position(|row| row.id == id));
+                let index = match current {
+                    Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1),
+                    None if delta < 0 => rows.len() as isize - 1,
+                    None => 0,
+                } as usize;
+                Some((index, rows[index].id))
+            }
+        };
+        match target {
+            Some((index, id)) => {
+                self.model.downloads.select(Some(id));
+                self.list_scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            }
+            None => self.model.downloads.select(None),
+        }
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Enter/double-click behavior: open a completed download, otherwise show
+    /// its request details. The preview/test model never launches a desktop
+    /// opener.
+    pub(crate) fn activate_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.model.selected_row().cloned() else {
+            return;
+        };
+        if row.status.is_done() {
+            if self.live {
+                commands::open_path(&row.dest_path, false);
+            }
+        } else {
+            self.show_details(row.id, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn step_sidebar(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.sidebar_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let current = targets
+            .iter()
+            .position(|target| *target == self.sidebar_target)
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(targets.len() as isize) as usize;
+        self.sidebar_target = targets[next];
+        self.sidebar_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_sidebar_next(
+        &mut self,
+        _: &actions::SidebarNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_sidebar(1, window, cx);
+    }
+
+    fn on_sidebar_prev(
+        &mut self,
+        _: &actions::SidebarPrev,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_sidebar(-1, window, cx);
+    }
+
+    fn on_sidebar_first(
+        &mut self,
+        _: &actions::SidebarFirst,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(first) = self.sidebar_targets().first().copied() {
+            self.sidebar_target = first;
+            self.sidebar_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_sidebar_last(
+        &mut self,
+        _: &actions::SidebarLast,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(last) = self.sidebar_targets().last().copied() {
+            self.sidebar_target = last;
+            self.sidebar_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_sidebar_activate(
+        &mut self,
+        _: &actions::SidebarActivate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_sidebar_target(self.sidebar_target, window, cx);
     }
 
     /// Adopt a daemon update status object.
@@ -120,12 +503,21 @@ impl RootView {
 
     /// Ask the daemon to run an update check. The GUI never touches the
     /// network itself; the daemon owns policy and the manifest fetch.
-    pub(crate) fn check_for_updates(&mut self, force: bool, cx: &mut Context<Self>) {
+    ///
+    /// Settings → Updates shows the result inline while the dialog is open.
+    /// A check started from the banner reports through a transient
+    /// notification instead, so the result is never silent in the main window.
+    pub(crate) fn check_for_updates(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = self
             .daemon
             .as_mut()
             .map(|daemon| daemon.update_check(force));
-        match result {
+        let (message, failed) = match result {
             Some(Ok(value)) => {
                 self.adopt_update_status(&value);
                 let message = self
@@ -134,15 +526,21 @@ impl RootView {
                     .as_ref()
                     .map(crate::model::UpdateStatus::banner_text)
                     .unwrap_or_else(|| "The update check did not return a status.".to_string());
-                self.settings_message = Some(message);
+                (message, false)
             }
-            Some(Err(error)) => {
-                self.settings_message = Some(format!("Could not check for updates: {error}"));
-            }
-            None => {
-                self.settings_message =
-                    Some("The daemon is not connected; try again when it reconnects.".to_string());
-            }
+            Some(Err(error)) => (format!("Could not check for updates: {error}"), true),
+            None => (
+                "The daemon is not connected; try again when it reconnects.".to_string(),
+                true,
+            ),
+        };
+        if self.settings_open {
+            self.settings_message = Some(message.clone());
+        }
+        if failed {
+            window.push_notification(Notification::error(message), cx);
+        } else if !self.settings_open {
+            window.push_notification(Notification::info(message), cx);
         }
         cx.notify();
     }
@@ -171,9 +569,9 @@ impl RootView {
                 }
                 let result = this.update(cx, |this, cx| {
                     if scheduled && this.daemon.is_none() {
-                        this.try_connect();
+                        this.try_connect(cx);
                     }
-                    let (repaint, refresh) = this.pump_events();
+                    let (repaint, refresh) = this.pump_events(cx);
                     if scheduled || refresh {
                         this.refresh_snapshot();
                     }
@@ -192,15 +590,19 @@ impl RootView {
     /// Reconnect the command socket after a failed startup. Startup already
     /// attempted to spawn a daemon; retrying that here would launch a new
     /// process every poll interval if the daemon cannot start.
-    fn try_connect(&mut self) {
+    fn try_connect(&mut self, cx: &mut Context<Self>) {
         let Ok(mut daemon) = DaemonClient::connect() else {
             return;
         };
+        let saved_theme = self.settings.theme.clone();
         if let Ok(response) = daemon.config_get()
             && let Ok((version, settings)) = crate::config::parse_config_response(&response)
         {
             self.settings = settings;
             self.config_version = version;
+        }
+        if self.settings.theme != saved_theme {
+            self.apply_theme(cx);
         }
         self.model.default_folder = self.settings.default_directory.clone();
         if let Ok(page) = daemon.page(0, LIST_PAGE_MAX) {
@@ -219,6 +621,7 @@ impl RootView {
             self.model.downloads.apply_categories(categories);
         }
         self.model.downloads.sync_selection();
+        self.normalize_sidebar_target();
         self.model.connected = true;
         self.daemon = Some(daemon);
         self.refresh_update_status();
@@ -226,7 +629,7 @@ impl RootView {
 
     /// Apply queued listener events. Returns `(repaint, refresh)`: whether the
     /// view changed, and whether the snapshot must be reloaded from the daemon.
-    fn pump_events(&mut self) -> (bool, bool) {
+    fn pump_events(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
         let mut events = Vec::new();
         if let Some(daemon) = self.daemon.as_ref() {
             while let Some(event) = daemon.try_recv() {
@@ -260,9 +663,6 @@ impl RootView {
                 DaemonEvent::HistoryChanged => refresh = true,
                 DaemonEvent::Removed(id) => {
                     self.model.downloads.remove_row(id);
-                    if self.menu.is_some_and(|menu| menu.row_id == id) {
-                        self.menu = None;
-                    }
                 }
                 DaemonEvent::CategoriesChanged => {
                     self.refresh_categories();
@@ -275,9 +675,13 @@ impl RootView {
                         && let Ok((version, settings)) =
                             crate::config::parse_config_response(&value)
                     {
+                        let saved_theme = self.settings.theme.clone();
                         self.settings = settings;
                         self.config_version = version;
                         self.model.default_folder = self.settings.default_directory.clone();
+                        if self.settings.theme != saved_theme {
+                            self.apply_theme(cx);
+                        }
                     }
                     self.refresh_update_status();
                 }
@@ -309,13 +713,6 @@ impl RootView {
                 self.model.downloads.apply_snapshot(rows);
                 self.model.downloads.sync_selection();
                 self.model.connected = true;
-                if self
-                    .menu
-                    .as_ref()
-                    .is_some_and(|menu| self.model.downloads.row(menu.row_id).is_none())
-                {
-                    self.menu = None;
-                }
             }
             Some(Err(_)) => self.model.connected = false,
             None => {}
@@ -334,6 +731,7 @@ impl RootView {
                 .map(Category::from_record)
                 .collect::<Vec<_>>();
             self.model.downloads.apply_categories(categories);
+            self.normalize_sidebar_target();
         }
     }
 
@@ -373,19 +771,48 @@ impl RootView {
 
     /// Copy support diagnostics: version, connection state, log location, and
     /// the tail of this process's log. No download URLs or settings values.
-    pub(crate) fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = crate::logging::diagnostics(
             self.daemon.is_some() && self.model.connected,
+            self.daemon.as_ref().map(DaemonClient::protocol_version),
             self.config_version,
             self.model.downloads.rows().len(),
         );
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        window.push_notification(
+            Notification::success("Diagnostics copied to the clipboard."),
+            cx,
+        );
         tracing::info!("diagnostics copied to clipboard");
     }
 
-    /// Closes whatever overlay is on top: a modal first, then the row menu.
-    /// Mirrors the C UI, which closes every modal on Escape.
-    pub(crate) fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
+    /// Closes the topmost component dialog, if one is open. GPUI Kit's own
+    /// dialog handles Escape; this is the app-level fallback for a key action
+    /// that reaches the window root first.
+    pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            if self.settings_open {
+                self.close_settings(cx);
+            } else if self.browser_confirm.is_some() {
+                self.close_browser_confirm(cx);
+            } else if self
+                .model
+                .downloads
+                .dialogs
+                .is_open(crate::model::Dialog::DeleteConfirm)
+            {
+                self.cancel_delete_confirm(cx);
+            } else if self.model.downloads.dialogs.active.is_some() {
+                self.model.downloads.dialogs.close();
+                self.model.downloads.dialogs.details_id = None;
+                self.delete_confirm_id = None;
+                self.details = None;
+                self.dialog_error = None;
+                cx.notify();
+            }
+            window.close_dialog(cx);
+            return;
+        }
         if self.settings_open {
             self.close_settings(cx);
             return;
@@ -401,10 +828,6 @@ impl RootView {
             self.details = None;
             self.dialog_error = None;
             cx.notify();
-            return;
-        }
-        if self.menu.is_some() {
-            self.close_row_menu(cx);
         }
     }
 
@@ -447,9 +870,8 @@ impl RootView {
     pub(crate) fn pick_add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pick_folder("Choose download folder", window, cx, |this, path| {
             let add = &mut this.model.downloads.dialogs.add;
-            add.folder = path.clone();
+            add.folder = path;
             add.folder_explicit = true;
-            this.begin_text_edit(TextTarget::AddFolder, &path);
         });
     }
 
@@ -460,8 +882,7 @@ impl RootView {
             window,
             cx,
             |this, path| {
-                this.settings.default_directory = path.clone();
-                this.begin_text_edit(TextTarget::SettingsDirectory, &path);
+                this.settings.default_directory = path;
             },
         );
     }
@@ -514,88 +935,78 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system_is_dark = appearance_is_dark(window.appearance());
-        let theme = ThemeId::from_text(&self.settings.theme).resolved(system_is_dark);
-        set_active_theme(theme);
-        let palette = colors();
+        // GPUI Kit's Root applies the theme's base font as the window rem
+        // before this first frame, so report the geometry text actually uses.
+        if !self.window_metrics_logged {
+            self.window_metrics_logged = true;
+            tracing::info!(
+                display = crate::platform::display_backend(),
+                scale_factor = window.scale_factor(),
+                rem_size = %window.rem_size(),
+                "window metrics"
+            );
+        }
+        let background = cx.theme().background;
+        let foreground = cx.theme().foreground;
+        let font_family = cx.theme().font_family.clone();
+        let font_size = cx.theme().font_size;
         div()
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(color(palette.bg))
-            .text_color(color(palette.text))
-            .font_family(FONT_FAMILY)
-            .text_size(px(13.))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.dismiss_overlay(cx);
-                }
-            }))
-            .child(toolbar::topbar(
-                &self.model,
-                &self.search_focus,
-                &self.edit_state,
-                window,
-                cx,
-            ))
-            .children(super::update::update_banner(
-                &self.model,
-                self.update_banner_dismissed.as_deref(),
-                cx,
-            ))
+            .v_flex()
+            .bg(background)
+            .text_color(foreground)
+            .font_family(font_family)
+            .text_size(font_size)
+            .key_context(actions::ROOT_CONTEXT)
+            .on_action(cx.listener(Self::on_add_download))
+            .on_action(cx.listener(Self::on_settings))
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_diagnostics))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_sidebar_next))
+            .on_action(cx.listener(Self::on_sidebar_prev))
+            .on_action(cx.listener(Self::on_sidebar_first))
+            .on_action(cx.listener(Self::on_sidebar_last))
+            .on_action(cx.listener(Self::on_sidebar_activate))
+            .on_action(cx.listener(Self::on_toggle_pause))
+            .on_action(cx.listener(Self::on_delete_selected))
             .child(
-                div()
-                    .flex()
+                h_flex()
+                    .id("workspace")
+                    .items_stretch()
                     .flex_1()
-                    .min_h(px(0.))
-                    .child(sidebar::sidebar(&self.model, cx))
+                    .min_h_0()
+                    .debug_selector(|| "workspace".to_string())
+                    .child(sidebar::sidebar(
+                        &self.model,
+                        &self.sidebar_focus,
+                        self.sidebar_target,
+                        window,
+                        cx,
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
+                            .v_flex()
                             .flex_1()
-                            .min_w(px(0.))
-                            .child(toolbar::actionbar(&self.model, cx))
-                            .child(table::table(&self.model, cx)),
+                            .min_w_0()
+                            .min_h_0()
+                            .child(toolbar::topbar(&self.model, &self.search_input, cx))
+                            .children(super::update::update_banner(
+                                &self.model,
+                                self.update_banner_dismissed.as_deref(),
+                                cx,
+                            ))
+                            .child(toolbar::section_header(&self.model, cx))
+                            .child(table::download_list(
+                                &self.model,
+                                &self.list_focus,
+                                &self.list_scroll,
+                                window,
+                                cx,
+                            )),
                     ),
             )
-            .children(dialogs::add_download_dialog(
-                &self.model,
-                &self.dialog_focus,
-                &self.edit_state,
-                self.dialog_error.as_deref(),
-                window,
-                cx,
-            ))
-            .children(dialogs::browser_confirm_dialog(
-                self.browser_confirm.as_ref(),
-                &self.dialog_focus,
-                &self.edit_state,
-                window,
-                cx,
-            ))
-            .children(dialogs::details_dialog(
-                &self.model,
-                self.details.as_ref(),
-                &self.dialog_focus,
-                cx,
-            ))
-            .children(dialogs::delete_confirm_dialog(
-                &self.model,
-                &self.dialog_focus,
-                cx,
-            ))
-            .children(settings::dialog(
-                &self.settings,
-                self.settings_open,
-                self.settings_message.as_deref(),
-                self.model.update.as_ref(),
-                &self.dialog_focus,
-                &self.edit_state,
-                window,
-                cx,
-            ))
-            .children(menu::row_menu(&self.model, self.menu.as_ref(), window, cx))
+            .child(statusbar::status_bar(&self.model, cx))
     }
 }

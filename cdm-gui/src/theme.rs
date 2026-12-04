@@ -1,19 +1,15 @@
-//! Color and spacing tokens ported from `src/gui/theme.c` and
-//! `src/gui/theme.h`.
+//! Product color tokens for the desktop client.
 //!
-//! These are deliberately plain data types: no Nuklear or GPUI types leak in
-//! here, so palettes can be asserted in headless tests and converted to the
-//! view layer's color type at the edge.
+//! These are deliberately plain data types: no GPUI types leak in here, so the
+//! palettes can be asserted in headless tests and projected into GPUI Kit's
+//! semantic theme by [`crate::ui::theme_bridge`].
 //!
-//! The palettes are byte-for-byte copies of the C tables. `ThemeId::System`
-//! resolves to the light palette by default; the desktop portal lookup in
-//! `theme_detect_desktop()` belongs to the platform layer.
-
-#![allow(dead_code)] // Wired up by the GPUI views in a later migration step.
+//! [`ThemeId::System`] resolves against the OS preference; detecting that
+//! preference belongs to the platform layer.
 
 use std::fmt;
 
-/// Straight sRGB color with 8-bit channels, matching `struct nk_color`.
+/// Straight sRGB color with 8-bit channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Color {
     pub r: u8,
@@ -23,7 +19,6 @@ pub struct Color {
 }
 
 impl Color {
-    pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
     pub const BLACK: Self = Self::rgb(0, 0, 0);
     pub const WHITE: Self = Self::rgb(255, 255, 255);
 
@@ -62,7 +57,7 @@ impl fmt::Display for Color {
     }
 }
 
-/// Port of `ThemeId` from `theme.h`.
+/// Persisted theme preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeId {
     #[default]
@@ -72,7 +67,7 @@ pub enum ThemeId {
 }
 
 impl ThemeId {
-    /// Port of `theme_from_text()`: unknown values fall back to `System`.
+    /// Parse a persisted theme name; unknown values fall back to `System`.
     pub fn from_text(text: &str) -> Self {
         match text {
             "dark" => ThemeId::Dark,
@@ -107,7 +102,8 @@ impl fmt::Display for ThemeId {
     }
 }
 
-/// Port of `ThemePalette` from `theme.h`.
+/// Product palette. All fields are owned by this module and projected into
+/// GPUI Kit roles by the theme bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePalette {
     pub bg: Color,
@@ -131,66 +127,113 @@ pub struct ThemePalette {
     pub status_gold: Color,
     pub status_done: Color,
     pub status_error: Color,
+    pub status_cyan: Color,
+    /// Low-glare surfaces paired with the status/file-category foregrounds.
+    /// Raw colors live here, never in the widgets that consume the tones.
+    pub status_blue_soft: Color,
+    pub status_purple_soft: Color,
+    pub status_gold_soft: Color,
+    pub status_done_soft: Color,
+    pub status_cyan_soft: Color,
+    /// Navigation sidebar surface; distinct from the main canvas.
+    pub sidebar_bg: Color,
+    /// Selected navigation row inside the sidebar.
+    pub sidebar_active: Color,
+    /// Selected download row fill and its hairline boundary.
+    pub row_selected: Color,
+    pub row_selected_border: Color,
+    /// Count pills in the sidebar.
+    pub badge_red: Color,
+    /// Soft destructive action surface, used by the Delete file toolbar action.
+    pub danger_soft: Color,
+    pub danger_soft_text: Color,
     pub modal_clear: Color,
     pub modal_shade: Color,
 }
 
-/// Dark palette from `theme.c`; keep byte-for-byte equal to the C table.
+/// Low-glare dark palette. Foregrounds remain readable without approaching
+/// pure white, and each soft status surface stays close to the canvas.
 pub const DARK: ThemePalette = ThemePalette {
-    bg: Color::rgb(11, 15, 20),
-    surface: Color::rgb(17, 23, 34),
-    surface2: Color::rgb(22, 30, 44),
-    border: Color::rgb(35, 45, 61),
-    text: Color::rgb(232, 236, 241),
-    muted: Color::rgb(124, 138, 157),
-    accent: Color::rgb(61, 157, 207),
-    accent_dim: Color::rgb(31, 92, 128),
-    green: Color::rgb(63, 143, 95),
-    red: Color::rgb(163, 68, 72),
-    amber: Color::rgb(184, 130, 63),
-    white: Color::rgb(255, 255, 255),
-    disabled: Color::rgb(80, 93, 111),
-    accent_hover: Color::rgb(75, 171, 224),
-    status_blue: Color::rgb(61, 127, 176),
-    status_purple: Color::rgb(122, 95, 176),
-    status_orange: Color::rgb(192, 85, 63),
-    status_green: Color::rgb(63, 143, 111),
-    status_gold: Color::rgb(176, 135, 61),
-    status_done: Color::rgb(111, 189, 140),
-    status_error: Color::rgb(224, 132, 136),
+    bg: Color::rgb(19, 23, 28),
+    surface: Color::rgb(24, 29, 35),
+    surface2: Color::rgb(32, 39, 47),
+    border: Color::rgb(54, 64, 74),
+    text: Color::rgb(225, 230, 234),
+    muted: Color::rgb(148, 159, 170),
+    accent: Color::rgb(115, 157, 179),
+    accent_dim: Color::rgb(38, 54, 65),
+    green: Color::rgb(119, 169, 141),
+    red: Color::rgb(184, 99, 105),
+    amber: Color::rgb(190, 164, 116),
+    white: Color::rgb(238, 240, 242),
+    disabled: Color::rgb(103, 116, 129),
+    accent_hover: Color::rgb(137, 177, 197),
+    status_blue: Color::rgb(133, 172, 195),
+    status_purple: Color::rgb(165, 148, 184),
+    status_orange: Color::rgb(190, 137, 107),
+    status_green: Color::rgb(130, 180, 151),
+    status_gold: Color::rgb(202, 176, 127),
+    status_done: Color::rgb(119, 169, 141),
+    status_error: Color::rgb(205, 137, 140),
+    status_cyan: Color::rgb(112, 165, 169),
+    status_blue_soft: Color::rgb(29, 44, 55),
+    status_purple_soft: Color::rgb(42, 36, 50),
+    status_gold_soft: Color::rgb(47, 42, 32),
+    status_done_soft: Color::rgb(28, 45, 38),
+    status_cyan_soft: Color::rgb(27, 43, 46),
+    sidebar_bg: Color::rgb(22, 27, 32),
+    sidebar_active: Color::rgb(36, 47, 56),
+    row_selected: Color::rgb(32, 43, 52),
+    row_selected_border: Color::rgb(64, 86, 100),
+    badge_red: Color::rgb(205, 137, 140),
+    danger_soft: Color::rgb(53, 32, 36),
+    danger_soft_text: Color::rgb(205, 137, 140),
     modal_clear: Color::rgba(0, 0, 0, 0),
     modal_shade: Color::rgba(4, 6, 9, 140),
 };
 
-/// Light palette from `theme.c`; keep byte-for-byte equal to the C table.
+/// Light palette with a cool off-white canvas and equally restrained tints.
 pub const LIGHT: ThemePalette = ThemePalette {
-    bg: Color::rgb(245, 247, 250),
+    bg: Color::rgb(247, 248, 249),
     surface: Color::rgb(255, 255, 255),
-    surface2: Color::rgb(237, 241, 245),
-    border: Color::rgb(185, 197, 211),
-    text: Color::rgb(23, 36, 52),
-    muted: Color::rgb(82, 100, 122),
-    accent: Color::rgb(18, 104, 147),
-    accent_dim: Color::rgb(9, 87, 120),
-    green: Color::rgb(38, 114, 69),
-    red: Color::rgb(161, 63, 71),
-    amber: Color::rgb(138, 92, 22),
+    surface2: Color::rgb(238, 241, 243),
+    border: Color::rgb(213, 220, 224),
+    text: Color::rgb(35, 42, 47),
+    muted: Color::rgb(94, 107, 117),
+    accent: Color::rgb(70, 111, 133),
+    accent_dim: Color::rgb(220, 232, 237),
+    green: Color::rgb(58, 116, 86),
+    red: Color::rgb(155, 61, 69),
+    amber: Color::rgb(133, 105, 54),
     white: Color::rgb(255, 255, 255),
-    disabled: Color::rgb(101, 117, 138),
-    accent_hover: Color::rgb(15, 91, 130),
-    status_blue: Color::rgb(30, 91, 143),
-    status_purple: Color::rgb(99, 70, 143),
-    status_orange: Color::rgb(151, 73, 43),
-    status_green: Color::rgb(35, 111, 71),
-    status_gold: Color::rgb(130, 89, 20),
-    status_done: Color::rgb(32, 104, 62),
-    status_error: Color::rgb(150, 45, 52),
+    disabled: Color::rgb(145, 154, 161),
+    accent_hover: Color::rgb(58, 95, 115),
+    status_blue: Color::rgb(61, 105, 133),
+    status_purple: Color::rgb(113, 91, 137),
+    status_orange: Color::rgb(155, 100, 67),
+    status_green: Color::rgb(66, 128, 94),
+    status_gold: Color::rgb(117, 90, 44),
+    status_done: Color::rgb(58, 116, 86),
+    status_error: Color::rgb(170, 77, 84),
+    status_cyan: Color::rgb(48, 109, 115),
+    status_blue_soft: Color::rgb(231, 239, 244),
+    status_purple_soft: Color::rgb(239, 234, 243),
+    status_gold_soft: Color::rgb(244, 239, 227),
+    status_done_soft: Color::rgb(229, 240, 233),
+    status_cyan_soft: Color::rgb(227, 240, 241),
+    sidebar_bg: Color::rgb(240, 243, 244),
+    sidebar_active: Color::rgb(222, 231, 234),
+    row_selected: Color::rgb(228, 236, 239),
+    row_selected_border: Color::rgb(190, 208, 216),
+    badge_red: Color::rgb(170, 77, 84),
+    danger_soft: Color::rgb(248, 232, 233),
+    danger_soft_text: Color::rgb(170, 77, 84),
     modal_clear: Color::rgba(0, 0, 0, 0),
     modal_shade: Color::rgba(4, 6, 9, 140),
 };
 
-/// Palette lookup. `System` falls back to light, matching the C fallback when
-/// no desktop preference is available.
+/// Palette lookup. `System` falls back to light when no OS preference is
+/// available.
 pub fn palette(theme: ThemeId) -> &'static ThemePalette {
     match theme {
         ThemeId::Dark => &DARK,
@@ -203,7 +246,7 @@ pub fn palette_resolved(theme: ThemeId, system_is_dark: bool) -> &'static ThemeP
     palette(theme.resolved(system_is_dark))
 }
 
-/// Port of `theme_contrast_ink()`: black or white text with WCAG AA contrast
+/// Black or white text with WCAG AA contrast
 /// against an opaque sRGB background.
 pub fn contrast_ink(background: Color) -> Color {
     if background.relative_luminance() >= 0.179 {
@@ -213,96 +256,75 @@ pub fn contrast_ink(background: Color) -> Color {
     }
 }
 
-/// Port of the `THEME_ROW_*` / `THEME_COLUMN_GAP` spacing tokens.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spacing {
-    pub row_tight_spacer: f32,
-    pub row_spacer: f32,
-    pub row_wide_spacer: f32,
-    pub row_caption: f32,
-    pub row_label: f32,
-    pub row_text: f32,
-    pub row_choice: f32,
-    pub row_section: f32,
-    pub row_action: f32,
-    pub row_button: f32,
-    pub row_input: f32,
-    pub row_detail: f32,
-    pub row_preview: f32,
-    pub column_gap: f32,
-}
-
-impl Spacing {
-    pub const DEFAULT: Self = Self {
-        row_tight_spacer: 8.0,
-        row_spacer: 10.0,
-        row_wide_spacer: 12.0,
-        row_caption: 20.0,
-        row_label: 22.0,
-        row_text: 24.0,
-        row_choice: 26.0,
-        row_section: 28.0,
-        row_action: 30.0,
-        row_button: 32.0,
-        row_input: 34.0,
-        row_detail: 36.0,
-        row_preview: 100.0,
-        column_gap: 8.0,
-    };
-}
-
-impl Default for Spacing {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn dark_palette_matches_the_c_table() {
-        assert_eq!(DARK.bg, Color::rgb(11, 15, 20));
-        assert_eq!(DARK.surface, Color::rgb(17, 23, 34));
-        assert_eq!(DARK.surface2, Color::rgb(22, 30, 44));
-        assert_eq!(DARK.border, Color::rgb(35, 45, 61));
-        assert_eq!(DARK.text, Color::rgb(232, 236, 241));
-        assert_eq!(DARK.muted, Color::rgb(124, 138, 157));
-        assert_eq!(DARK.accent, Color::rgb(61, 157, 207));
-        assert_eq!(DARK.accent_dim, Color::rgb(31, 92, 128));
-        assert_eq!(DARK.green, Color::rgb(63, 143, 95));
-        assert_eq!(DARK.red, Color::rgb(163, 68, 72));
-        assert_eq!(DARK.amber, Color::rgb(184, 130, 63));
-        assert_eq!(DARK.disabled, Color::rgb(80, 93, 111));
-        assert_eq!(DARK.accent_hover, Color::rgb(75, 171, 224));
+    fn contrast_ratio(first: Color, second: Color) -> f64 {
+        let light = first.relative_luminance().max(second.relative_luminance());
+        let dark = first.relative_luminance().min(second.relative_luminance());
+        (light + 0.05) / (dark + 0.05)
     }
 
     #[test]
-    fn light_palette_matches_the_c_table() {
-        assert_eq!(LIGHT.bg, Color::rgb(245, 247, 250));
+    fn dark_palette_defines_the_low_glare_product_surface() {
+        assert_eq!(DARK.bg, Color::rgb(19, 23, 28));
+        assert_eq!(DARK.surface, Color::rgb(24, 29, 35));
+        assert_eq!(DARK.surface2, Color::rgb(32, 39, 47));
+        assert_eq!(DARK.border, Color::rgb(54, 64, 74));
+        assert_eq!(DARK.text, Color::rgb(225, 230, 234));
+        assert_eq!(DARK.muted, Color::rgb(148, 159, 170));
+        assert_eq!(DARK.accent, Color::rgb(115, 157, 179));
+        assert_eq!(DARK.accent_dim, Color::rgb(38, 54, 65));
+        assert_eq!(DARK.disabled, Color::rgb(103, 116, 129));
+        assert_eq!(DARK.accent_hover, Color::rgb(137, 177, 197));
+        assert_eq!(DARK.row_selected, Color::rgb(32, 43, 52));
+        assert_eq!(DARK.row_selected_border, Color::rgb(64, 86, 100));
+        assert_ne!(DARK.text, Color::WHITE);
+    }
+
+    #[test]
+    fn light_palette_defines_the_matching_product_surface() {
+        assert_eq!(LIGHT.bg, Color::rgb(247, 248, 249));
         assert_eq!(LIGHT.surface, Color::rgb(255, 255, 255));
-        assert_eq!(LIGHT.surface2, Color::rgb(237, 241, 245));
-        assert_eq!(LIGHT.border, Color::rgb(185, 197, 211));
-        assert_eq!(LIGHT.text, Color::rgb(23, 36, 52));
-        assert_eq!(LIGHT.muted, Color::rgb(82, 100, 122));
-        assert_eq!(LIGHT.accent, Color::rgb(18, 104, 147));
-        assert_eq!(LIGHT.accent_dim, Color::rgb(9, 87, 120));
-        assert_eq!(LIGHT.status_error, Color::rgb(150, 45, 52));
+        assert_eq!(LIGHT.surface2, Color::rgb(238, 241, 243));
+        assert_eq!(LIGHT.border, Color::rgb(213, 220, 224));
+        assert_eq!(LIGHT.text, Color::rgb(35, 42, 47));
+        assert_eq!(LIGHT.muted, Color::rgb(94, 107, 117));
+        assert_eq!(LIGHT.accent, Color::rgb(70, 111, 133));
+        assert_eq!(LIGHT.accent_dim, Color::rgb(220, 232, 237));
+        assert_eq!(LIGHT.status_error, Color::rgb(170, 77, 84));
+        assert_eq!(LIGHT.sidebar_bg, Color::rgb(240, 243, 244));
+        assert_eq!(LIGHT.row_selected, Color::rgb(228, 236, 239));
     }
 
     #[test]
-    fn status_and_modal_tokens_match_the_c_table() {
-        assert_eq!(DARK.status_blue, Color::rgb(61, 127, 176));
-        assert_eq!(DARK.status_purple, Color::rgb(122, 95, 176));
-        assert_eq!(DARK.status_orange, Color::rgb(192, 85, 63));
-        assert_eq!(DARK.status_green, Color::rgb(63, 143, 111));
-        assert_eq!(DARK.status_gold, Color::rgb(176, 135, 61));
-        assert_eq!(DARK.status_done, Color::rgb(111, 189, 140));
-        assert_eq!(DARK.status_error, Color::rgb(224, 132, 136));
-        assert_eq!(DARK.modal_clear, Color::TRANSPARENT);
+    fn status_tints_are_readable_in_both_themes() {
+        for palette in [&DARK, &LIGHT] {
+            assert!(contrast_ratio(palette.text, palette.bg) >= 7.0);
+            assert!(contrast_ratio(palette.muted, palette.bg) >= 4.5);
+            for (foreground, background) in [
+                (palette.status_blue, palette.status_blue_soft),
+                (palette.status_purple, palette.status_purple_soft),
+                (palette.status_gold, palette.status_gold_soft),
+                (palette.status_done, palette.status_done_soft),
+                (palette.status_cyan, palette.status_cyan_soft),
+                (palette.status_error, palette.danger_soft),
+            ] {
+                assert!(
+                    contrast_ratio(foreground, background) >= 4.5,
+                    "{foreground} on {background} must meet WCAG AA"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modal_tokens_match_across_both_themes() {
+        assert_eq!(DARK.modal_clear, Color::rgba(0, 0, 0, 0));
         assert_eq!(DARK.modal_shade, Color::rgba(4, 6, 9, 140));
-        assert_eq!(LIGHT.modal_shade, Color::rgba(4, 6, 9, 140));
+        assert_eq!(LIGHT.modal_clear, DARK.modal_clear);
+        assert_eq!(LIGHT.modal_shade, DARK.modal_shade);
     }
 
     #[test]
@@ -333,25 +355,5 @@ mod tests {
         // Mid gray is above the 0.179 luminance threshold.
         assert_eq!(contrast_ink(Color::rgb(128, 128, 128)), Color::BLACK);
         assert_eq!(contrast_ink(Color::rgb(60, 60, 60)), Color::WHITE);
-    }
-
-    #[test]
-    fn spacing_matches_the_c_enum() {
-        let spacing = Spacing::DEFAULT;
-        assert_eq!(spacing.row_tight_spacer, 8.0);
-        assert_eq!(spacing.row_spacer, 10.0);
-        assert_eq!(spacing.row_wide_spacer, 12.0);
-        assert_eq!(spacing.row_caption, 20.0);
-        assert_eq!(spacing.row_label, 22.0);
-        assert_eq!(spacing.row_text, 24.0);
-        assert_eq!(spacing.row_choice, 26.0);
-        assert_eq!(spacing.row_section, 28.0);
-        assert_eq!(spacing.row_action, 30.0);
-        assert_eq!(spacing.row_button, 32.0);
-        assert_eq!(spacing.row_input, 34.0);
-        assert_eq!(spacing.row_detail, 36.0);
-        assert_eq!(spacing.row_preview, 100.0);
-        assert_eq!(spacing.column_gap, 8.0);
-        assert_eq!(Spacing::default(), spacing);
     }
 }

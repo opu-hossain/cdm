@@ -1,33 +1,33 @@
-# Release checklist: 0.3.1-rc1 draft
+# Release checklist: 0.4.0-rc1 draft
 
 This checklist is for the current Linux release candidate. A checked item must reflect a completed verification run; package configuration alone is not release validation.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
 
 ## Scope
 
-- [x] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees.
-- [x] Confirm the README and release notes describe shipped Linux features and mark Windows/macOS as unsupported (2026-12-03 source review).
-- [x] Confirm browser integration is described as manual unpacked/temporary extension installation with per-user native-host registration (2026-12-03 source review).
+- [ ] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees.
+- [ ] Confirm the README and release notes describe shipped Linux features and mark Windows/macOS as unsupported (2026-12-03 source review).
+- [ ] Confirm browser integration is described as manual unpacked/temporary extension installation with per-user native-host registration (2026-12-03 source review).
 
 ## Build and runtime checks
 
-- [x] Configure and build the Release tree with `BUILD_TESTING=ON` (2026-12-03, local Arch host).
-- [x] Run the full Debug CTest suite (51/51, 2026-12-03). The Rust client suite passes `cargo test --locked` (148 passed, 2 ignored). ASan and Criterion/TSan repeats remain a user-accepted tooling exception: 24 Criterion targets abort before assertions in this environment, also reproduced outside cdm.
+- [ ] Configure and build the Release tree with `BUILD_TESTING=ON` (2026-12-03, local Arch host).
+- [ ] Run the full Debug CTest suite (51/51, 2026-12-03). The Rust client suite passes `cargo test --locked` (148 passed, 2 ignored). ASan and Criterion/TSan repeats remain a user-accepted tooling exception: 24 Criterion targets abort before assertions in this environment, also reproduced outside cdm.
 - [ ] Run `cdm daemon status`, `disable`, and `enable` in an isolated user environment; verify the output and exit codes in [daemon startup](daemon-autostart.md).
 - [ ] Start `cdm daemon` twice and verify one serving PID; restart after `SIGKILL` to check stale socket recovery.
 - [ ] Verify the installed Rust GUI (`cdm-gui`), `cdm cli` commands, and native browser host from a clean prefix. The Rust GUI unit/interaction suite passes headlessly and `cdm-gui` builds in the Fedora and Ubuntu package containers; visual interaction is still unchecked.
 - [ ] On a release desktop, inspect queue schedules/actions, category editing, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
 - [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, and URL refresh against a local HTTP server.
-- [x] Download ffmpeg-generated HLS and DASH VOD over `127.0.0.1` and verify both published outputs contain playable video and audio with ffprobe (2026-09-28).
+- [ ] Download ffmpeg-generated HLS and DASH VOD over `127.0.0.1` and verify both published outputs contain playable video and audio with ffprobe (2026-09-28).
 - [ ] Confirm direct video/HLS/DASH offers through the in-frame picker in both installed browsers; verify missing-ffmpeg behavior and that unsupported YouTube site streams are not offered.
-- [x] Confirm staged `/etc/xdg/autostart/cdm-daemon.desktop`, desktop launcher, browser extension files, `cdm-gui` (DEB/RPM), and native-host binary are present (`DESTDIR` install and DEB/RPM file-list inspection, 2026-12-03).
+- [ ] Confirm staged `/etc/xdg/autostart/cdm-daemon.desktop`, desktop launcher, browser extension files, `cdm-gui` (DEB/RPM), and native-host binary are present (`DESTDIR` install and DEB/RPM file-list inspection, 2026-12-03).
 
 ## Package checks
 
 - [ ] Build a DEB and inspect/install it on Debian or Ubuntu. A Ubuntu 24.04 container dry run built the DEB with `cdm-gui` and ran 51/51 CTest targets (2026-12-03); installation and runtime checks remain pending. Arch-host CPack generation and file-list inspection also pass.
 - [ ] Build an RPM and inspect/install it on Fedora. A Fedora 44 container dry run built the RPM with `cdm-gui` (2026-12-03); installation and runtime checks remain pending.
 - [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core and `cdm-gui`; the published Arch asset is also consumed by the `cdm-bin` AUR package.
-- [x] Verify local CPack package names and versions against `.release.toml`: `cdm-0.3.1-rc1-Linux.deb` / `.rpm`, internal version `0.3.1~rc1` (2026-12-03). Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
+- [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.4.0-rc1-Linux.deb` / `.rpm`, internal version `0.4.0~rc1`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
 - [ ] Verify the Arch PKGBUILD source checksum before publication; it currently uses `sha256sums=('SKIP')`.
 - [ ] Check each package's dependencies, file list, autostart entry, and remove/upgrade behavior.
 
@@ -55,7 +55,7 @@ After `scripts/cdm-release bump` changes the version, all checkboxes reset. Date
 
 ## Publish only after acceptance
 
-- [ ] Create the matching `v0.3.1-rc1` tag from the intended commit and verify its signature.
+- [ ] Create the matching `v0.4.0-rc1` tag from the intended commit and verify its signature.
 - [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `sha256sum -c SHA256SUMS.txt` in that directory.
 - [ ] Upload artifacts, checksums, SBOM, provenance, and release notes to the matching release.
 - [ ] Check each public download URL and installation command on a clean target.

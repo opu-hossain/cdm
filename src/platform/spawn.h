@@ -21,6 +21,26 @@ extern "C" {
 void get_self_exe_path(char *buf, size_t buf_size);
 
 /**
+ * Resolve an executable name through $PATH.
+ *
+ * Writes the first executable regular file into `buf` and returns true.
+ * An empty `name`, an empty $PATH entry, a non-executable candidate, or a
+ * result that does not fit in `buf` fails. A `name` containing a slash is
+ * treated as an explicit path.
+ */
+bool spawn_find_in_path(const char *name, char *buf, size_t buf_size);
+
+/**
+ * Ask a GUI binary which IPC protocol it speaks.
+ *
+ * Runs `<path> --ipc-version` with the display variables removed and a bounded
+ * timeout, so an older GUI cannot flash a window or block the launcher.
+ * Returns the positive protocol version it printed, or -1 when the binary is
+ * missing, times out, or prints no usable version.
+ */
+int spawn_query_ipc_protocol(const char *path, int timeout_ms);
+
+/**
  * Launch a fully detached daemon process.
  *
  * Equivalent to running `<exe_path> daemon`. Returns 0 on success.

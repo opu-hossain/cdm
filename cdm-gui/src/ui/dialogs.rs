@@ -1,26 +1,36 @@
-//! Add-download and browser-confirmation dialogs.
+//! Add-download, details, browser-confirmation, and delete-file dialogs.
 //!
-//! These are ports of `draw_add()` and `draw_confirmation()` from the C UI:
-//! the Add dialog validates an http(s) URL, exposes the advanced request
-//! options, and resets its draft after a successful enqueue; the browser
-//! dialog mirrors `docs/ui/browser-integration/confirm.html` and validates the
-//! offer before confirming it.
+//! The daemon/IPC/model layers stay authoritative; these views only render the
+//! current model state and forward intent. Every dialog is mounted through
+//! [`gpui_kit::component::WindowExt`] so GPUI Kit owns the focus trap, Escape
+//! dismissal, backdrop handling, and focus restoration.
 //!
-//! State lives in [`crate::model`] (`DialogState` / `AddDownloadDraft`). This
-//! module only owns focus handles and transient error text on [`RootView`].
+//! Text fields are component [`Input`]s; caret, selection, IME, and clipboard
+//! behavior belong to the component. The Add form keeps the C UI's validation,
+//! advanced request options, clipboard paste, and reset-after-submit rules.
 
 use crate::ipc::{AddOptions, DownloadDetails};
-use crate::model::{AddDownloadDraft, AppModel, Dialog, format_bytes, is_http_url};
-use crate::theme::ThemePalette;
-use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Stateful, Window, div,
-    prelude::*, px, relative,
+use crate::model::{AddDownloadDraft, Dialog, format_bytes, is_http_url};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, IndexPath, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    dialog::DialogFooter,
+    form::{Field, Form},
+    group_box::{GroupBox, GroupBoxVariants as _},
+    h_flex,
+    input::{InputEvent, InputState},
+    label::Label,
+    select::{SearchableVec, Select, SelectEvent, SelectState},
+    v_flex,
+};
+use gpui_kit::{
+    App, Context, Div, Entity, Focusable as _, Render, Subscription, WeakEntity, Window, div,
+    prelude::*, rems,
 };
 
 use super::RootView;
-use super::color;
-use super::colors;
-use super::editing::{CursorInfo, EditResult, EditState, TextTarget};
+use super::forms::{input_widget, new_input, normalize, sync_input};
 
 /// `IPC_BROWSER_HAS_COOKIE` / `HAS_USER_AGENT` / `HAS_REFERER`.
 pub(crate) const BROWSER_HAS_COOKIE: u32 = 1;
@@ -32,133 +42,12 @@ pub(crate) const BROWSER_MEDIA_HLS: u32 = 1;
 pub(crate) const BROWSER_MEDIA_DASH: u32 = 2;
 pub(crate) const BROWSER_MEDIA_VIDEO: u32 = 3;
 
-/// Focus handles for every dialog input. Kept on [`RootView`] so the handles
-/// survive between frames.
-pub(crate) struct DialogFocus {
-    pub add_url: FocusHandle,
-    pub add_folder: FocusHandle,
-    pub add_cookie: FocusHandle,
-    pub add_referrer: FocusHandle,
-    pub add_headers: FocusHandle,
-    pub add_sha256: FocusHandle,
-    pub add_speed: FocusHandle,
-    pub browser_filename: FocusHandle,
-    pub browser_folder: FocusHandle,
-    pub settings_directory: FocusHandle,
-    pub settings_proxy_url: FocusHandle,
-    pub settings_proxy_user: FocusHandle,
-    pub settings_proxy_password: FocusHandle,
-    pub settings_user_agent: FocusHandle,
-    pub settings_max_concurrent: FocusHandle,
-    pub settings_retry_attempts: FocusHandle,
-    pub settings_retry_base: FocusHandle,
-    pub settings_retry_max: FocusHandle,
-    pub settings_max_speed: FocusHandle,
-    pub settings_max_connections: FocusHandle,
-    pub settings_connect_timeout: FocusHandle,
-    pub settings_transfer_timeout: FocusHandle,
-    pub settings_update_interval: FocusHandle,
-    pub settings_update_base_url: FocusHandle,
-    pub settings_update_pinned_version: FocusHandle,
-    pub details: FocusHandle,
-    pub delete_confirm: FocusHandle,
-}
-
-impl DialogFocus {
-    pub(crate) fn new(cx: &mut Context<RootView>) -> Self {
-        Self {
-            add_url: cx.focus_handle(),
-            add_folder: cx.focus_handle(),
-            add_cookie: cx.focus_handle(),
-            add_referrer: cx.focus_handle(),
-            add_headers: cx.focus_handle(),
-            add_sha256: cx.focus_handle(),
-            add_speed: cx.focus_handle(),
-            browser_filename: cx.focus_handle(),
-            browser_folder: cx.focus_handle(),
-            settings_directory: cx.focus_handle(),
-            settings_proxy_url: cx.focus_handle(),
-            settings_proxy_user: cx.focus_handle(),
-            settings_proxy_password: cx.focus_handle(),
-            settings_user_agent: cx.focus_handle(),
-            settings_max_concurrent: cx.focus_handle(),
-            settings_retry_attempts: cx.focus_handle(),
-            settings_retry_base: cx.focus_handle(),
-            settings_retry_max: cx.focus_handle(),
-            settings_max_speed: cx.focus_handle(),
-            settings_max_connections: cx.focus_handle(),
-            settings_connect_timeout: cx.focus_handle(),
-            settings_transfer_timeout: cx.focus_handle(),
-            settings_update_interval: cx.focus_handle(),
-            settings_update_base_url: cx.focus_handle(),
-            settings_update_pinned_version: cx.focus_handle(),
-            details: cx.focus_handle(),
-            delete_confirm: cx.focus_handle(),
-        }
-    }
-}
-
-/// Which Add-download text input received a key event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AddField {
-    Url,
-    Folder,
-    Cookie,
-    Referrer,
-    Headers,
-    Sha256,
-    SpeedLimit,
-}
-
-impl AddField {
-    fn capacity(self) -> usize {
-        self.target().capacity()
-    }
-
-    fn value_mut(self, draft: &mut AddDownloadDraft) -> &mut String {
-        match self {
-            AddField::Url => &mut draft.url,
-            AddField::Folder => &mut draft.folder,
-            AddField::Cookie => &mut draft.cookie,
-            AddField::Referrer => &mut draft.referrer,
-            AddField::Headers => &mut draft.headers,
-            AddField::Sha256 => &mut draft.sha256,
-            AddField::SpeedLimit => &mut draft.speed_limit_text,
-        }
-    }
-
-    fn target(self) -> TextTarget {
-        match self {
-            AddField::Url => TextTarget::AddUrl,
-            AddField::Folder => TextTarget::AddFolder,
-            AddField::Cookie => TextTarget::AddCookie,
-            AddField::Referrer => TextTarget::AddReferrer,
-            AddField::Headers => TextTarget::AddHeaders,
-            AddField::Sha256 => TextTarget::AddSha256,
-            AddField::SpeedLimit => TextTarget::AddSpeed,
-        }
-    }
-}
-
-/// Which browser-confirmation text input received a key event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BrowserField {
-    Filename,
-    Folder,
-}
-
-impl BrowserField {
-    fn capacity(self) -> usize {
-        self.target().capacity()
-    }
-
-    fn target(self) -> TextTarget {
-        match self {
-            BrowserField::Filename => TextTarget::BrowserFilename,
-            BrowserField::Folder => TextTarget::BrowserFolder,
-        }
-    }
-}
+/// Dialog widths in rem so the forms scale with the theme base font. The
+/// values are the narrowest widths that keep field labels and footer actions
+/// on one line at the default product base font.
+const ADD_DIALOG_WIDTH_REMS: f32 = 44.5;
+const BROWSER_DIALOG_WIDTH_REMS: f32 = 41.5;
+const DETAILS_DIALOG_WIDTH_REMS: f32 = 47.7;
 
 /// A minimal stand-in for `IpcBrowserOffer`, enough to render the confirmation
 /// popup before the IPC client is wired in.
@@ -217,18 +106,65 @@ impl BrowserConfirmState {
 // ---------------------------------------------------------------------------
 
 impl RootView {
-    /// Opens the Add-download modal and focuses the URL field.
+    /// Opens the Add-download dialog and focuses the URL field.
     pub(crate) fn open_add_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_folder = self.model.default_folder.clone();
         let add = &mut self.model.downloads.dialogs.add;
         if add.folder.is_empty() {
             add.folder = default_folder;
         }
+        let draft = add.clone();
         self.model.downloads.dialogs.open(Dialog::AddDownload);
         self.dialog_error = None;
-        let url = self.model.downloads.dialogs.add.url.clone();
-        self.begin_text_edit(TextTarget::AddUrl, &url);
-        window.focus(&self.dialog_focus.add_url, cx);
+
+        let queues = self.model.downloads.queues().to_vec();
+        let width = rems(ADD_DIALOG_WIDTH_REMS).to_pixels(window.rem_size());
+        let root = cx.entity();
+        let weak = root.downgrade();
+        let view = cx.new(|cx| AddDownloadDialog::new(root, &draft, queues, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let weak_submit = weak.clone();
+            dialog
+                .title("New download")
+                .w(width)
+                .child(view.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(div().debug_selector(|| "add-cancel".to_string()).child(
+                            Button::new("add-cancel").label("Cancel").on_click({
+                                let weak = weak.clone();
+                                move |_, window, cx| {
+                                    if let Some(root) = weak.upgrade() {
+                                        root.update(cx, |root, cx| root.close_add_download(cx));
+                                    }
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "add-download-submit".to_string())
+                                .child(
+                                    Button::new("add-submit")
+                                        .label("Download")
+                                        .primary()
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(root) = weak_submit.upgrade() {
+                                                root.update(cx, |root, cx| {
+                                                    root.submit_add_download(window, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    if let Some(root) = weak.upgrade() {
+                        root.update(cx, |root, cx| root.close_add_download(cx));
+                    }
+                })
+        });
         cx.notify();
     }
 
@@ -238,46 +174,9 @@ impl RootView {
         cx.notify();
     }
 
-    pub(crate) fn toggle_add_advanced(&mut self, cx: &mut Context<Self>) {
-        let add = &mut self.model.downloads.dialogs.add;
-        add.advanced = !add.advanced;
-        cx.notify();
-    }
-
-    /// Routes a key press into the active Add-download field.
-    pub(crate) fn edit_add_field(
-        &mut self,
-        field: AddField,
-        event: &KeyDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                self.close_add_download(cx);
-                return;
-            }
-            "enter" => {
-                self.submit_add_download(cx);
-                return;
-            }
-            _ => {}
-        }
-        let draft = &mut self.model.downloads.dialogs.add;
-        let current = field.value_mut(draft).clone();
-        if let EditResult::Changed(value) =
-            self.edit_text(field.target(), &current, field.capacity(), event, cx)
-        {
-            *field.value_mut(&mut self.model.downloads.dialogs.add) = value;
-            if field == AddField::Folder {
-                self.model.downloads.dialogs.add.folder_explicit = true;
-            }
-        }
-        cx.notify();
-    }
-
     /// Validates the draft, enqueues it through the daemon, then resets the
     /// form. In preview mode (no daemon) it falls back to a local row.
-    pub(crate) fn submit_add_download(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_add_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.model.downloads.dialogs.add.validate() {
             Ok(speed_limit) => {
                 let add = &self.model.downloads.dialogs.add;
@@ -311,6 +210,7 @@ impl RootView {
                                 .add_local_row(outcome.id, url, dest_path);
                         }
                         self.finish_add_success();
+                        window.close_dialog(cx);
                     }
                     Some(Ok(_)) => {
                         self.dialog_error = Some("The daemon rejected the download.".to_string());
@@ -326,6 +226,7 @@ impl RootView {
                         let id = self.next_local_id();
                         self.model.downloads.add_local_row(id, url, dest_path);
                         self.finish_add_success();
+                        window.close_dialog(cx);
                     }
                 }
             }
@@ -343,7 +244,7 @@ impl RootView {
         self.dialog_error = None;
     }
 
-    /// Opens the browser confirmation popup with a pending offer.
+    /// Opens the browser confirmation dialog with a pending offer.
     #[allow(dead_code)] // Called by the browser-popup entry point once offers are wired.
     pub(crate) fn open_browser_confirm(
         &mut self,
@@ -353,13 +254,57 @@ impl RootView {
     ) {
         let default_folder = self.model.default_folder.clone();
         self.browser_confirm = Some(BrowserConfirmState::new(offer, default_folder));
-        let filename = self
+        let state = self
             .browser_confirm
-            .as_ref()
-            .map(|state| state.offer.filename.clone())
-            .unwrap_or_default();
-        self.begin_text_edit(TextTarget::BrowserFilename, &filename);
-        window.focus(&self.dialog_focus.browser_filename, cx);
+            .clone()
+            .expect("browser confirm state was just set");
+        let width = rems(BROWSER_DIALOG_WIDTH_REMS).to_pixels(window.rem_size());
+        let root = cx.entity();
+        let weak = root.downgrade();
+        let view = cx.new(|cx| BrowserConfirmDialog::new(root, &state, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let weak_submit = weak.clone();
+            dialog
+                .title("Browser download")
+                .w(width)
+                .child(view.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(div().debug_selector(|| "browser-cancel".to_string()).child(
+                            Button::new("browser-cancel").label("Cancel").on_click({
+                                let weak = weak.clone();
+                                move |_, window, cx| {
+                                    if let Some(root) = weak.upgrade() {
+                                        root.update(cx, |root, cx| root.close_browser_confirm(cx));
+                                    }
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "browser-confirm-submit".to_string())
+                                .child(
+                                    Button::new("browser-submit")
+                                        .label("Download")
+                                        .primary()
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(root) = weak_submit.upgrade() {
+                                                root.update(cx, |root, cx| {
+                                                    root.submit_browser_confirm(window, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    if let Some(root) = weak.upgrade() {
+                        root.update(cx, |root, cx| root.close_browser_confirm(cx));
+                    }
+                })
+        });
         cx.notify();
     }
 
@@ -368,44 +313,8 @@ impl RootView {
         cx.notify();
     }
 
-    pub(crate) fn edit_browser_field(
-        &mut self,
-        field: BrowserField,
-        event: &KeyDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                self.close_browser_confirm(cx);
-                return;
-            }
-            "enter" => {
-                self.submit_browser_confirm(cx);
-                return;
-            }
-            _ => {}
-        }
-        let Some(state) = self.browser_confirm.as_mut() else {
-            return;
-        };
-        let current = match field {
-            BrowserField::Filename => state.offer.filename.clone(),
-            BrowserField::Folder => state.folder.clone(),
-        };
-        if let EditResult::Changed(value) =
-            self.edit_text(field.target(), &current, field.capacity(), event, cx)
-            && let Some(state) = self.browser_confirm.as_mut()
-        {
-            match field {
-                BrowserField::Filename => state.offer.filename = value,
-                BrowserField::Folder => state.folder = value,
-            }
-        }
-        cx.notify();
-    }
-
     /// Confirms the offer through the daemon, or locally in preview mode.
-    pub(crate) fn submit_browser_confirm(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_browser_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.browser_confirm.as_ref() else {
             return;
         };
@@ -437,6 +346,7 @@ impl RootView {
                         .add_local_row(outcome.id, url, dest_path);
                 }
                 self.browser_confirm = None;
+                window.close_dialog(cx);
             }
             Some(Ok(_)) => {
                 if let Some(state) = self.browser_confirm.as_mut() {
@@ -458,6 +368,7 @@ impl RootView {
                 let id = self.next_local_id();
                 self.model.downloads.add_local_row(id, url, dest_path);
                 self.browser_confirm = None;
+                window.close_dialog(cx);
             }
         }
         cx.notify();
@@ -474,8 +385,14 @@ impl RootView {
             .saturating_add(1)
     }
 
-    /// Opens the "delete file" confirmation for a row.
-    pub(crate) fn open_delete_confirm(&mut self, id: u32, cx: &mut Context<Self>) {
+    /// Opens the "delete file" confirmation for a row. The commit action is a
+    /// danger button and the title names the object being deleted.
+    pub(crate) fn open_delete_confirm(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self
             .model
             .downloads
@@ -485,9 +402,82 @@ impl RootView {
             return;
         };
         let dialogs = &mut self.model.downloads.dialogs;
-        dialogs.delete_confirm_path = path;
+        dialogs.delete_confirm_path.clone_from(&path);
         dialogs.open(Dialog::DeleteConfirm);
         self.delete_confirm_id = Some(id);
+
+        let filename = path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&path)
+            .to_string();
+        let weak = cx.entity().downgrade();
+        let weak_ok = weak.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak_ok = weak_ok.clone();
+            let weak_close = weak_ok.clone();
+            alert
+                .icon(IconName::TriangleAlert)
+                .title(format!("Delete \"{filename}\"?"))
+                .description(
+                    "This removes the download record and deletes the file from disk. \
+                     This cannot be undone.",
+                )
+                .ok_text("Delete file")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    if let Some(root) = weak_ok.upgrade() {
+                        root.update(cx, |root, cx| root.confirm_delete_file(cx));
+                    }
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    if let Some(root) = weak_close.upgrade() {
+                        root.update(cx, |root, cx| root.cancel_delete_confirm(cx));
+                    }
+                })
+        });
+        cx.notify();
+    }
+
+    /// Shows the row plus the daemon's persisted request options
+    /// (`MSG_GET_DETAILS_V2`).
+    pub(crate) fn show_details(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.details = None;
+        self.model.downloads.dialogs.open_details(id);
+        self.load_details(id);
+        let row = self.model.downloads.row(id).cloned();
+        let details = self.details.clone();
+        let width = rems(DETAILS_DIALOG_WIDTH_REMS).to_pixels(window.rem_size());
+        let weak = cx.entity().downgrade();
+        let weak_close = weak.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let weak_close = weak_close.clone();
+            let weak_button = weak.clone();
+            dialog
+                .title("Download details")
+                .w(width)
+                .child(details_body(row.as_ref(), details.as_ref(), cx))
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("details-close").label("Close").on_click(
+                            move |_, window, cx| {
+                                if let Some(root) = weak_button.upgrade() {
+                                    root.update(cx, |root, cx| root.close_details(cx));
+                                }
+                                window.close_dialog(cx);
+                            },
+                        ),
+                    ),
+                )
+                .on_close(move |_, _, cx| {
+                    if let Some(root) = weak_close.upgrade() {
+                        root.update(cx, |root, cx| root.close_details(cx));
+                    }
+                })
+        });
         cx.notify();
     }
 
@@ -527,7 +517,649 @@ impl RootView {
 }
 
 // ---------------------------------------------------------------------------
-// Pure helpers
+// Add-download dialog
+// ---------------------------------------------------------------------------
+
+/// Per-field identity for mirroring the component inputs into the draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddField {
+    Url,
+    Folder,
+    Cookie,
+    Referrer,
+    Headers,
+    Sha256,
+    SpeedLimit,
+}
+
+impl AddField {
+    fn capacity(self) -> usize {
+        match self {
+            Self::Url | Self::Referrer => 2048,
+            Self::Folder | Self::Cookie => 1024,
+            Self::Headers => 4096,
+            Self::Sha256 => 65,
+            Self::SpeedLimit => 16,
+        }
+    }
+
+    fn numeric(self) -> bool {
+        self == Self::SpeedLimit
+    }
+
+    fn value_mut(self, draft: &mut AddDownloadDraft) -> &mut String {
+        match self {
+            Self::Url => &mut draft.url,
+            Self::Folder => &mut draft.folder,
+            Self::Cookie => &mut draft.cookie,
+            Self::Referrer => &mut draft.referrer,
+            Self::Headers => &mut draft.headers,
+            Self::Sha256 => &mut draft.sha256,
+            Self::SpeedLimit => &mut draft.speed_limit_text,
+        }
+    }
+}
+
+struct AddDownloadDialog {
+    root: WeakEntity<RootView>,
+    url: Entity<InputState>,
+    folder: Entity<InputState>,
+    cookie: Entity<InputState>,
+    referrer: Entity<InputState>,
+    headers: Entity<InputState>,
+    sha256: Entity<InputState>,
+    speed: Entity<InputState>,
+    queue: Entity<SelectState<SearchableVec<String>>>,
+    _subscriptions: Vec<Subscription>,
+    _root_subscription: Subscription,
+}
+
+impl AddDownloadDialog {
+    fn new(
+        root: Entity<RootView>,
+        draft: &AddDownloadDraft,
+        queues: Vec<crate::model::Queue>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut queue_items = queues
+            .iter()
+            .map(|queue| queue.name.clone())
+            .collect::<Vec<_>>();
+        if queue_items.is_empty() {
+            queue_items.push("Default queue".to_string());
+        }
+        let selected = queues
+            .iter()
+            .position(|queue| queue.id == draft.queue_id)
+            .or_else(|| (draft.queue_id == 0 && queues.is_empty()).then_some(0))
+            .unwrap_or(0);
+        let queue = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(queue_items),
+                Some(IndexPath::new(selected)),
+                window,
+                cx,
+            )
+        });
+        let root_subscription = cx.observe(&root, |_, _, cx| cx.notify());
+
+        let mut subscriptions = Vec::new();
+        let url = new_input(window, cx, &draft.url, "https://example.com/file.zip");
+        let folder = new_input(window, cx, &draft.folder, "/home/user/Downloads");
+        let cookie = new_input(window, cx, &draft.cookie, "session=…");
+        let referrer = new_input(window, cx, &draft.referrer, "https://example.com/page");
+        let headers = new_input(window, cx, &draft.headers, "Authorization: Bearer …");
+        let sha256 = new_input(window, cx, &draft.sha256, "Optional checksum");
+        let speed = new_input(window, cx, &draft.speed_limit_text, "0");
+
+        bind_input(cx, window, &url, AddField::Url, &mut subscriptions);
+        bind_input(cx, window, &folder, AddField::Folder, &mut subscriptions);
+        bind_input(cx, window, &cookie, AddField::Cookie, &mut subscriptions);
+        bind_input(
+            cx,
+            window,
+            &referrer,
+            AddField::Referrer,
+            &mut subscriptions,
+        );
+        bind_input(cx, window, &headers, AddField::Headers, &mut subscriptions);
+        bind_input(cx, window, &sha256, AddField::Sha256, &mut subscriptions);
+        bind_input(cx, window, &speed, AddField::SpeedLimit, &mut subscriptions);
+        subscriptions.push(cx.subscribe(
+            &queue,
+            |this, _, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if let SelectEvent::Confirm(Some(name)) = event {
+                    this.set_queue(name.clone(), cx);
+                }
+            },
+        ));
+
+        Self {
+            root: root.downgrade(),
+            url,
+            folder,
+            cookie,
+            referrer,
+            headers,
+            sha256,
+            speed,
+            queue,
+            _subscriptions: subscriptions,
+            _root_subscription: root_subscription,
+        }
+    }
+
+    fn changed(
+        &mut self,
+        field: AddField,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = input.read(cx).value().to_string();
+        let value = normalize(field.numeric(), field.capacity(), &value);
+        if value != input.read(cx).value() {
+            input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+        }
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                *field.value_mut(&mut root.model.downloads.dialogs.add) = value;
+                if field == AddField::Folder {
+                    root.model.downloads.dialogs.add.folder_explicit = true;
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    fn set_queue(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                let queue_id = if name == "Default queue" {
+                    0
+                } else {
+                    root.model
+                        .downloads
+                        .queues()
+                        .iter()
+                        .find(|queue| queue.name == name)
+                        .map(|queue| queue.id)
+                        .unwrap_or(0)
+                };
+                root.model.downloads.dialogs.add.queue_id = queue_id;
+                cx.notify();
+            });
+        }
+    }
+
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        root.update(cx, |root, cx| root.pick_add_folder(window, cx));
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| root.submit_add_download(window, cx));
+        }
+    }
+}
+
+fn bind_input(
+    cx: &mut Context<AddDownloadDialog>,
+    window: &mut Window,
+    input: &Entity<InputState>,
+    field: AddField,
+    subscriptions: &mut Vec<Subscription>,
+) {
+    subscriptions.push(cx.subscribe_in(
+        input,
+        window,
+        move |this, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => this.changed(field, input, window, cx),
+            InputEvent::Focus if field == AddField::Folder => {
+                if let Some(root) = this.root.upgrade() {
+                    root.update(cx, |root, cx| {
+                        root.model.downloads.dialogs.add.folder_explicit = true;
+                        cx.notify();
+                    });
+                }
+            }
+            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            _ => {}
+        },
+    ));
+}
+
+impl Render for AddDownloadDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (draft, error) = self
+            .root
+            .upgrade()
+            .map(|root| {
+                root.read_with(cx, |root, _| {
+                    (
+                        root.model.downloads.dialogs.add.clone(),
+                        root.dialog_error.clone(),
+                    )
+                })
+            })
+            .unwrap_or_default();
+        sync_input(&self.url, &draft.url, window, cx);
+        sync_input(&self.folder, &draft.folder, window, cx);
+        sync_input(&self.cookie, &draft.cookie, window, cx);
+        sync_input(&self.referrer, &draft.referrer, window, cx);
+        sync_input(&self.headers, &draft.headers, window, cx);
+        sync_input(&self.sha256, &draft.sha256, window, cx);
+        sync_input(&self.speed, &draft.speed_limit_text, window, cx);
+        let advanced = draft.advanced;
+
+        let mut form = Form::vertical()
+            .child(
+                Field::new()
+                    .label("URL")
+                    .child(input_widget("add-url", &self.url)),
+            )
+            .child(
+                Field::new().label("Save to").child(
+                    h_flex()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .on_mouse_down(
+                                    gpui_kit::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(root) = this.root.upgrade() {
+                                            root.update(cx, |root, cx| {
+                                                root.model.downloads.dialogs.add.folder_explicit =
+                                                    true;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                                )
+                                .child(input_widget("add-folder", &self.folder)),
+                        )
+                        .child(
+                            div().debug_selector(|| "add-browse".to_string()).child(
+                                Button::new("add-browse").label("Choose folder").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.pick_folder(window, cx);
+                                    }),
+                                ),
+                            ),
+                        ),
+                ),
+            )
+            .child(
+                Field::new().label_indent(false).child(
+                    div()
+                        .debug_selector(|| "add-toggle-advanced".to_string())
+                        .child(
+                            Checkbox::new("add-toggle-advanced")
+                                .checked(advanced)
+                                .label("Show advanced options")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    if let Some(root) = this.root.upgrade() {
+                                        root.update(cx, |root, cx| {
+                                            root.model.downloads.dialogs.add.advanced = *checked;
+                                            cx.notify();
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            );
+
+        if advanced {
+            form = form.child(
+                Field::new().label_indent(false).child(
+                    GroupBox::new()
+                        .id("add-advanced-options")
+                        .title("Advanced options")
+                        .outline()
+                        .child(
+                            Form::vertical()
+                                .child(
+                                    Field::new()
+                                        .label("Cookie")
+                                        .child(input_widget("add-cookie", &self.cookie)),
+                                )
+                                .child(
+                                    Field::new()
+                                        .label("Referrer")
+                                        .child(input_widget("add-referrer", &self.referrer)),
+                                )
+                                .child(
+                                    Field::new()
+                                        .label("Extra headers")
+                                        .child(input_widget("add-headers", &self.headers)),
+                                )
+                                .child(
+                                    Field::new()
+                                        .label("SHA-256")
+                                        .child(input_widget("add-sha256", &self.sha256)),
+                                )
+                                .child(
+                                    Field::new().label("Queue").child(
+                                        div()
+                                            .debug_selector(|| "add-queue".to_string())
+                                            .w_full()
+                                            .child(
+                                                Select::new(&self.queue)
+                                                    .id("add-queue")
+                                                    .accessibility_label("Queue")
+                                                    .w_full(),
+                                            ),
+                                    ),
+                                )
+                                .child(
+                                    Field::new()
+                                        .label("Speed limit (bytes/sec, 0 = unlimited)")
+                                        .child(input_widget("add-speed", &self.speed)),
+                                ),
+                        ),
+                ),
+            );
+        }
+
+        let error =
+            error.map(|message| Label::new(message).text_sm().text_color(cx.theme().danger));
+
+        div().id("add-fields").p_4().child(
+            v_flex()
+                .gap_3()
+                .when_some(error, |this, error| this.child(error))
+                .child(form),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Browser confirmation dialog
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserField {
+    Filename,
+    Folder,
+}
+
+struct BrowserConfirmDialog {
+    root: WeakEntity<RootView>,
+    filename: Entity<InputState>,
+    folder: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+    _root_subscription: Subscription,
+}
+
+impl BrowserConfirmDialog {
+    fn new(
+        root: Entity<RootView>,
+        state: &BrowserConfirmState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filename = new_input(window, cx, &state.offer.filename, "file.zip");
+        let folder = new_input(window, cx, &state.folder, "/home/user/Downloads");
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &filename,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.changed(BrowserField::Filename, input, window, cx),
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &folder,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.changed(BrowserField::Folder, input, window, cx),
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                _ => {}
+            },
+        ));
+        let root_subscription = cx.observe(&root, |_, _, cx| cx.notify());
+        Self {
+            root: root.downgrade(),
+            filename,
+            folder,
+            _subscriptions: subscriptions,
+            _root_subscription: root_subscription,
+        }
+    }
+
+    fn changed(
+        &mut self,
+        field: BrowserField,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = input.read(cx).value().to_string();
+        let capacity = match field {
+            BrowserField::Filename => 2048,
+            BrowserField::Folder => 1024,
+        };
+        let value = normalize(false, capacity, &value);
+        if value != input.read(cx).value() {
+            input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+        }
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                if let Some(state) = root.browser_confirm.as_mut() {
+                    match field {
+                        BrowserField::Filename => state.offer.filename = value,
+                        BrowserField::Folder => state.folder = value,
+                    }
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| root.submit_browser_confirm(window, cx));
+        }
+    }
+}
+
+impl Render for BrowserConfirmDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(state) = self
+            .root
+            .upgrade()
+            .and_then(|root| root.read_with(cx, |root, _| root.browser_confirm.clone()))
+        else {
+            return div().id("browser-fields").size_full();
+        };
+        sync_input(&self.filename, &state.offer.filename, window, cx);
+        sync_input(&self.folder, &state.folder, window, cx);
+        let muted = cx.theme().muted_foreground;
+
+        let mut body = v_flex()
+            .gap_3()
+            .child(Label::new("Review download").text_xl().font_semibold());
+        if let Some(media) = media_label(state.offer.media_kind) {
+            body = body.child(Label::new(media).text_sm().text_color(muted));
+        }
+        body = body
+            .child(
+                Field::new().label("Download URL").child(
+                    Label::new(state.offer.url.clone())
+                        .text_sm()
+                        .text_color(muted),
+                ),
+            )
+            .child(
+                Field::new()
+                    .label("Save as")
+                    .child(input_widget("browser-filename", &self.filename)),
+            )
+            .child(
+                Field::new().label("Destination folder").child(
+                    h_flex()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(input_widget("browser-folder", &self.folder)),
+                        )
+                        .child(
+                            div().debug_selector(|| "browser-browse".to_string()).child(
+                                Button::new("browser-browse").label("Browse…").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.folder.read(cx).focus_handle(cx), cx);
+                                    }),
+                                ),
+                            ),
+                        ),
+                ),
+            )
+            .child(
+                Label::new(file_size_label(state.offer.total_bytes))
+                    .text_sm()
+                    .text_color(muted),
+            );
+        for line in context_lines(state.offer.context_flags) {
+            body = body.child(Label::new(line).text_sm().text_color(muted));
+        }
+        let error = state.error.clone().or_else(|| {
+            state
+                .duplicate
+                .then(|| "This URL is already in the queue.".to_string())
+        });
+
+        div().id("browser-fields").p_4().child(
+            v_flex()
+                .gap_3()
+                .child(body)
+                .when_some(error, |this, error| {
+                    this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
+                }),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Details and delete-file confirmation
+// ---------------------------------------------------------------------------
+
+fn details_body(
+    row: Option<&crate::model::DownloadRow>,
+    details: Option<&DownloadDetails>,
+    cx: &mut App,
+) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let mut body = v_flex().gap_3().w_full();
+    match row {
+        Some(row) => {
+            let eta = if row.has_v2 {
+                crate::model::format_eta(row.eta_seconds)
+            } else {
+                "—".to_string()
+            };
+            for (label, value) in [
+                ("Status", row.status.as_str().to_string()),
+                ("URL", row.url.clone()),
+                ("Destination", row.dest_path.clone()),
+                (
+                    "Progress",
+                    format!("{:.1}%", row.progress.clamp(0.0, 1.0) * 100.0),
+                ),
+                (
+                    "Transferred",
+                    format!(
+                        "{} / {}",
+                        format_bytes(row.bytes_received),
+                        format_bytes(row.total_bytes)
+                    ),
+                ),
+                ("Speed", format!("{}/s", format_bytes(row.speed_bps))),
+                ("ETA", eta),
+            ] {
+                body = body.child(detail_line(label, &value, cx));
+            }
+            if !row.error.is_empty() {
+                body = body.child(detail_line("Error", &row.error, cx));
+            }
+        }
+        None => {
+            body = body.child(
+                Label::new("This download is no longer in the list.")
+                    .text_sm()
+                    .text_color(muted),
+            );
+        }
+    }
+
+    if let Some(details) = details {
+        let mut options = vec![
+            ("Speed limit", format!("{} B/s", details.speed_limit_bps)),
+            ("Cookie", details.cookie.clone()),
+            ("Referrer", details.referrer.clone()),
+            ("Extra headers", details.extra_headers.clone()),
+            ("Expected SHA-256", details.expected_sha256.clone()),
+            ("Auth user", details.auth_user.clone()),
+        ];
+        if !details.auth_user.is_empty() || details.has_password {
+            options.push((
+                "Password",
+                if details.has_password {
+                    "stored".to_string()
+                } else {
+                    "not set".to_string()
+                },
+            ));
+        }
+        for (label, value) in options {
+            if value.is_empty() {
+                continue;
+            }
+            body = body.child(detail_line(label, &value, cx));
+        }
+    } else if row.is_some() {
+        body = body.child(
+            Label::new("Request options are unavailable.")
+                .text_sm()
+                .text_color(muted),
+        );
+    }
+
+    div().id("details-fields").p_4().child(body)
+}
+
+fn detail_line(label: &'static str, value: &str, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let foreground = cx.theme().foreground;
+    v_flex()
+        .gap_1()
+        .child(
+            Label::new(label)
+                .text_sm()
+                .font_semibold()
+                .text_color(muted),
+        )
+        .child(
+            Label::new(value.to_string())
+                .text_sm()
+                .text_color(foreground),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Shared widgets and pure helpers
 // ---------------------------------------------------------------------------
 
 /// `filename_valid()`: a plain file name, never `.`/`..` or a path.
@@ -674,1073 +1306,6 @@ fn file_size_label(total_bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Add-download modal
-// ---------------------------------------------------------------------------
-
-pub(super) fn add_download_dialog(
-    model: &AppModel,
-    focus: &DialogFocus,
-    edit: &EditState,
-    error: Option<&str>,
-    window: &Window,
-    cx: &mut Context<RootView>,
-) -> Option<Stateful<Div>> {
-    if !model.downloads.dialogs.is_open(Dialog::AddDownload) {
-        return None;
-    }
-
-    let palette = colors();
-    let draft = &model.downloads.dialogs.add;
-    let advanced = draft.advanced;
-
-    let mut body = div()
-        .id("add-fields")
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .flex_1()
-        .min_h(px(0.))
-        .px(px(20.))
-        .py(px(14.))
-        .overflow_y_scroll()
-        .child(text_field(
-            "add-url",
-            TextTarget::AddUrl,
-            "URL",
-            &draft.url,
-            "https://example.com/file.zip",
-            &focus.add_url,
-            edit,
-            window,
-            move |this, event, cx| this.edit_add_field(AddField::Url, event, cx),
-            cx,
-        ))
-        .child(field_label("Save to", palette))
-        .child(
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(
-                    text_input(
-                        "add-folder",
-                        TextTarget::AddFolder,
-                        &draft.folder,
-                        "",
-                        &focus.add_folder,
-                        edit,
-                        window,
-                        move |this, event, cx| this.edit_add_field(AddField::Folder, event, cx),
-                        cx,
-                    )
-                    .flex_1()
-                    .min_w(px(0.)),
-                )
-                .child({
-                    dialog_button(
-                        "add-browse",
-                        "Choose folder",
-                        false,
-                        cx,
-                        move |this, window, cx| {
-                            this.pick_add_folder(window, cx);
-                        },
-                    )
-                }),
-        )
-        .child(advanced_toggle(advanced, cx));
-
-    if advanced {
-        body = body
-            .child(text_field(
-                "add-cookie",
-                TextTarget::AddCookie,
-                "Cookie",
-                &draft.cookie,
-                "session=…",
-                &focus.add_cookie,
-                edit,
-                window,
-                move |this, event, cx| this.edit_add_field(AddField::Cookie, event, cx),
-                cx,
-            ))
-            .child(text_field(
-                "add-referrer",
-                TextTarget::AddReferrer,
-                "Referrer",
-                &draft.referrer,
-                "https://example.com/page",
-                &focus.add_referrer,
-                edit,
-                window,
-                move |this, event, cx| this.edit_add_field(AddField::Referrer, event, cx),
-                cx,
-            ))
-            .child(text_field(
-                "add-headers",
-                TextTarget::AddHeaders,
-                "Extra headers",
-                &draft.headers,
-                "Authorization: Bearer …",
-                &focus.add_headers,
-                edit,
-                window,
-                move |this, event, cx| this.edit_add_field(AddField::Headers, event, cx),
-                cx,
-            ))
-            .child(text_field(
-                "add-sha256",
-                TextTarget::AddSha256,
-                "SHA-256",
-                &draft.sha256,
-                "Optional checksum",
-                &focus.add_sha256,
-                edit,
-                window,
-                move |this, event, cx| this.edit_add_field(AddField::Sha256, event, cx),
-                cx,
-            ))
-            .child(queue_field(model, palette))
-            .child(text_field(
-                "add-speed",
-                TextTarget::AddSpeed,
-                "Speed limit (bytes/sec, 0 = unlimited)",
-                &draft.speed_limit_text,
-                "0",
-                &focus.add_speed,
-                edit,
-                window,
-                move |this, event, cx| this.edit_add_field(AddField::SpeedLimit, event, cx),
-                cx,
-            ));
-    }
-
-    let footer = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(20.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(color(palette.border))
-        .child(div().flex_1())
-        .child(dialog_button(
-            "add-cancel",
-            "Cancel",
-            false,
-            cx,
-            |this, _, cx| {
-                this.close_add_download(cx);
-            },
-        ))
-        .child(
-            dialog_button("add-submit", "Download", true, cx, |this, _, cx| {
-                this.submit_add_download(cx);
-            })
-            .debug_selector(|| "add-download-submit".to_string()),
-        );
-
-    Some(
-        div()
-            .id("add-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(color(palette.modal_shade))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_add_download(cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                div()
-                    .id("add-dialog")
-                    .w(px(520.))
-                    .max_h(relative(0.85))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .bg(color(palette.surface))
-                    .border_1()
-                    .border_color(color(palette.border))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(dialog_header(
-                        "add",
-                        "New download",
-                        palette,
-                        cx,
-                        |this, cx| this.close_add_download(cx),
-                    ))
-                    .child(body)
-                    .child(error_line(error, palette))
-                    .child(footer),
-            ),
-    )
-}
-
-fn advanced_toggle(advanced: bool, cx: &mut Context<RootView>) -> Stateful<Div> {
-    let palette = colors();
-    div()
-        .id("add-toggle-advanced")
-        .py(px(4.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(color(palette.accent))
-        .cursor_pointer()
-        .hover(|style| style.text_color(color(palette.accent_hover)))
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_add_advanced(cx)))
-        .child(if advanced {
-            "Hide advanced options"
-        } else {
-            "Show advanced options"
-        })
-}
-
-fn queue_field(model: &AppModel, palette: &ThemePalette) -> Div {
-    let queues = model.downloads.queues();
-    let selected = model.downloads.dialogs.add.queue_id;
-    let value = queues
-        .iter()
-        .find(|queue| queue.id == selected)
-        .or_else(|| queues.first())
-        .map(|queue| queue.name.clone())
-        .unwrap_or_else(|| "Default queue".to_string());
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .child(field_label("Queue", palette))
-        .child(
-            div()
-                .h(px(36.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(color(palette.bg))
-                .border_1()
-                .border_color(color(palette.border))
-                .text_size(px(13.))
-                .child(value),
-        )
-}
-
-// ---------------------------------------------------------------------------
-// Browser confirmation popup
-// ---------------------------------------------------------------------------
-
-pub(super) fn browser_confirm_dialog(
-    state: Option<&BrowserConfirmState>,
-    focus: &DialogFocus,
-    edit: &EditState,
-    window: &Window,
-    cx: &mut Context<RootView>,
-) -> Option<Stateful<Div>> {
-    let state = state?;
-    let palette = colors();
-
-    let mut body = div()
-        .id("browser-fields")
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .flex_1()
-        .min_h(px(0.))
-        .px(px(20.))
-        .py(px(16.))
-        .overflow_y_scroll()
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::BOLD)
-                .child("Review download"),
-        );
-
-    if let Some(media) = media_label(state.offer.media_kind) {
-        body = body.child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(palette.muted))
-                .child(media),
-        );
-    }
-
-    body = body
-        .child(field_label("Download URL", palette))
-        .child(
-            div()
-                .h(px(36.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(color(palette.bg))
-                .border_1()
-                .border_color(color(palette.border))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(color(palette.muted))
-                        .child(state.offer.url.clone()),
-                ),
-        )
-        .child(text_field(
-            "browser-filename",
-            TextTarget::BrowserFilename,
-            "Save as",
-            &state.offer.filename,
-            "file.zip",
-            &focus.browser_filename,
-            edit,
-            window,
-            move |this, event, cx| this.edit_browser_field(BrowserField::Filename, event, cx),
-            cx,
-        ))
-        .child(field_label("Destination folder", palette))
-        .child(
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(
-                    text_input(
-                        "browser-folder",
-                        TextTarget::BrowserFolder,
-                        &state.folder,
-                        "",
-                        &focus.browser_folder,
-                        edit,
-                        window,
-                        move |this, event, cx| {
-                            this.edit_browser_field(BrowserField::Folder, event, cx)
-                        },
-                        cx,
-                    )
-                    .flex_1()
-                    .min_w(px(0.)),
-                )
-                .child({
-                    let folder_focus = focus.browser_folder.clone();
-                    dialog_button(
-                        "browser-browse",
-                        "Browse…",
-                        false,
-                        cx,
-                        move |_, window, cx| {
-                            window.focus(&folder_focus, cx);
-                            cx.notify();
-                        },
-                    )
-                }),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(palette.muted))
-                .child(file_size_label(state.offer.total_bytes)),
-        );
-
-    for line in context_lines(state.offer.context_flags) {
-        body = body.child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(palette.muted))
-                .child(line),
-        );
-    }
-
-    let footer = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(20.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(color(palette.border))
-        .child(div().flex_1())
-        .child(dialog_button(
-            "browser-cancel",
-            "Cancel",
-            false,
-            cx,
-            |this, _, cx| {
-                this.close_browser_confirm(cx);
-            },
-        ))
-        .child(
-            dialog_button("browser-submit", "Download", true, cx, |this, _, cx| {
-                this.submit_browser_confirm(cx);
-            })
-            .debug_selector(|| "browser-confirm-submit".to_string()),
-        );
-
-    Some(
-        div()
-            .id("browser-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(color(palette.modal_shade))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_browser_confirm(cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                div()
-                    .id("browser-dialog")
-                    .w(px(480.))
-                    .max_h(relative(0.85))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .bg(color(palette.surface))
-                    .border_1()
-                    .border_color(color(palette.border))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(dialog_header(
-                        "browser",
-                        "Browser download",
-                        palette,
-                        cx,
-                        |this, cx| this.close_browser_confirm(cx),
-                    ))
-                    .child(body)
-                    .child(error_line(state.error.as_deref(), palette))
-                    .child(footer),
-            ),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Details and delete-file confirmation modals
-// ---------------------------------------------------------------------------
-
-/// Shows the row plus the daemon's persisted request options
-/// (`MSG_GET_DETAILS_V2`).
-pub(super) fn details_dialog(
-    model: &AppModel,
-    details: Option<&DownloadDetails>,
-    focus: &DialogFocus,
-    cx: &mut Context<RootView>,
-) -> Option<Stateful<Div>> {
-    if !model.downloads.dialogs.is_open(Dialog::Details) {
-        return None;
-    }
-    let palette = colors();
-    let id = model.downloads.dialogs.details_id;
-    let row = id.and_then(|id| model.downloads.row(id));
-
-    let mut body = div()
-        .id("details-fields")
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .flex_1()
-        .min_h(px(0.))
-        .px(px(20.))
-        .py(px(14.))
-        .overflow_y_scroll();
-    match row {
-        Some(row) => {
-            let eta = if row.has_v2 {
-                crate::model::format_eta(row.eta_seconds)
-            } else {
-                "—".to_string()
-            };
-            for (label, value) in [
-                ("Status", row.status.as_str().to_string()),
-                ("URL", row.url.clone()),
-                ("Destination", row.dest_path.clone()),
-                (
-                    "Progress",
-                    format!("{:.1}%", row.progress.clamp(0.0, 1.0) * 100.0),
-                ),
-                (
-                    "Transferred",
-                    format!(
-                        "{} / {}",
-                        format_bytes(row.bytes_received),
-                        format_bytes(row.total_bytes)
-                    ),
-                ),
-                ("Speed", format!("{}/s", format_bytes(row.speed_bps))),
-                ("ETA", eta),
-            ] {
-                body = body.child(detail_line(label, &value, palette));
-            }
-            if !row.error.is_empty() {
-                body = body.child(detail_line("Error", &row.error, palette));
-            }
-        }
-        None => {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(color(palette.muted))
-                    .child("This download is no longer in the list."),
-            );
-        }
-    }
-
-    if let Some(details) = details {
-        let mut options = vec![
-            ("Speed limit", format!("{} B/s", details.speed_limit_bps)),
-            ("Cookie", details.cookie.clone()),
-            ("Referrer", details.referrer.clone()),
-            ("Extra headers", details.extra_headers.clone()),
-            ("Expected SHA-256", details.expected_sha256.clone()),
-            ("Auth user", details.auth_user.clone()),
-        ];
-        if !details.auth_user.is_empty() || details.has_password {
-            options.push((
-                "Password",
-                if details.has_password {
-                    "stored".to_string()
-                } else {
-                    "not set".to_string()
-                },
-            ));
-        }
-        for (label, value) in options {
-            if value.is_empty() {
-                continue;
-            }
-            body = body.child(detail_line(label, &value, palette));
-        }
-    } else if row.is_some() {
-        body = body.child(
-            div()
-                .text_size(px(11.))
-                .text_color(color(palette.muted))
-                .child("Request options are unavailable."),
-        );
-    }
-
-    let footer = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(20.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(color(palette.border))
-        .child(div().flex_1())
-        .child(dialog_button(
-            "details-close",
-            "Close",
-            true,
-            cx,
-            |this, _, cx| this.close_details(cx),
-        ));
-
-    Some(
-        div()
-            .id("details-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(color(palette.modal_shade))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_details(cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                div()
-                    .id("details-dialog")
-                    .track_focus(&focus.details)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.close_details(cx);
-                        }
-                    }))
-                    .w(px(580.))
-                    .max_h(relative(0.85))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .bg(color(palette.surface))
-                    .border_1()
-                    .border_color(color(palette.border))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(dialog_header(
-                        "details",
-                        "Download details",
-                        palette,
-                        cx,
-                        |this, cx| this.close_details(cx),
-                    ))
-                    .child(body)
-                    .child(footer),
-            ),
-    )
-}
-
-/// Confirms removing a row together with its file (`delete_file == true`).
-pub(super) fn delete_confirm_dialog(
-    model: &AppModel,
-    focus: &DialogFocus,
-    cx: &mut Context<RootView>,
-) -> Option<Stateful<Div>> {
-    if !model.downloads.dialogs.is_open(Dialog::DeleteConfirm) {
-        return None;
-    }
-    let palette = colors();
-    let path = model.downloads.dialogs.delete_confirm_path.clone();
-
-    let footer = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(20.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(color(palette.border))
-        .child(div().flex_1())
-        .child(dialog_button(
-            "delete-confirm-cancel",
-            "Cancel",
-            false,
-            cx,
-            |this, _, cx| {
-                this.cancel_delete_confirm(cx);
-            },
-        ))
-        .child(dialog_button(
-            "delete-confirm-yes",
-            "Delete file",
-            true,
-            cx,
-            |this, _, cx| this.confirm_delete_file(cx),
-        ));
-
-    Some(
-        div()
-            .id("delete-confirm-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(color(palette.modal_shade))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.cancel_delete_confirm(cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                div()
-                    .id("delete-confirm-dialog")
-                    .track_focus(&focus.delete_confirm)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.cancel_delete_confirm(cx);
-                        }
-                    }))
-                    .w(px(520.))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .bg(color(palette.surface))
-                    .border_1()
-                    .border_color(color(palette.border))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(dialog_header(
-                        "delete",
-                        "Delete download file",
-                        palette,
-                        cx,
-                        |this, cx| this.cancel_delete_confirm(cx),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .px(px(20.))
-                            .py(px(16.))
-                            .text_size(px(12.))
-                            .child(
-                                div().child("Delete this download record and its file from disk?"),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(color(palette.muted))
-                                    .child(path),
-                            ),
-                    )
-                    .child(footer),
-            ),
-    )
-}
-
-fn detail_line(label: &'static str, value: &str, palette: &ThemePalette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(color(palette.muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(palette.text))
-                .child(value.to_string()),
-        )
-}
-
-// ---------------------------------------------------------------------------
-// Widgets
-// ---------------------------------------------------------------------------
-
-fn dialog_header(
-    id: &'static str,
-    title: &'static str,
-    palette: &ThemePalette,
-    cx: &mut Context<RootView>,
-    on_close: impl Fn(&mut RootView, &mut Context<RootView>) + 'static,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .h(px(48.))
-        .px(px(17.))
-        .border_b_1()
-        .border_color(color(palette.border))
-        .child(
-            div()
-                .w(px(23.))
-                .h(px(23.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .bg(color(palette.accent_dim))
-                .text_color(color(palette.white))
-                .text_size(px(12.))
-                .font_weight(FontWeight::BOLD)
-                .child("c"),
-        )
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(13.))
-                .child("cdm"),
-        )
-        .child(
-            div()
-                .ml_auto()
-                .text_size(px(12.))
-                .text_color(color(palette.muted))
-                .child(title),
-        )
-        .child(
-            div()
-                .id(format!("{id}-close"))
-                .ml(px(6.))
-                .w(px(26.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .text_size(px(16.))
-                .text_color(color(palette.muted))
-                .cursor_pointer()
-                .debug_selector(move || format!("{id}-close"))
-                .hover(|style| {
-                    style
-                        .bg(color(palette.surface2))
-                        .text_color(color(palette.text))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| on_close(this, cx)))
-                .child("×"),
-        )
-}
-
-fn field_label(text: &str, palette: &ThemePalette) -> Div {
-    div()
-        .text_size(px(12.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(color(palette.text))
-        .child(text.to_owned())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn text_field(
-    id: &'static str,
-    target: TextTarget,
-    label: &str,
-    value: &str,
-    placeholder: &str,
-    focus: &FocusHandle,
-    edit: &EditState,
-    window: &Window,
-    on_key: impl Fn(&mut RootView, &KeyDownEvent, &mut Context<RootView>) + 'static,
-    cx: &mut Context<RootView>,
-) -> Div {
-    let palette = colors();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .child(field_label(label, palette))
-        .child(text_input(
-            id,
-            target,
-            value,
-            placeholder,
-            focus,
-            edit,
-            window,
-            on_key,
-            cx,
-        ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn text_input(
-    id: &'static str,
-    target: TextTarget,
-    value: &str,
-    placeholder: &str,
-    focus: &FocusHandle,
-    edit: &EditState,
-    window: &Window,
-    on_key: impl Fn(&mut RootView, &KeyDownEvent, &mut Context<RootView>) + 'static,
-    cx: &mut Context<RootView>,
-) -> Stateful<Div> {
-    let palette = colors();
-    let focused = focus.is_focused(window);
-    let focus_handle = focus.clone();
-    let click_value = value.to_string();
-    let cursor = focused.then(|| edit.cursor_for(target)).flatten();
-    let has_value = !value.is_empty();
-    let display = if target.is_secret() {
-        "•".repeat(value.chars().count())
-    } else {
-        value.to_string()
-    };
-
-    div()
-        .id(id)
-        .h(px(36.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .rounded(px(6.))
-        .bg(color(palette.bg))
-        .border_1()
-        .border_color(if focused {
-            color(palette.accent)
-        } else {
-            color(palette.border)
-        })
-        .text_size(px(13.))
-        .cursor_text()
-        .track_focus(focus)
-        .debug_selector(move || id.to_string())
-        .relative()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                window.focus(&focus_handle, cx);
-                this.place_text_cursor(target, &click_value, event.position.x, window);
-                cx.notify();
-            }),
-        )
-        .child(text_content(
-            &display,
-            placeholder,
-            cursor,
-            has_value,
-            palette,
-        ))
-        .child(super::editing::input_handler_canvas(
-            target,
-            focus,
-            cx.entity(),
-        ))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-            on_key(this, event, cx);
-        }))
-}
-
-/// Render the field contents with a visible caret and selection highlight.
-pub(super) fn text_content(
-    value: &str,
-    placeholder: &str,
-    cursor: Option<CursorInfo>,
-    has_value: bool,
-    palette: &ThemePalette,
-) -> Div {
-    let text_color = if has_value {
-        color(palette.text)
-    } else {
-        color(palette.muted)
-    };
-    let row = div()
-        .flex()
-        .items_center()
-        .flex_1()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .whitespace_nowrap();
-
-    let Some(cursor) = cursor.filter(|_| has_value || cursor.is_some()) else {
-        return row.child(div().truncate().text_color(text_color).child(if has_value {
-            value.to_string()
-        } else {
-            placeholder.to_string()
-        }));
-    };
-
-    let (before, selected, after) = split_at_cursor(value, cursor);
-    let mut row = row;
-    if !before.is_empty() {
-        row = row.child(div().text_color(text_color).child(before));
-    }
-    if let Some(selected) = selected {
-        row = row.child(
-            div()
-                .bg(color(palette.accent_dim))
-                .text_color(text_color)
-                .child(selected),
-        );
-    } else {
-        row = row.child(
-            div()
-                .w(px(1.))
-                .h(px(16.))
-                .flex_shrink_0()
-                .bg(color(palette.accent)),
-        );
-    }
-    if !after.is_empty() {
-        row = row.child(div().text_color(text_color).child(after));
-    }
-    row
-}
-
-/// Split the value into the text before the caret, the selected range, and the
-/// remaining text. Character indices become byte indices here.
-pub(super) fn split_at_cursor(value: &str, cursor: CursorInfo) -> (String, Option<String>, String) {
-    let char_to_byte = |index: usize| {
-        value
-            .char_indices()
-            .nth(index)
-            .map(|(byte, _)| byte)
-            .unwrap_or(value.len())
-    };
-    if let Some((start, end)) = cursor.selection {
-        let start_byte = char_to_byte(start);
-        let end_byte = char_to_byte(end);
-        return (
-            value[..start_byte].to_string(),
-            Some(value[start_byte..end_byte].to_string()),
-            value[end_byte..].to_string(),
-        );
-    }
-    let byte = char_to_byte(cursor.cursor);
-    (value[..byte].to_string(), None, value[byte..].to_string())
-}
-
-fn dialog_button(
-    id: &'static str,
-    label: &'static str,
-    primary: bool,
-    cx: &mut Context<RootView>,
-    on_click: impl Fn(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
-) -> Stateful<Div> {
-    let palette = colors();
-    let (background, foreground, hover) = if primary {
-        (palette.accent, palette.bg, palette.accent_hover)
-    } else {
-        (palette.surface2, palette.text, palette.border)
-    };
-
-    div()
-        .id(id)
-        .h(px(34.))
-        .min_w(px(88.))
-        .px(px(15.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .bg(color(background))
-        .text_color(color(foreground))
-        .text_size(px(13.))
-        .when(primary, |element| element.font_weight(FontWeight::BOLD))
-        .cursor_pointer()
-        .hover(move |style| style.bg(color(hover)))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on_click(this, window, cx);
-        }))
-        .child(label)
-}
-
-fn error_line(error: Option<&str>, palette: &ThemePalette) -> Div {
-    div()
-        .min_h(px(18.))
-        .px(px(20.))
-        .pb(px(4.))
-        .text_size(px(12.))
-        .text_color(color(palette.status_error))
-        .child(error.unwrap_or("").to_string())
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1748,22 +1313,23 @@ fn error_line(error: Option<&str>, palette: &ThemePalette) -> Div {
 mod tests {
     use super::*;
     use crate::model::DraftError;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Modifiers, TestAppContext, px};
 
-    fn draw(cx: &mut gpui::VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+    fn draw(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| window.render_frame(cx));
     }
 
-    fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    fn click(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
         let bounds = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not rendered"));
         cx.simulate_click(bounds.center(), Modifiers::none());
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn add_dialog_types_after_clicking_the_toolbar_button(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
         click(cx, "action-add");
         draw(cx);
@@ -1779,9 +1345,9 @@ mod tests {
         });
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn clicking_the_folder_field_marks_it_explicit(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
         draw(cx);
         assert!(!view.read_with(cx, |view, _| {
@@ -1793,21 +1359,21 @@ mod tests {
         }));
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn close_button_dismisses_the_add_dialog(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
         draw(cx);
-        click(cx, "add-close");
+        cx.update(|window, cx| window.click("close", cx));
         draw(cx);
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::AddDownload)
         }));
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn escape_and_backdrop_close_the_add_dialog(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
         draw(cx);
         assert!(view.read_with(cx, |view, _| {
@@ -1825,7 +1391,7 @@ mod tests {
 
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
         draw(cx);
-        cx.simulate_click(gpui::point(px(2.), px(2.)), Modifiers::none());
+        cx.simulate_click(gpui_kit::point(px(20.), px(300.)), Modifiers::none());
         draw(cx);
         assert!(
             !view.read_with(cx, |view, _| {
@@ -1835,14 +1401,14 @@ mod tests {
         );
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn url_field_accepts_clipboard_paste(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update_in(cx, |view, window, cx| {
             view.open_add_download(window, cx);
         });
         draw(cx);
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
             "https://example.com/pasted.zip\n".to_string(),
         ));
 
@@ -1856,9 +1422,9 @@ mod tests {
         });
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn add_dialog_rejects_non_http_url(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update_in(cx, |view, window, cx| {
             view.open_add_download(window, cx);
         });
@@ -1887,9 +1453,9 @@ mod tests {
         });
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn add_dialog_resets_after_successful_submit(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         let default_folder = view.read_with(cx, |view, _| view.model.default_folder.clone());
 
         view.update_in(cx, |view, window, cx| {
@@ -1930,14 +1496,14 @@ mod tests {
         });
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn add_dialog_accepts_clipboard_paste(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RootView::new(cx));
+        let (view, cx) = crate::ui::add_root_window(cx);
         view.update_in(cx, |view, window, cx| {
             view.open_add_download(window, cx);
         });
         draw(cx);
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
             "https://paste.example/file.zip\n".to_string(),
         ));
         cx.simulate_keystrokes("ctrl-v");

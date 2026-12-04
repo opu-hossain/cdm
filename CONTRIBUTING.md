@@ -18,12 +18,12 @@ The distro dependency scripts show the package names for [Debian and Ubuntu](pac
 ```sh
 git clone https://github.com/opu-hossain/cdm.git
 cd cdm
-cmake -S . -B build -DBUILD_TESTING=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev
 ```
 
-Use `-DCMAKE_BUILD_TYPE=Debug` for a debug build. Project warnings are on by default and can be disabled with `-DDOWNLOADMGR_ENABLE_WARNINGS=OFF`. GCC and Clang builds accept `-DDOWNLOADMGR_SANITIZER=address`, `undefined`, or `thread`.
+The `dev` preset is `CMAKE_BUILD_TYPE=Debug`, `BUILD_TESTING=ON`, and `DOWNLOADMGR_BUILD_RUST_GUI=ON`. `cmake --preset core` builds the C core without a Rust toolchain; `cmake --preset package` matches release packaging. Project warnings are on by default and can be disabled with `-DDOWNLOADMGR_ENABLE_WARNINGS=OFF`. GCC and Clang builds accept `-DDOWNLOADMGR_SANITIZER=address`, `undefined`, or `thread`.
 
 The C build produces the daemon, CLI, browser popup, and native messaging host without Cargo. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB, RPM, and Arch packages enable this option.
 
@@ -49,7 +49,7 @@ Keep socket I/O, framing, filtering, and config parsing in the pure Rust modules
 
 ## Build packages
 
-Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.3.1-rc1`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). The release workflow also builds the portable tarball (`packaging/tarball/`) and AppImage (`packaging/appimage/`), and publishes the AUR (`packaging/aur/`), APT (`packaging/apt/`), Fedora COPR (`packaging/fedora/`), and Flatpak (`packaging/flatpak/`) metadata.
+Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.4.0-rc1`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). The release workflow also builds the portable tarball (`packaging/tarball/`) and AppImage (`packaging/appimage/`), and publishes the AUR (`packaging/aur/`), APT (`packaging/apt/`), Fedora COPR (`packaging/fedora/`), and Flatpak (`packaging/flatpak/`) metadata.
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON

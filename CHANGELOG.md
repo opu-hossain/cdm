@@ -9,6 +9,8 @@ release workflow publishes that section as the GitHub release body.
 
 ## [Unreleased]
 
+## [0.4.0-rc1] - 2026-12-04
+
 ### Added
 
 - SemVer update core (`src/update/`) with pre-release ordering, strict manifest validation, a conditional-GET checker, staged-rollout policy, and an atomic `0600` state file.
@@ -30,6 +32,10 @@ release workflow publishes that section as the GitHub release body.
 - Manifest `kill_switch` support in the parser, persisted state, policy decision, CLI status/check output, and apply refusal, alongside staged `rollout` controls exposed as workflow-dispatch inputs.
 - Dependabot configuration for GitHub Actions and the `cdm-gui` Cargo workspace, a supported-versions table and response timelines in `SECURITY.md`, and the detailed process in `docs/security-response.md`.
 - A two-minor-line deprecation and compatibility policy (`docs/deprecation-policy.md`); `scripts/version.py` computes `min_supported`, and generated update manifests publish it automatically instead of pinning it to the release version.
+
+### Changed
+
+- The desktop client is rebuilt on `gpui-kit` with embedded Inter and JetBrains Mono fonts, a persistent status bar, one command policy shared by the toolbar, row menus, and keyboard bindings, and platform seams for the desktop opener and IPC transport (Linux X11 and Wayland).
 
 ### Removed
 
@@ -104,5 +110,6 @@ release workflow publishes that section as the GitHub release body.
 - Scanner command and arguments are included in JSON only with `--include-secrets`.
 - Captured browser context stays in memory and is not persisted beyond the `requires_browser_context` flag.
 
-[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.3.1-rc1...HEAD
+[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.4.0-rc1...HEAD
+[0.4.0-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.0-rc1
 [0.3.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.3.1-rc1

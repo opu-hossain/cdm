@@ -197,7 +197,12 @@ fn log_path() -> Option<PathBuf> {
 /// Build the text copied by the GUI's "Copy diagnostics" action. It contains
 /// connection state, project paths, and the tail of this process's log; it
 /// never includes URLs, cookies, or settings values.
-pub fn diagnostics(daemon_connected: bool, config_version: u64, downloads: usize) -> String {
+pub fn diagnostics(
+    daemon_connected: bool,
+    protocol_version: Option<u16>,
+    config_version: u64,
+    downloads: usize,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!("cdm-gui {}\n", env!("CDM_VERSION")));
     out.push_str(&format!(
@@ -212,6 +217,12 @@ pub fn diagnostics(daemon_connected: bool, config_version: u64, downloads: usize
         } else {
             "disconnected"
         }
+    ));
+    out.push_str(&format!(
+        "daemon protocol: {}\n",
+        protocol_version
+            .map(|version| format!("v{version}"))
+            .unwrap_or_else(|| "unavailable".to_string())
     ));
     out.push_str(&format!("config version: {config_version}\n"));
     out.push_str(&format!("downloads: {downloads}\n"));

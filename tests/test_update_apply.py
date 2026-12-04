@@ -139,10 +139,14 @@ def main(cdm: str) -> None:
         marker = root / "install-source"
         marker.write_text("portable\n")
 
+        runtime_home = root / "runtime"
+        runtime_home.mkdir()
         env = dict(
             os.environ,
             HOME=temporary,
+            XDG_RUNTIME_DIR=str(runtime_home),
             XDG_STATE_HOME=str(state_home),
+            DOWNLOADMGR_ROOT=temporary,
             CDM_INSTALL_SOURCE_FILE=str(marker),
             CDM_UPDATE_INSTALL_ROOT=str(prefix),
         )

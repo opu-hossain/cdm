@@ -1,7 +1,7 @@
 # Maintainer: Opu Hossain <opuhossain@tutamail.com>
 # Binary AUR package built from the published Arch release asset.
 pkgname=cdm-bin
-pkgver=0.3.1rc1
+pkgver=0.4.0rc1
 pkgrel=1
 pkgdesc="Core Download Manager with optional browser integration (binary release)"
 arch=('x86_64' 'aarch64')
