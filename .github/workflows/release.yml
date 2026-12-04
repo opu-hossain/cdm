@@ -267,12 +267,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Pin reproducible build timestamp
-        shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Install build dependencies
         run: bash ./packaging/deps/rpm.sh
@@ -344,9 +346,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Pin reproducible build timestamp
         shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Create non-root builder
         shell: bash
@@ -424,10 +431,15 @@ jobs:
           set -euo pipefail
           archive="$(find dist -maxdepth 1 -name 'cdm-*-linux-*.tar.gz' -print -quit)"
           test -n "$archive"
-          tar -tzf "$archive" | grep -q '/bin/cdm$'
-          tar -tzf "$archive" | grep -q '/bin/cdm-gui$'
-          tar -tzf "$archive" | grep -q '/share/cdm/install-source$'
-          tar -tzf "$archive" | grep -q '/share/applications/cdm.desktop$'
+          # List once: `tar | grep -q` closes the pipe early and makes tar
+          # fail with "stdout: write error" under pipefail.
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          tar -tzf "$archive" > "$listing"
+          grep -q '/bin/cdm$' "$listing"
+          grep -q '/bin/cdm-gui$' "$listing"
+          grep -q '/share/cdm/install-source$' "$listing"
+          grep -q '/share/applications/cdm.desktop$' "$listing"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
@@ -820,12 +832,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Pin reproducible build timestamp
-        shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Submit build
         if: env.COPR_API_TOKEN != '' && env.COPR_LOGIN != ''
