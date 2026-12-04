@@ -141,6 +141,9 @@ async function verify(file, globalName, expectedBrowser) {
   if (globalName === "browser")
     vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "youtube_sabr_capture.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
+  assert.equal(vm.runInContext("typeof cdmLog", sandbox), "object");
+  assert.equal(vm.runInContext("typeof cdmLog.debug", sandbox), "function");
+  assert.equal(vm.runInContext("cdmLog._enabled", sandbox), false);
   assert.equal(typeof downloadListener, "function");
   assert.equal(typeof actionListener, "function");
   assert.equal(typeof headerListener, "function");
@@ -508,7 +511,7 @@ async function verifyOptions(file, globalName) {
   const elements = {};
   for (const id of ["filters", "status", "save", "minSizeBytes", "extensionsAllow",
                     "extensionsDeny", "mimeAllow", "mimeDeny", "siteExclusions", "mediaDetection",
-                    "mediaCandidates", "mediaStatus", "mediaOffer", "mediaRefresh"])
+                    "mediaCandidates", "mediaStatus", "mediaOffer", "mediaRefresh", "verboseLogs"])
     elements[id] = {value: "", textContent: "", disabled: false, checked: false,
       children: [], listeners: {}, addEventListener(name, listener) {this.listeners[name] = listener;}};
   elements.mediaCandidates.replaceChildren = () => {
@@ -539,7 +542,7 @@ async function verifyOptions(file, globalName) {
       }}, storage: {sync: {
       get() { return Promise.resolve({interceptionFilters: {minSizeBytes: 7,
           extensionsAllow: ["PDF"]}, siteExclusions: ["*.EXAMPLE.invalid"],
-          mediaDetection: saved?.mediaDetection}); },
+          mediaDetection: saved?.mediaDetection, verboseLogs: saved?.verboseLogs}); },
       set(value) { if (failSave) return Promise.reject(new Error("fixture quota failure"));
         saved = JSON.parse(JSON.stringify(value)); return Promise.resolve(); }
     }}}
@@ -551,16 +554,20 @@ async function verifyOptions(file, globalName) {
   assert.equal(elements.extensionsAllow.value, "pdf");
   assert.equal(elements.save.disabled, false);
   assert.equal(elements.siteExclusions.value, "*.example.invalid");
+  assert.equal(elements.verboseLogs.checked, false);
   await elements.mediaRefresh.listeners.click();
   assert.match(elements.mediaStatus.textContent, /enable media detection/i);
   elements.minSizeBytes.value = "128";
   elements.extensionsAllow.value = ".ZIP, zip, tar.gz";
   elements.mimeDeny.value = "VIDEO/*";
+  elements.verboseLogs.checked = true;
   await submit({preventDefault() {}});
   assert.deepEqual(saved.interceptionFilters, {minSizeBytes: 128,
     extensionsAllow: ["zip", "tar.gz"], extensionsDeny: [],
     mimeAllow: [], mimeDeny: ["video/*"]});
   assert.deepEqual(saved.siteExclusions, ["*.example.invalid"]);
+  assert.equal(saved.verboseLogs, true);
+  assert.equal(context.cdmLog._enabled, true);
   const previous = saved;
   for (const invalid of ["", "-1", "1.5", "9007199254740992"]) {
     elements.minSizeBytes.value = invalid;
@@ -911,6 +918,10 @@ for (const file of [process.argv[2], process.argv[3]]) {
   assert(manifest.permissions.includes("scripting"));
   assert.equal(manifest.options_ui.page, "options.html");
   assert(fs.existsSync(path.join(path.dirname(file), "options.html")));
+  assert(fs.readFileSync(path.join(path.dirname(file), "options.html"), "utf8")
+    .includes('id="verboseLogs"'));
+  assert(fs.readFileSync(path.join(path.dirname(file), "filters.js"), "utf8")
+    .includes("globalThis.cdmLog"));
   assert.deepEqual(manifest.optional_permissions, ["cookies", "webRequest"]);
   assert(manifest.optional_host_permissions.includes("https://*/*"));
 }

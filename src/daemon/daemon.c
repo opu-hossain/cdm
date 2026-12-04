@@ -9,13 +9,17 @@
 #include "../platform/bandwidth.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/install_source.h"
+#include "../platform/paths.h"
 #include "../platform/thread.h"
 #include "../platform/spawn.h"
 #include "../platform/tray.h"
+#include "../update/service.h"
 #include "../utils/config.h"
-#include "../utils/i18n.h"
 #include "../utils/log.h"
 #include "../utils/notify.h"
+
+#include "cdm_version.h"
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -33,9 +37,82 @@
 
 static volatile sig_atomic_t g_shutdown_requested = 0;
 static bool g_data_dir_migrated = false;
+static bool g_daemon_log_migrated = false;
+static char g_daemon_log_path[1024] = {0};
+static char g_old_daemon_log_path[1024] = {0};
 /* Tray callbacks run on a separate GLib thread; the daemon loop owns actions. */
 enum { TRAY_NONE, TRAY_PAUSE_ALL, TRAY_RESUME_ALL, TRAY_QUIT };
 static _Atomic int g_tray_request = TRAY_NONE;
+
+/* Update checks are daemon-owned and run on a separate, low-priority thread so
+ * a slow feed never blocks scheduler_tick(). */
+static _Atomic bool g_update_stop = false;
+static dm_thread_t g_update_thread;
+static bool g_update_thread_started = false;
+
+static void broadcast_update(const CdmUpdateResult *result, const char *json) {
+  if (!result->available || !result->notify)
+    return;
+  if (json)
+    ipc_broadcast_update_available(json);
+  char title[128];
+  snprintf(title, sizeof(title), "cdm %s is available", result->latest_version);
+  char body[512];
+  if (result->managed)
+    snprintf(body, sizeof(body),
+             "You are running %s. Update with: %s", result->current_version,
+             cdm_install_source_update_command(result->install_source));
+  else
+    snprintf(body, sizeof(body),
+             "You are running %s. Open cdm to review the release.",
+             result->current_version);
+  dm_notify_send(title, body, DM_NOTIFY_INFO);
+}
+
+static int update_periodic_thread(void *arg) {
+  (void)arg;
+  CdmInstallSource source = cdm_install_source_detect();
+  /* Source checkouts and unknown installs update through git/manual means.
+   * Skipping the background feed also keeps the test suite fully offline. */
+  bool auto_check = source != CDM_INSTALL_SOURCE_SOURCE &&
+                    source != CDM_INSTALL_SOURCE_UNKNOWN;
+  if (!auto_check)
+    LOG_DEBUG("Automatic update checks are disabled for the %s install",
+              cdm_install_source_name(source));
+  while (!atomic_load(&g_update_stop)) {
+    if (auto_check) {
+      DownloadManagerConfig config;
+      config_get(&config);
+      CdmUpdateResult result;
+      if (cdm_update_check_run(&config, CDM_VERSION, false, &result)) {
+        char *json = cdm_update_result_json(&result);
+        broadcast_update(&result, json);
+        cdm_update_result_json_free(json);
+      } else if (result.error[0]) {
+        LOG_DEBUG("Update check failed: %s", result.error);
+      }
+    }
+    for (int i = 0; i < 150 && !atomic_load(&g_update_stop); i++)
+      dm_thread_sleep_ms(200); /* 30 s between policy evaluations */
+  }
+  return 0;
+}
+
+static void start_update_thread(void) {
+  atomic_store(&g_update_stop, false);
+  if (dm_thread_create(&g_update_thread, update_periodic_thread, NULL) == 0)
+    g_update_thread_started = true;
+  else
+    LOG_WARN("Could not start the update check thread");
+}
+
+static void stop_update_thread(void) {
+  if (!g_update_thread_started)
+    return;
+  atomic_store(&g_update_stop, true);
+  (void)dm_thread_join(&g_update_thread, NULL);
+  g_update_thread_started = false;
+}
 
 static void request_tray_action(void *user_data) {
   atomic_store(&g_tray_request, (int)(intptr_t)user_data);
@@ -95,23 +172,23 @@ static void request_shutdown(int sig) {
 static void ensure_data_dir(const char *dir) { file_ensure_directory(dir); }
 
 /**
- * Return the daemon's data directory (~/.local/share/cdm),
- * creating it on first call.
+ * Return the daemon's data directory (normally ~/.local/share/cdm, or the
+ * XDG/portable/CDM_DATA_HOME equivalent), creating it on first call.
  */
 static const char *get_data_dir(void) {
   static char path[1024] = {0};
   if (path[0] == '\0') {
+    cdm_path_dir(CDM_PATH_DATA, path, sizeof(path));
     const char *home = getenv("HOME");
-    if (!home)
-      home = "/tmp";
-    char old_path[1024];
-    snprintf(path, sizeof(path), "%s/.local/share/cdm", home);
-    snprintf(old_path, sizeof(old_path), "%s/.local/share/downloadmgr", home);
-    if (access(old_path, F_OK) == 0 && access(path, F_OK) != 0) {
-      char parent[1024];
-      snprintf(parent, sizeof(parent), "%s/.local/share", home);
-      if (file_ensure_directory(parent) == 0 && rename(old_path, path) == 0)
-        g_data_dir_migrated = true;
+    if (home && path[0]) {
+      char old_path[1024];
+      snprintf(old_path, sizeof(old_path), "%s/.local/share/downloadmgr", home);
+      if (access(old_path, F_OK) == 0 && access(path, F_OK) != 0) {
+        char parent[1024];
+        snprintf(parent, sizeof(parent), "%s/.local/share", home);
+        if (file_ensure_directory(parent) == 0 && rename(old_path, path) == 0)
+          g_data_dir_migrated = true;
+      }
     }
     ensure_data_dir(path);
   }
@@ -147,14 +224,112 @@ static void daemonize(void) {
   }
 }
 
+/** Copy a file, preserving owner-only permissions on the destination. */
+static bool copy_log_file(const char *source, const char *destination) {
+  FILE *input = fopen(source, "rb");
+  if (!input)
+    return false;
+  int fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    fclose(input);
+    return false;
+  }
+  (void)fchmod(fd, 0600);
+  FILE *output = fdopen(fd, "wb");
+  if (!output) {
+    int saved = errno;
+    close(fd);
+    fclose(input);
+    errno = saved;
+    return false;
+  }
+
+  char buffer[8192];
+  bool ok = true;
+  size_t count;
+  while ((count = fread(buffer, 1, sizeof(buffer), input)) > 0) {
+    if (fwrite(buffer, 1, count, output) != count) {
+      ok = false;
+      break;
+    }
+  }
+  if (ferror(input))
+    ok = false;
+  if (fclose(input) != 0)
+    ok = false;
+  if (fclose(output) != 0)
+    ok = false;
+  if (!ok)
+    unlink(destination);
+  return ok;
+}
+
+/**
+ * Move the pre-state-directory daemon log once.
+ *
+ * Returns true when the old file was moved or copied. The caller logs the
+ * move after the new file sink is open.
+ */
+static bool migrate_daemon_log(const char *new_path) {
+  if (getenv("CDM_LOG_FILE"))
+    return false;
+  char old_path[1024];
+  cdm_path_data_file("daemon.log", old_path, sizeof(old_path));
+  if (strcmp(old_path, new_path) == 0)
+    return false;
+  if (access(new_path, F_OK) == 0 || access(old_path, F_OK) != 0)
+    return false;
+
+  char parent[1024];
+  snprintf(parent, sizeof(parent), "%s", new_path);
+  char *slash = strrchr(parent, '/');
+  if (slash) {
+    *slash = '\0';
+    (void)file_ensure_directory(parent);
+  }
+
+  if (rename(old_path, new_path) == 0)
+    return true;
+  if (!copy_log_file(old_path, new_path))
+    return false;
+  unlink(old_path);
+  return true;
+}
+
+/** Stage 1: console-only bootstrap before any configuration is loaded. */
+static void init_logging_bootstrap(void) {
+  LogConfig config = {.file = "", .stderr_copy = true};
+  LogInitOptions options = {.role = "daemon", .config = &config};
+  (void)log_init(&options);
+}
+
+/**
+ * Stage 2: open the role file before daemonize() redirects stderr, so early
+ * startup failures reach disk. Configuration is applied later.
+ */
+static void init_daemon_logging(void) {
+  log_default_path("daemon", g_daemon_log_path, sizeof(g_daemon_log_path));
+  g_daemon_log_migrated = migrate_daemon_log(g_daemon_log_path);
+  if (g_daemon_log_migrated)
+    cdm_path_data_file("daemon.log", g_old_daemon_log_path,
+                       sizeof(g_old_daemon_log_path));
+
+  bool stderr_copy = isatty(STDIN_FILENO) || getenv("CDM_FOREGROUND") != NULL;
+  LogConfig config = {.stderr_copy = stderr_copy};
+  LogInitOptions options = {.role = "daemon", .config = &config};
+  (void)log_init(&options);
+}
+
 /* Public API */
 
 int run_daemon(void) {
+  init_logging_bootstrap();
   int lock_fd = -1;
   int lock_result = ipc_daemon_lock_acquire(&lock_fd);
   if (lock_result == 1) {
     pid_t existing_pid = 0;
     int probe = ipc_server_get_pid(&existing_pid);
+    LOG_DEBUG("Daemon lock is held; IPC probe result=%d", probe);
     if (probe == 1)
       fprintf(stderr, "cdm daemon: already running (pid %ld)\n",
               (long)existing_pid);
@@ -166,6 +341,7 @@ int run_daemon(void) {
     return 1;
   }
   if (lock_result != 0) {
+    LOG_DEBUG("Could not acquire the daemon lock");
     fprintf(stderr, "cdm daemon: could not acquire daemon lock\n");
     return 1;
   }
@@ -179,41 +355,34 @@ int run_daemon(void) {
     return 1;
   }
   if (probe < 0) {
+    LOG_DEBUG("Could not inspect the IPC listener: %s", strerror(errno));
     fprintf(stderr, "cdm daemon: could not inspect IPC listener: %s\n",
             strerror(errno));
     close(lock_fd);
     return 1;
   }
 
-  /* Daemonise if stdin is not a terminal (i.e. launched from a
-     service manager or background shell). */
-  if (!isatty(STDIN_FILENO))
+  /* Resolve/migrate the data directory first so the old daemon.log, if any,
+     is visible to the log migration below. */
+  (void)get_data_dir();
+
+  /* Open the role log file before daemonize() redirects stderr. */
+  init_daemon_logging();
+
+  /* Daemonise if stdin is not a terminal. Service managers that supervise a
+     foreground process set CDM_FOREGROUND=1 and keep the PID they launched. */
+  if (!isatty(STDIN_FILENO) && !getenv("CDM_FOREGROUND"))
     daemonize();
 
-  /* Initialise logging – log file lives inside the data directory. */
-  char log_path[1024];
-  snprintf(log_path, sizeof(log_path), "%s/daemon.log", get_data_dir());
+  config_init(NULL);
+  spawn_media_tools_init();
 
-#ifdef DM_DEBUG
-  LogLevel level = LOG_DEBUG;
-#else
-  LogLevel level = LOG_INFO;
-#endif
-
-  if (!log_init(log_path, level)) {
-    /* If we're daemonised, stderr already redirects to /dev/null;
-       this fprintf is a best‑effort warning. */
-    fprintf(stderr, "Warning: could not open log file %s\n", log_path);
-  }
+  if (g_daemon_log_migrated)
+    LOG_INFO("Migrated daemon log from %s to %s", g_old_daemon_log_path,
+             g_daemon_log_path);
   if (g_data_dir_migrated)
     LOG_INFO("Migrated data directory from ~/.local/share/downloadmgr to "
              "~/.local/share/cdm");
-
-  config_init(NULL);
-  DownloadManagerConfig locale_config;
-  config_get(&locale_config);
-  tr_load_locale(locale_config.ui_locale);
-  spawn_media_tools_init();
 
   /* Guard against multiple instances. */
   if (ipc_server_is_running()) {
@@ -224,7 +393,7 @@ int run_daemon(void) {
 
   /* Open (or create) the database. */
   char db_path[1024];
-  snprintf(db_path, sizeof(db_path), "%s/downloads.db", get_data_dir());
+  cdm_path_data_file("downloads.db", db_path, sizeof(db_path));
   if (db_init(db_path) != 0) {
     LOG_ERROR("Failed to initialize database at %s", db_path);
     close(lock_fd);
@@ -245,6 +414,7 @@ int run_daemon(void) {
     close(lock_fd);
     return 1;
   }
+  start_update_thread();
 
   signal(SIGINT, request_shutdown);
   signal(SIGTERM, request_shutdown);
@@ -252,7 +422,10 @@ int run_daemon(void) {
   signal(SIGPIPE, SIG_IGN);
 #endif
 
-  LOG_INFO("Daemon started, listening on socket, logging to %s", log_path);
+  const char *active_log = getenv("CDM_LOG_FILE");
+  if (!active_log || !active_log[0])
+    active_log = g_daemon_log_path;
+  LOG_INFO("Daemon started, listening on socket, logging to %s", active_log);
 
   /* Main event loop (tick ≈ 200 ms). */
   int iteration = 0;
@@ -288,6 +461,7 @@ int run_daemon(void) {
   LOG_INFO("Received shutdown signal, cleaning up");
   if (tray_started)
     tray_shutdown();
+  stop_update_thread();
   ipc_server_stop();
   scheduler_shutdown();
   db_close();

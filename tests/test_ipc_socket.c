@@ -24,7 +24,9 @@ static void setup_ipc(void) {
   if (ipc_server_is_running()) {
     ipc_server_stop();
   }
-  log_init(NULL, LOG_ERROR); // suppress logs
+  LogConfig log_config = {.level = "error", .file = "", .stderr_copy = false};
+  LogInitOptions log_options = {.role = "tests", .config = &log_config};
+  (void)log_init(&log_options); // suppress logs
 }
 
 static void teardown_ipc(void) {
@@ -276,7 +278,10 @@ Test(ipc, ordinary_add_routes_manifest_urls_without_logging_signed_query) {
   char log_path[256];
   int length = snprintf(log_path, sizeof(log_path), "%s/daemon.log", directory);
   cr_assert_gt(length, 0); cr_assert_lt((size_t)length, sizeof(log_path));
-  cr_assert(log_init(log_path, LOG_INFO));
+  LogConfig log_config = {.level = "info", .file = log_path,
+                          .stderr_copy = false};
+  LogInitOptions log_options = {.role = "tests", .config = &log_config};
+  cr_assert(log_init(&log_options));
   cr_assert_eq(ipc_server_start(), 0);
   atomic_store(&browser_server_running, true);
   thrd_t server;

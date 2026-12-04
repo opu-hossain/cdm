@@ -1,0 +1,2716 @@
+//! UI state model for the desktop client.
+//!
+//! Everything here is plain data plus pure transitions: no sockets, no GPUI,
+//! and no window handles. The views read these values and send commands through
+//! the IPC client; they never mutate daemon state directly.
+//!
+//! # Fidelity notes
+//!
+//! * Rows are capped at [`MAX_ROWS`], queues at [`MAX_QUEUES`], and categories
+//!   at [`MAX_CATEGORIES`], matching the daemon's list bounds.
+//! * [`Model::apply_snapshot`] keeps the newer v2 metrics/error from the
+//!   previous snapshot when the ID still exists, and keeps the newer progress
+//!   only when the status is unchanged.
+//! * The v1 status update clears v2 fields and sets `eta_seconds` to
+//!   [`UNKNOWN_ETA`].
+//! * The search matches the file name or destination path, case-insensitively,
+//!   and an empty query matches everything.
+
+// Queue and category editing state is retained for a later surface; the
+// desktop client currently exposes only the Add download flow.
+#![allow(dead_code)]
+
+use std::fmt;
+
+/// Maximum downloads retained by the model.
+pub const MAX_ROWS: usize = 256;
+/// Maximum queues retained by the model.
+pub const MAX_QUEUES: usize = 64;
+/// `IPC_CATEGORY_MAX`.
+pub const MAX_CATEGORIES: usize = 256;
+/// `GUI_SEARCH_CAP` minus the trailing NUL.
+pub const MAX_SEARCH_CHARS: usize = 255;
+/// `UINT64_MAX` in `IpcProgressV2` means "no estimate".
+pub const UNKNOWN_ETA: u64 = u64::MAX;
+/// Upper bound accepted by the add-download speed-limit field.
+pub const MAX_SPEED_LIMIT: u64 = 1_000_000_000;
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+/// Canonical download status. The daemon emits uppercase strings; parsing is
+/// case-insensitive so mixed-case scheduler text cannot break filtering.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+    Queued,
+    Active,
+    Paused,
+    Done,
+    Error,
+    Canceled,
+    /// Any status this build does not know about, kept verbatim.
+    Unknown(String),
+}
+
+impl Status {
+    pub fn parse(value: &str) -> Self {
+        match value.to_ascii_uppercase().as_str() {
+            "QUEUED" => Status::Queued,
+            "ACTIVE" => Status::Active,
+            "PAUSED" => Status::Paused,
+            "DONE" => Status::Done,
+            "ERROR" => Status::Error,
+            "CANCELED" => Status::Canceled,
+            _ => Status::Unknown(value.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Status::Queued => "QUEUED",
+            Status::Active => "ACTIVE",
+            Status::Paused => "PAUSED",
+            Status::Done => "DONE",
+            Status::Error => "ERROR",
+            Status::Canceled => "CANCELED",
+            Status::Unknown(value) => value,
+        }
+    }
+
+    /// `can_pause()` in the C UI: active and queued downloads can be paused.
+    pub fn can_pause(&self) -> bool {
+        matches!(self, Status::Active | Status::Queued)
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, Status::Done)
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+/// One row of the download list. Mirrors `GuiRow`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadRow {
+    pub id: u32,
+    /// Internal category row; `0` is the implicit default category.
+    pub category_id: u32,
+    pub url: String,
+    pub dest_path: String,
+    pub status: Status,
+    pub progress: f32,
+    /// True once a v2 progress event supplied byte metrics.
+    pub has_v2: bool,
+    pub bytes_received: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    /// [`UNKNOWN_ETA`] when no estimate is available.
+    pub eta_seconds: u64,
+    pub error: String,
+}
+
+impl Default for DownloadRow {
+    fn default() -> Self {
+        // C zero-initializes snapshot/local rows; only v1 updates set the
+        // unknown-ETA sentinel.
+        Self {
+            id: 0,
+            category_id: 0,
+            url: String::new(),
+            dest_path: String::new(),
+            status: Status::Queued,
+            progress: 0.0,
+            has_v2: false,
+            bytes_received: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+            eta_seconds: 0,
+            error: String::new(),
+        }
+    }
+}
+
+impl DownloadRow {
+    pub fn new(
+        id: u32,
+        category_id: u32,
+        url: impl Into<String>,
+        dest_path: impl Into<String>,
+        status: Status,
+        progress: f32,
+    ) -> Self {
+        Self {
+            id,
+            category_id,
+            url: url.into(),
+            dest_path: dest_path.into(),
+            status,
+            progress,
+            ..Self::default()
+        }
+    }
+
+    /// Builds a row from a list-page record. `category_id` comes from the
+    /// category-aware page variant (`MSG_LIST_PAGE_WITH_CATEGORY_V1`); pass
+    /// `0` for the plain page.
+    pub fn from_record(record: &crate::ipc::DownloadRecord, category_id: u32) -> Self {
+        Self::new(
+            record.id,
+            category_id,
+            record.url.clone(),
+            record.dest_path.clone(),
+            Status::parse(&record.status),
+            record.progress,
+        )
+    }
+
+    /// `filename_for_row()`: the last path component, falling back to the URL
+    /// when the destination is empty.
+    pub fn filename(&self) -> &str {
+        let source = if self.dest_path.is_empty() {
+            &self.url
+        } else {
+            &self.dest_path
+        };
+        source.rsplit('/').next().unwrap_or(source)
+    }
+
+    /// Case-insensitive match against the file name or destination path.
+    pub fn matches_search(&self, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        contains_case_insensitive(self.filename(), query)
+            || contains_case_insensitive(&self.dest_path, query)
+    }
+
+    pub fn can_pause(&self) -> bool {
+        self.status.can_pause()
+    }
+}
+
+/// Byte-wise `contains_case_insensitive()` from the C UI, promoted to Unicode.
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+/// The four toolbar tabs (`GuiTab`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tab {
+    #[default]
+    All,
+    Downloading,
+    Completed,
+    Queues,
+}
+
+impl Tab {
+    /// `row_matches()` status half. The queues tab still matches every row in
+    /// the C code; the tab only swaps the main panel.
+    pub fn matches(&self, row: &DownloadRow) -> bool {
+        match self {
+            Tab::All | Tab::Queues => true,
+            Tab::Downloading => row.can_pause() || row.status == Status::Paused,
+            Tab::Completed => row.status.is_done(),
+        }
+    }
+}
+
+/// Additional exact-status refinement within the active sidebar tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Downloading,
+    Paused,
+    Queued,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl StatusFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Downloading,
+        Self::Paused,
+        Self::Queued,
+        Self::Completed,
+        Self::Failed,
+        Self::Canceled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Queued => "Queued",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Canceled => "Canceled",
+        }
+    }
+
+    fn matches(self, row: &DownloadRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Downloading => row.status == Status::Active,
+            Self::Paused => row.status == Status::Paused,
+            Self::Queued => row.status == Status::Queued,
+            Self::Completed => row.status == Status::Done,
+            Self::Failed => row.status == Status::Error,
+            Self::Canceled => row.status == Status::Canceled,
+        }
+    }
+}
+
+/// Extension-based file-type refinement, independent of daemon categories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FileTypeFilter {
+    #[default]
+    AllTypes,
+    Videos,
+    PackagesArchives,
+    Other,
+}
+
+impl FileTypeFilter {
+    pub const ALL: [Self; 4] = [
+        Self::AllTypes,
+        Self::Videos,
+        Self::PackagesArchives,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllTypes => "All types",
+            Self::Videos => "Videos",
+            Self::PackagesArchives => "Packages & Archives",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PackagesArchives => "Packages",
+            _ => self.label(),
+        }
+    }
+
+    fn matches(self, row: &DownloadRow) -> bool {
+        match self {
+            Self::AllTypes => true,
+            Self::Videos => file_class(row.filename()) == FileClass::Video,
+            Self::PackagesArchives => file_class(row.filename()) == FileClass::PackageArchive,
+            Self::Other => file_class(row.filename()) == FileClass::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileClass {
+    Video,
+    PackageArchive,
+    Other,
+}
+
+fn file_class(filename: &str) -> FileClass {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "mpg" | "mpeg" | "wmv" | "flv" | "3gp"
+        | "ts" | "m2ts" => FileClass::Video,
+        "apk" | "zip" | "tar" | "iso" | "img" | "7z" | "rar" | "gz" | "tgz" | "bz2" | "xz"
+        | "zst" | "exe" | "msi" | "appimage" | "deb" | "rpm" | "dmg" | "pkg" => {
+            FileClass::PackageArchive
+        }
+        _ => FileClass::Other,
+    }
+}
+
+/// Ordering applied after every active filter has selected the visible rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DownloadSort {
+    #[default]
+    Default,
+    NameAscending,
+    NameDescending,
+    SizeDescending,
+    SizeAscending,
+    Status,
+}
+
+impl DownloadSort {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::NameAscending,
+        Self::NameDescending,
+        Self::SizeDescending,
+        Self::SizeAscending,
+        Self::Status,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Newest first (default)",
+            Self::NameAscending => "Name (A → Z)",
+            Self::NameDescending => "Name (Z → A)",
+            Self::SizeDescending => "Size (Largest first)",
+            Self::SizeAscending => "Size (Smallest first)",
+            Self::Status => "Status",
+        }
+    }
+
+    pub fn button_label(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::NameAscending => Some("Name A–Z"),
+            Self::NameDescending => Some("Name Z–A"),
+            Self::SizeDescending => Some("Size ↓"),
+            Self::SizeAscending => Some("Size ↑"),
+            Self::Status => Some("Status"),
+        }
+    }
+
+    fn sort(self, rows: &mut Vec<&DownloadRow>) {
+        use std::cmp::Reverse;
+
+        match self {
+            Self::Default => {}
+            Self::NameAscending => {
+                rows.sort_by_cached_key(|row| (row.filename().to_lowercase(), row.id));
+            }
+            Self::NameDescending => {
+                rows.sort_by_cached_key(|row| (Reverse(row.filename().to_lowercase()), row.id));
+            }
+            Self::SizeDescending => {
+                rows.sort_by_key(|row| (Reverse(row.total_bytes), row.id));
+            }
+            Self::SizeAscending => {
+                rows.sort_by_key(|row| (row.total_bytes, row.id));
+            }
+            Self::Status => {
+                rows.sort_by_cached_key(|row| {
+                    (
+                        status_rank(&row.status),
+                        row.filename().to_lowercase(),
+                        row.id,
+                    )
+                });
+            }
+        }
+    }
+}
+
+fn status_rank(status: &Status) -> u8 {
+    match status {
+        Status::Active => 0,
+        Status::Queued => 1,
+        Status::Paused => 2,
+        Status::Done => 3,
+        Status::Error => 4,
+        Status::Canceled => 5,
+        Status::Unknown(_) => 6,
+    }
+}
+
+/// Collection constraints: sidebar tab, optional refinements, daemon category,
+/// and search text. Sorting is owned by [`Model`] and applied afterwards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterState {
+    tab: Tab,
+    status: StatusFilter,
+    file_type: FileTypeFilter,
+    category: Option<u32>,
+    search: String,
+}
+
+impl FilterState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+    }
+
+    pub fn status(&self) -> StatusFilter {
+        self.status
+    }
+
+    pub fn set_status(&mut self, status: StatusFilter) {
+        self.status = status;
+    }
+
+    pub fn file_type(&self) -> FileTypeFilter {
+        self.file_type
+    }
+
+    pub fn set_file_type(&mut self, file_type: FileTypeFilter) {
+        self.file_type = file_type;
+    }
+
+    pub fn has_refinements(&self) -> bool {
+        self.status != StatusFilter::All || self.file_type != FileTypeFilter::AllTypes
+    }
+
+    /// Reset only the section-menu refinements, preserving sidebar and search.
+    pub fn reset_refinements(&mut self) {
+        self.status = StatusFilter::All;
+        self.file_type = FileTypeFilter::AllTypes;
+    }
+
+    /// `None` means all categories. Category `0` is the C sentinel for "all",
+    /// so it normalizes to `None`.
+    pub fn category(&self) -> Option<u32> {
+        self.category
+    }
+
+    pub fn set_category(&mut self, category: Option<u32>) {
+        self.category = category.filter(|id| *id != 0);
+    }
+
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// Stores at most [`MAX_SEARCH_CHARS`] characters, matching the C buffer.
+    pub fn set_search(&mut self, search: &str) {
+        self.search = search.chars().take(MAX_SEARCH_CHARS).collect();
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+    }
+
+    pub fn matches(&self, row: &DownloadRow) -> bool {
+        if !self.tab.matches(row) || !self.status.matches(row) || !self.file_type.matches(row) {
+            return false;
+        }
+        if let Some(category) = self.category
+            && row.category_id != category
+        {
+            return false;
+        }
+        row.matches_search(&self.search)
+    }
+
+    pub fn visible<'a>(&self, rows: &'a [DownloadRow]) -> Vec<&'a DownloadRow> {
+        rows.iter().filter(|row| self.matches(row)).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queues and categories
+// ---------------------------------------------------------------------------
+
+/// Port of `Queue` from `src/core/download_record.h`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Queue {
+    pub id: u32,
+    pub name: String,
+    pub priority: i32,
+    /// `0` means no per-queue limit.
+    pub max_concurrent: i32,
+    /// `HH:MM`, or empty for "always".
+    pub schedule_start: String,
+    pub schedule_stop: String,
+    pub post_action: String,
+    pub post_action_arg: String,
+    pub created_at: i64,
+}
+
+/// Port of `IpcCategoryV1`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Category {
+    pub id: u32,
+    pub name: String,
+    pub extensions: String,
+    pub default_dir: String,
+    pub created_at: i64,
+}
+
+impl Category {
+    /// Convert a decoded `IpcCategoryV1` row.
+    pub fn from_record(record: &crate::ipc::CategoryRecord) -> Self {
+        Self {
+            id: record.id,
+            name: record.name.clone(),
+            extensions: record.extensions.clone(),
+            default_dir: record.default_dir.clone(),
+            created_at: record.created_at,
+        }
+    }
+}
+
+/// Default destination folder when the daemon has none configured:
+/// `$HOME/Downloads`, matching `config_get_default_download_dir()`.
+pub fn default_download_folder() -> String {
+    std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Downloads".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Progress events
+// ---------------------------------------------------------------------------
+
+/// Port of `IpcProgressV2` (`MSG_STATUS_EVENT_V2`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressV2 {
+    pub download_id: u32,
+    pub bytes_received: u64,
+    /// `0` means unknown.
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    /// [`UNKNOWN_ETA`] means unknown.
+    pub eta_seconds: u64,
+    pub progress: f32,
+    pub status: String,
+    pub error: String,
+}
+
+impl Default for ProgressV2 {
+    fn default() -> Self {
+        Self {
+            download_id: 0,
+            bytes_received: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+            eta_seconds: UNKNOWN_ETA,
+            progress: 0.0,
+            status: String::new(),
+            error: String::new(),
+        }
+    }
+}
+
+/// Decoded `MSG_UPDATE_STATUS_V1` / `MSG_UPDATE_CHECK_V1` JSON.
+///
+/// The daemon owns all update policy and network access; this is a read-only
+/// view for the banner and the Settings → Updates section.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateStatus {
+    pub ok: bool,
+    pub checked: bool,
+    pub available: bool,
+    pub managed: bool,
+    pub can_apply: bool,
+    pub install_source: String,
+    pub update_command: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub channel: String,
+    pub mode: String,
+    pub decision: String,
+    pub message: String,
+    pub notes_url: String,
+    pub asset_url: String,
+    pub last_check: i64,
+}
+
+impl UpdateStatus {
+    /// Parse a daemon status object. Returns `None` when the value is not an
+    /// object so a malformed event cannot replace the current state.
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let string = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let boolean = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        Some(Self {
+            ok: boolean("ok"),
+            checked: boolean("checked"),
+            available: boolean("available"),
+            managed: boolean("managed"),
+            can_apply: boolean("can_apply"),
+            install_source: string("install_source"),
+            update_command: string("update_command"),
+            current_version: string("current_version"),
+            latest_version: string("latest_version"),
+            channel: string("channel"),
+            mode: string("mode"),
+            decision: string("decision"),
+            message: string("message"),
+            notes_url: string("notes_url"),
+            asset_url: string("asset_url"),
+            last_check: object
+                .get("last_check")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        })
+    }
+
+    /// The banner only appears for a concrete, newer release.
+    pub fn banner_visible(&self) -> bool {
+        self.available && !self.latest_version.is_empty()
+    }
+
+    /// One-line banner/status sentence.
+    pub fn banner_text(&self) -> String {
+        if self.latest_version.is_empty() {
+            return "No update information yet.".to_string();
+        }
+        if self.available {
+            format!(
+                "cdm {} is available (you have {}).",
+                self.latest_version, self.current_version
+            )
+        } else {
+            format!("cdm {} is up to date.", self.current_version)
+        }
+    }
+
+    /// Update guidance for the current install class.
+    pub fn guidance(&self) -> String {
+        if self.managed && !self.update_command.is_empty() {
+            format!(
+                "Installed by {}; update with: {}",
+                self.install_source, self.update_command
+            )
+        } else if !self.managed && self.can_apply {
+            "This build can install the update itself.".to_string()
+        } else if !self.managed && !self.asset_url.is_empty() {
+            format!("Download: {}", self.asset_url)
+        } else {
+            "Open the release notes for the download link.".to_string()
+        }
+    }
+}
+
+/// Format a Unix timestamp as `YYYY-MM-DD HH:MM UTC`; `0` means "never".
+///
+/// Uses the civil-from-days algorithm so the GUI has no localization or time
+/// zone dependency for this single label.
+pub fn format_epoch_utc(epoch: i64) -> String {
+    if epoch <= 0 {
+        return "never".to_string();
+    }
+    let days = epoch.div_euclid(86_400);
+    let seconds = epoch.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        year,
+        month,
+        day,
+        seconds / 3600,
+        (seconds / 60) % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+/// `gui_format_bytes()`: integer bytes below 1 KiB, one decimal above.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// `gui_format_eta()`: `--:--` for [`UNKNOWN_ETA`], `MM:SS` under an hour,
+/// `HH:MM:SS` otherwise.
+pub fn format_eta(seconds: u64) -> String {
+    if seconds == UNKNOWN_ETA {
+        "--:--".to_string()
+    } else if seconds < 3600 {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            (seconds / 60) % 60,
+            seconds % 60
+        )
+    }
+}
+
+fn schedule_minutes(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| index == 2 || byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour = u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0');
+    let minute = u32::from(bytes[3] - b'0') * 10 + u32::from(bytes[4] - b'0');
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+/// `gui_schedule_valid()`: both empty, or two valid, different `HH:MM` times.
+pub fn schedule_valid(start: &str, stop: &str) -> bool {
+    if start.is_empty() && stop.is_empty() {
+        return true;
+    }
+    match (schedule_minutes(start), schedule_minutes(stop)) {
+        (Some(start), Some(stop)) => start != stop,
+        _ => false,
+    }
+}
+
+/// `clipboard_url_valid()`: an absolute HTTP(S) URL with a host and no
+/// whitespace or control characters.
+pub fn is_http_url(text: &str) -> bool {
+    let Some(host) = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if host.is_empty() || host.starts_with('/') || host.starts_with('?') || host.starts_with('#') {
+        return false;
+    }
+    !text
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+}
+
+/// `parse_number()`: a whole decimal number in `min..=max`. Leading whitespace
+/// is accepted (like `strtol`); trailing text is rejected.
+fn parse_number(text: &str, min: i64, max: i64) -> Option<i64> {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value = trimmed.parse::<i64>().ok()?;
+    (min..=max).contains(&value).then_some(value)
+}
+
+// ---------------------------------------------------------------------------
+// Dialog drafts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftError {
+    MissingUrl,
+    MissingFolder,
+    InvalidUrl,
+    InvalidSpeedLimit,
+    MissingName,
+    InvalidPriority,
+    InvalidMaxConcurrent,
+    InvalidSchedule,
+    PostActionDisabled,
+    MissingCommand,
+}
+
+impl DraftError {
+    pub fn message(self) -> &'static str {
+        match self {
+            DraftError::MissingUrl => "Enter a URL.",
+            DraftError::MissingFolder => "Enter a destination folder.",
+            DraftError::InvalidUrl => "Enter a valid http:// or https:// URL.",
+            DraftError::InvalidSpeedLimit => {
+                "Speed limit must be between 0 and 1000000000 bytes/sec."
+            }
+            DraftError::MissingName => "A name is required.",
+            DraftError::InvalidPriority => "Priority must be between 0 and 1000.",
+            DraftError::InvalidMaxConcurrent => {
+                "Maximum concurrent downloads must be between 0 and 64."
+            }
+            DraftError::InvalidSchedule => "Enter two different HH:MM times, or leave both empty.",
+            DraftError::PostActionDisabled => {
+                "Enable this post action in the configuration before saving."
+            }
+            DraftError::MissingCommand => "Enter a command to run.",
+        }
+    }
+}
+
+impl fmt::Display for DraftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for DraftError {}
+
+/// Draft for the "new download" modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddDownloadDraft {
+    pub url: String,
+    pub folder: String,
+    pub cookie: String,
+    pub referrer: String,
+    pub headers: String,
+    pub sha256: String,
+    pub speed_limit_text: String,
+    /// `0` selects the default queue.
+    pub queue_id: u32,
+    pub advanced: bool,
+    /// Set once the user edits or picks the folder; disables auto-directory.
+    pub folder_explicit: bool,
+}
+
+impl AddDownloadDraft {
+    pub fn new(default_folder: impl Into<String>) -> Self {
+        Self {
+            url: String::new(),
+            folder: default_folder.into(),
+            cookie: String::new(),
+            referrer: String::new(),
+            headers: String::new(),
+            sha256: String::new(),
+            speed_limit_text: "0".to_string(),
+            queue_id: 0,
+            advanced: false,
+            folder_explicit: false,
+        }
+    }
+
+    /// Returns the parsed speed limit, or the first validation error.
+    pub fn validate(&self) -> Result<u64, DraftError> {
+        if self.url.is_empty() {
+            return Err(DraftError::MissingUrl);
+        }
+        if !is_http_url(&self.url) {
+            return Err(DraftError::InvalidUrl);
+        }
+        if self.folder.is_empty() {
+            return Err(DraftError::MissingFolder);
+        }
+        parse_number(&self.speed_limit_text, 0, MAX_SPEED_LIMIT as i64)
+            .map(|value| value as u64)
+            .ok_or(DraftError::InvalidSpeedLimit)
+    }
+
+    /// Resets the form after a successful enqueue, matching `draw_add()`.
+    pub fn reset(&mut self, default_folder: impl Into<String>) {
+        self.url.clear();
+        self.cookie.clear();
+        self.referrer.clear();
+        self.headers.clear();
+        self.sha256.clear();
+        self.folder = default_folder.into();
+        self.folder_explicit = false;
+        self.speed_limit_text = "0".to_string();
+        self.queue_id = 0;
+        self.advanced = false;
+    }
+}
+
+impl Default for AddDownloadDraft {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+/// Draft for the "paste multiple URLs" modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchAddDraft {
+    pub urls_text: String,
+    pub folder: String,
+    pub folder_explicit: bool,
+}
+
+impl BatchAddDraft {
+    pub fn new(default_folder: impl Into<String>) -> Self {
+        Self {
+            urls_text: String::new(),
+            folder: default_folder.into(),
+            folder_explicit: false,
+        }
+    }
+
+    /// Non-blank, non-comment lines with surrounding whitespace removed.
+    pub fn parse_urls(&self) -> Vec<String> {
+        self.urls_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Validates the folder and every URL, returning the URLs to enqueue.
+    pub fn validate(&self) -> Result<Vec<String>, DraftError> {
+        if self.folder.is_empty() {
+            return Err(DraftError::MissingFolder);
+        }
+        let urls = self.parse_urls();
+        if urls.is_empty() {
+            return Err(DraftError::MissingUrl);
+        }
+        if urls.iter().any(|url| !is_http_url(url)) {
+            return Err(DraftError::InvalidUrl);
+        }
+        Ok(urls)
+    }
+
+    pub fn reset(&mut self, default_folder: impl Into<String>) {
+        self.urls_text.clear();
+        self.folder = default_folder.into();
+        self.folder_explicit = false;
+    }
+}
+
+/// Draft for the queue create/edit modal (`queue_fields()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueDraft {
+    pub id: u32,
+    pub name: String,
+    pub priority_text: String,
+    pub max_concurrent_text: String,
+    pub schedule_start: String,
+    pub schedule_stop: String,
+    pub post_action: String,
+    pub post_action_arg: String,
+}
+
+impl Default for QueueDraft {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            priority_text: "0".to_string(),
+            max_concurrent_text: "0".to_string(),
+            schedule_start: String::new(),
+            schedule_stop: String::new(),
+            post_action: "none".to_string(),
+            post_action_arg: String::new(),
+        }
+    }
+}
+
+impl QueueDraft {
+    pub fn from_queue(queue: &Queue) -> Self {
+        Self {
+            id: queue.id,
+            name: queue.name.clone(),
+            priority_text: queue.priority.to_string(),
+            max_concurrent_text: queue.max_concurrent.to_string(),
+            schedule_start: queue.schedule_start.clone(),
+            schedule_stop: queue.schedule_stop.clone(),
+            post_action: queue.post_action.clone(),
+            post_action_arg: queue.post_action_arg.clone(),
+        }
+    }
+
+    /// `queue_draft_valid()`. `action_enabled` stands in for
+    /// `config_post_action_enabled()`, which belongs to the config layer.
+    pub fn validate(&self, action_enabled: impl Fn(&str) -> bool) -> Result<Queue, DraftError> {
+        if self.name.is_empty() {
+            return Err(DraftError::MissingName);
+        }
+        let priority =
+            parse_number(&self.priority_text, 0, 1000).ok_or(DraftError::InvalidPriority)? as i32;
+        let max_concurrent = parse_number(&self.max_concurrent_text, 0, 64)
+            .ok_or(DraftError::InvalidMaxConcurrent)? as i32;
+        if !schedule_valid(&self.schedule_start, &self.schedule_stop) {
+            return Err(DraftError::InvalidSchedule);
+        }
+        let action = if self.post_action.is_empty() {
+            "none"
+        } else {
+            self.post_action.as_str()
+        };
+        if action != "none" && !action_enabled(action) {
+            return Err(DraftError::PostActionDisabled);
+        }
+        if action == "command" && self.post_action_arg.is_empty() {
+            return Err(DraftError::MissingCommand);
+        }
+        Ok(Queue {
+            id: self.id,
+            name: self.name.clone(),
+            priority,
+            max_concurrent,
+            schedule_start: self.schedule_start.clone(),
+            schedule_stop: self.schedule_stop.clone(),
+            post_action: action.to_string(),
+            post_action_arg: self.post_action_arg.clone(),
+            created_at: 0,
+        })
+    }
+}
+
+/// Draft for the category create/edit modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CategoryDraft {
+    pub id: u32,
+    pub name: String,
+    pub extensions: String,
+    pub default_dir: String,
+}
+
+impl CategoryDraft {
+    pub fn from_category(category: &Category) -> Self {
+        Self {
+            id: category.id,
+            name: category.name.clone(),
+            extensions: category.extensions.clone(),
+            default_dir: category.default_dir.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<Category, DraftError> {
+        if self.name.is_empty() {
+            return Err(DraftError::MissingName);
+        }
+        Ok(Category {
+            id: self.id,
+            name: self.name.clone(),
+            extensions: self.extensions.clone(),
+            default_dir: self.default_dir.clone(),
+            created_at: 0,
+        })
+    }
+}
+
+/// Which modal (if any) is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dialog {
+    AddDownload,
+    BatchAdd,
+    Settings,
+    Details,
+    QueueAdd,
+    QueueEdit,
+    QueueDelete,
+    CategoryEdit,
+    CategoryDelete,
+    DeleteConfirm,
+}
+
+/// All modal state and in-progress drafts (`UiState` dialog fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialogState {
+    pub active: Option<Dialog>,
+    pub add: AddDownloadDraft,
+    pub batch: BatchAddDraft,
+    pub queue: QueueDraft,
+    pub category: CategoryDraft,
+    pub details_id: Option<u32>,
+    pub delete_confirm_path: String,
+}
+
+impl DialogState {
+    pub fn open(&mut self, dialog: Dialog) {
+        self.active = Some(dialog);
+    }
+
+    pub fn close(&mut self) {
+        self.active = None;
+    }
+
+    pub fn is_open(&self, dialog: Dialog) -> bool {
+        self.active == Some(dialog)
+    }
+
+    /// Opens the details modal and remembers which download to fetch.
+    pub fn open_details(&mut self, id: u32) {
+        self.details_id = Some(id);
+        self.active = Some(Dialog::Details);
+    }
+
+    /// Opens the queue modal, prefilled when editing an existing queue.
+    pub fn open_queue_edit(&mut self, queue: Option<&Queue>) {
+        self.queue = queue.map(QueueDraft::from_queue).unwrap_or_default();
+        self.active = Some(if queue.is_some() {
+            Dialog::QueueEdit
+        } else {
+            Dialog::QueueAdd
+        });
+    }
+
+    /// Opens the category modal, prefilled when editing an existing category.
+    pub fn open_category_edit(&mut self, category: Option<&Category>) {
+        self.category = category
+            .map(CategoryDraft::from_category)
+            .unwrap_or_default();
+        self.active = Some(Dialog::CategoryEdit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+/// The complete client-side UI model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Model {
+    rows: Vec<DownloadRow>,
+    queues: Vec<Queue>,
+    categories: Vec<Category>,
+    pub filter: FilterState,
+    sort: DownloadSort,
+    pub dialogs: DialogState,
+    selected_id: Option<u32>,
+}
+
+impl Model {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `gui_model_init()`: clears rows, queues, categories, and selection.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.queues.clear();
+        self.categories.clear();
+        self.selected_id = None;
+    }
+
+    pub fn rows(&self) -> &[DownloadRow] {
+        &self.rows
+    }
+
+    pub fn queues(&self) -> &[Queue] {
+        &self.queues
+    }
+
+    pub fn categories(&self) -> &[Category] {
+        &self.categories
+    }
+
+    pub fn selected_id(&self) -> Option<u32> {
+        self.selected_id
+    }
+
+    pub fn select(&mut self, id: Option<u32>) {
+        self.selected_id = id.filter(|id| *id != 0);
+    }
+
+    pub fn row(&self, id: u32) -> Option<&DownloadRow> {
+        self.rows.iter().find(|row| row.id == id)
+    }
+
+    pub fn row_mut(&mut self, id: u32) -> Option<&mut DownloadRow> {
+        self.rows.iter_mut().find(|row| row.id == id)
+    }
+
+    pub fn queue(&self, id: u32) -> Option<&Queue> {
+        self.queues.iter().find(|queue| queue.id == id)
+    }
+
+    pub fn category(&self, id: u32) -> Option<&Category> {
+        self.categories.iter().find(|category| category.id == id)
+    }
+
+    pub fn sort(&self) -> DownloadSort {
+        self.sort
+    }
+
+    pub fn set_sort(&mut self, sort: DownloadSort) {
+        self.sort = sort;
+    }
+
+    pub fn visible_rows(&self) -> Vec<&DownloadRow> {
+        let mut rows = self.filter.visible(&self.rows);
+        self.sort.sort(&mut rows);
+        rows
+    }
+
+    pub fn visible_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| self.filter.matches(row))
+            .count()
+    }
+
+    pub fn visible_active_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.status == Status::Active && self.filter.matches(row))
+            .count()
+    }
+
+    /// Clears the selection when the selected row is no longer visible.
+    /// Mirrors the `find_row(visible, ...)` check in the C render loop.
+    pub fn sync_selection(&mut self) {
+        let Some(id) = self.selected_id else {
+            return;
+        };
+        let still_visible = self
+            .rows
+            .iter()
+            .any(|row| row.id == id && self.filter.matches(row));
+        if !still_visible {
+            self.selected_id = None;
+        }
+    }
+
+    /// Replaces the list with a daemon snapshot, preserving newer v2 metrics
+    /// for rows that survived by ID.
+    ///
+    /// Only the identity, URL, destination, category, status, and progress of
+    /// each incoming row are used; v2 fields on the input are ignored.
+    pub fn apply_snapshot<I>(&mut self, records: I)
+    where
+        I: IntoIterator<Item = DownloadRow>,
+    {
+        let previous = std::mem::take(&mut self.rows);
+        let mut next = Vec::new();
+        for mut incoming in records {
+            if next.len() >= MAX_ROWS {
+                break;
+            }
+            incoming.has_v2 = false;
+            incoming.bytes_received = 0;
+            incoming.total_bytes = 0;
+            incoming.speed_bps = 0;
+            incoming.eta_seconds = 0;
+            incoming.error.clear();
+            if let Some(saved) = previous
+                .iter()
+                .find(|row| row.id == incoming.id && row.has_v2)
+            {
+                incoming.has_v2 = true;
+                incoming.bytes_received = saved.bytes_received;
+                incoming.total_bytes = saved.total_bytes;
+                incoming.speed_bps = saved.speed_bps;
+                incoming.eta_seconds = saved.eta_seconds;
+                incoming.error = saved.error.clone();
+                if incoming.status == saved.status {
+                    incoming.progress = saved.progress;
+                }
+            }
+            next.push(incoming);
+        }
+        self.rows = next;
+    }
+
+    /// `gui_model_apply_status_update()` (v1): replaces metrics with zeroes
+    /// and clears the error. An empty status keeps the current one.
+    pub fn apply_status_update(&mut self, id: u32, status: Option<&str>, progress: f32) {
+        let Some(row) = self.row_mut(id) else {
+            return;
+        };
+        row.progress = progress;
+        row.has_v2 = false;
+        row.bytes_received = 0;
+        row.total_bytes = 0;
+        row.speed_bps = 0;
+        row.eta_seconds = UNKNOWN_ETA;
+        row.error.clear();
+        if let Some(status) = status.filter(|value| !value.is_empty()) {
+            row.status = Status::parse(status);
+        }
+    }
+
+    /// `gui_model_apply_status_update_v2()`: stores byte metrics and the
+    /// optional status update.
+    pub fn apply_progress_v2(&mut self, progress: &ProgressV2) {
+        let Some(row) = self.row_mut(progress.download_id) else {
+            return;
+        };
+        row.progress = progress.progress;
+        if !progress.status.is_empty() {
+            row.status = Status::parse(&progress.status);
+        }
+        row.has_v2 = true;
+        row.bytes_received = progress.bytes_received;
+        row.total_bytes = progress.total_bytes;
+        row.speed_bps = progress.speed_bps;
+        row.eta_seconds = progress.eta_seconds;
+        row.error = progress.error.clone();
+    }
+
+    /// `gui_model_apply_optimistic()`: changes only the status so the row
+    /// reacts before the daemon's next event.
+    pub fn apply_optimistic(&mut self, id: u32, status: Status) {
+        if let Some(row) = self.row_mut(id) {
+            row.status = status;
+        }
+    }
+
+    /// `gui_model_add_local_row()`: inserts a just-queued download at the top
+    /// so it is visible before the next refresh. Does nothing when full,
+    /// matching the C fixed-size array.
+    pub fn add_local_row(&mut self, id: u32, url: impl Into<String>, dest_path: impl Into<String>) {
+        if self.rows.len() >= MAX_ROWS {
+            return;
+        }
+        let row = DownloadRow::new(id, 0, url, dest_path, Status::Queued, 0.0);
+        self.rows.insert(0, row);
+    }
+
+    /// Removes the first row with `id` (`gui_model_remove_local_row`).
+    pub fn remove_row(&mut self, id: u32) {
+        if let Some(index) = self.rows.iter().position(|row| row.id == id) {
+            self.rows.remove(index);
+        }
+        if self.selected_id == Some(id) {
+            self.selected_id = None;
+        }
+    }
+
+    /// Replaces the queue list. Like `gui_model_apply_queues()`, an oversized
+    /// list is rejected and the previous list is kept.
+    pub fn apply_queues(&mut self, queues: Vec<Queue>) {
+        if queues.len() > MAX_QUEUES {
+            return;
+        }
+        self.queues = queues;
+    }
+
+    /// Replaces the category list. Like `gui_model_apply_categories()`, an
+    /// oversized list is rejected and the previous list is kept.
+    pub fn apply_categories(&mut self, categories: Vec<Category>) {
+        if categories.len() > MAX_CATEGORIES {
+            return;
+        }
+        self.categories = categories;
+        // A filter pointing at a deleted category would hide every row.
+        if let Some(selected) = self.filter.category()
+            && !self
+                .categories
+                .iter()
+                .any(|category| category.id == selected)
+        {
+            self.filter.set_category(None);
+        }
+    }
+
+    /// Number of rows in a category, used by the category menu.
+    pub fn count_in_category(&self, category_id: u32) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.category_id == category_id)
+            .count()
+    }
+
+    /// Replaces every row without the snapshot merge. This is for initial
+    /// mock/preview data; live daemon snapshots go through
+    /// [`Model::apply_snapshot`] so in-flight v2 metrics survive.
+    pub fn set_rows(&mut self, mut rows: Vec<DownloadRow>) {
+        rows.truncate(MAX_ROWS);
+        self.rows = rows;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App model and mock data
+// ---------------------------------------------------------------------------
+
+/// The root client-side state used by the GPUI window.
+///
+/// `downloads` is the pure model; the remaining fields are presentation state
+/// that will later be fed by the daemon and disk-space probes. Until the IPC
+/// wiring lands, [`AppModel::mock`] supplies a representative snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppModel {
+    pub downloads: Model,
+    pub connected: bool,
+    pub storage_used_percent: f32,
+    pub storage_free: String,
+    pub default_folder: String,
+    /// Daemon-owned update status; `None` until the first successful query.
+    pub update: Option<UpdateStatus>,
+}
+
+impl Default for AppModel {
+    fn default() -> Self {
+        Self {
+            downloads: Model::new(),
+            connected: false,
+            storage_used_percent: 0.0,
+            storage_free: String::new(),
+            default_folder: String::new(),
+            update: None,
+        }
+    }
+}
+
+impl AppModel {
+    /// Representative data for the first UI pass: five categories and ten
+    /// downloads covering every status and the v2 metrics shown in the mockup.
+    pub fn mock() -> Self {
+        let categories = vec![
+            mock_category(1, "Documents", "pdf,doc,docx,txt,md"),
+            mock_category(2, "Compressed", "zip,7z,rar,tar,gz"),
+            mock_category(3, "Music", "mp3,ogg,flac,wav"),
+            mock_category(4, "Video", "mp4,mkv,avi,mov"),
+            mock_category(5, "Programs", "exe,appimage,msi,deb,rpm"),
+        ];
+
+        let rows = vec![
+            mock_row(
+                1,
+                2,
+                "eu.darken.sdmse-v2.1.0-rc0-20100000-FOSS-RELEASE.zip",
+                Status::Done,
+                1.0,
+                100_000_000,
+                100_000_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                2,
+                4,
+                "Neural Networks From Scratch - P.1 Intro.mp4",
+                Status::Active,
+                0.64,
+                54_500_000,
+                85_200_000,
+                3_400_000,
+                9,
+            ),
+            mock_row(
+                3,
+                5,
+                "manjaro_v20.02_xfce_rpi4_2020.02.23-berryboot.img.gz",
+                Status::Paused,
+                0.14,
+                164_400_000,
+                1_130_100_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                4,
+                1,
+                "Spring-Professional-Certification-Study-Guide.pdf",
+                Status::Done,
+                1.0,
+                8_400_000,
+                8_400_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                5,
+                5,
+                "figma-0.6.2-linux2.AppImage",
+                Status::Error,
+                0.0,
+                0,
+                0,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                6,
+                2,
+                "v4.13.3.zip",
+                Status::Done,
+                1.0,
+                2_100_000,
+                2_100_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                7,
+                3,
+                "Ambient Mix 2026.mp3",
+                Status::Queued,
+                0.0,
+                0,
+                42_000_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                8,
+                1,
+                "Q4-Report.docx",
+                Status::Done,
+                1.0,
+                1_250_000,
+                1_250_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                9,
+                4,
+                "Documentary.2160p.mkv",
+                Status::Paused,
+                0.31,
+                740_000_000,
+                2_400_000_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+            mock_row(
+                10,
+                3,
+                "Podcast Episode 42.ogg",
+                Status::Done,
+                1.0,
+                18_700_000,
+                18_700_000,
+                0,
+                UNKNOWN_ETA,
+            ),
+        ];
+
+        let mut downloads = Model::new();
+        downloads.apply_categories(categories);
+        downloads.set_rows(rows);
+        if let Some(error) = downloads.row_mut(5) {
+            error.error = "connection reset".to_string();
+        }
+
+        Self {
+            downloads,
+            connected: true,
+            storage_used_percent: 62.0,
+            storage_free: "128 GB".to_string(),
+            default_folder: "/home/walarch/Downloads".to_string(),
+            update: None,
+        }
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.downloads.rows().len()
+    }
+
+    pub fn visible_downloads(&self) -> Vec<&DownloadRow> {
+        self.downloads.visible_rows()
+    }
+
+    pub fn visible_count(&self) -> usize {
+        self.downloads.visible_count()
+    }
+
+    pub fn visible_active_count(&self) -> usize {
+        self.downloads.visible_active_count()
+    }
+
+    /// Number of rows currently transferring. Paused, queued, and finished
+    /// rows are deliberately excluded so the status bar reports real activity.
+    pub fn active_count(&self) -> usize {
+        self.downloads
+            .rows()
+            .iter()
+            .filter(|row| row.status == Status::Active)
+            .count()
+    }
+
+    pub fn selected_row(&self) -> Option<&DownloadRow> {
+        self.downloads
+            .selected_id()
+            .and_then(|id| self.downloads.row(id))
+    }
+
+    /// Count for a category, or the total when `category` is `None`.
+    pub fn category_count(&self, category: Option<u32>) -> usize {
+        match category {
+            None => self.total_count(),
+            Some(id) => self.downloads.count_in_category(id),
+        }
+    }
+
+    /// Count of rows matching a toolbar tab, ignoring category and search.
+    pub fn tab_count(&self, tab: Tab) -> usize {
+        self.downloads
+            .rows()
+            .iter()
+            .filter(|row| tab.matches(row))
+            .count()
+    }
+}
+
+fn mock_category(id: u32, name: &str, extensions: &str) -> Category {
+    Category {
+        id,
+        name: name.to_string(),
+        extensions: extensions.to_string(),
+        ..Category::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mock_row(
+    id: u32,
+    category_id: u32,
+    name: &str,
+    status: Status,
+    progress: f32,
+    bytes_received: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+    eta_seconds: u64,
+) -> DownloadRow {
+    let mut row = DownloadRow::new(
+        id,
+        category_id,
+        format!("https://example.com/{name}"),
+        format!("/home/walarch/Downloads/{name}"),
+        status,
+        progress,
+    );
+    row.has_v2 = total_bytes > 0;
+    row.bytes_received = bytes_received;
+    row.total_bytes = total_bytes;
+    row.speed_bps = speed_bps;
+    row.eta_seconds = eta_seconds;
+    row
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: u32, status: Status, name: &str) -> DownloadRow {
+        DownloadRow::new(
+            id,
+            0,
+            format!("https://example.com/{name}"),
+            format!("/downloads/{name}"),
+            status,
+            0.5,
+        )
+    }
+
+    fn row_in_category(id: u32, category: u32, name: &str) -> DownloadRow {
+        let mut row = row(id, Status::Queued, name);
+        row.category_id = category;
+        row
+    }
+
+    // -- Status -------------------------------------------------------------
+
+    #[test]
+    fn status_parsing_is_canonical_and_case_insensitive() {
+        assert_eq!(Status::parse("ACTIVE"), Status::Active);
+        assert_eq!(Status::parse("active"), Status::Active);
+        assert_eq!(Status::parse("Queued"), Status::Queued);
+        assert_eq!(Status::parse("DONE"), Status::Done);
+        assert_eq!(Status::parse("ERROR"), Status::Error);
+        assert_eq!(Status::parse("CANCELED"), Status::Canceled);
+        assert_eq!(Status::parse("PAUSED"), Status::Paused);
+        assert_eq!(
+            Status::parse("VERIFYING"),
+            Status::Unknown("VERIFYING".to_string())
+        );
+        assert_eq!(Status::Unknown("X".into()).as_str(), "X");
+        assert_eq!(Status::Active.to_string(), "ACTIVE");
+    }
+
+    #[test]
+    fn only_active_and_queued_rows_can_pause() {
+        assert!(Status::Active.can_pause());
+        assert!(Status::Queued.can_pause());
+        assert!(!Status::Paused.can_pause());
+        assert!(!Status::Done.can_pause());
+        assert!(!Status::Error.can_pause());
+        assert!(!Status::Canceled.can_pause());
+    }
+
+    // -- Row helpers --------------------------------------------------------
+
+    #[test]
+    fn filename_uses_destination_then_url() {
+        let mut download = row(1, Status::Active, "movie.mkv");
+        assert_eq!(download.filename(), "movie.mkv");
+        download.dest_path.clear();
+        assert_eq!(download.filename(), "movie.mkv");
+        download.url = "https://example.com/a/b/".to_string();
+        assert_eq!(download.filename(), "");
+        download.url = "https://example.com".to_string();
+        assert_eq!(download.filename(), "example.com");
+    }
+
+    #[test]
+    fn row_converts_from_an_ipc_record() {
+        let record = crate::ipc::DownloadRecord {
+            id: 9,
+            url: "https://example.com/file.bin".to_string(),
+            dest_path: "/tmp/file.bin".to_string(),
+            status: "active".to_string(),
+            progress: 0.75,
+            total_size: Some(4096),
+            category_id: 0,
+        };
+        let row = DownloadRow::from_record(&record, 3);
+        assert_eq!(row.id, 9);
+        assert_eq!(row.category_id, 3);
+        assert_eq!(row.status, Status::Active);
+        assert_eq!(row.progress, 0.75);
+        assert_eq!(row.filename(), "file.bin");
+        assert!(!row.has_v2);
+    }
+
+    #[test]
+    fn search_matches_filename_and_path_case_insensitively() {
+        let mut download = row(1, Status::Active, "Movie.MKV");
+        assert!(download.matches_search("movie"));
+        assert!(download.matches_search("MOVIE.MKV"));
+        assert!(download.matches_search("downloads"));
+        assert!(download.matches_search(""));
+        assert!(!download.matches_search("song"));
+        download.dest_path = "/media/Archive/Movie.MKV".to_string();
+        assert!(download.matches_search("archive"));
+    }
+
+    // -- Filtering ----------------------------------------------------------
+
+    #[test]
+    fn all_tab_shows_every_status() {
+        let rows = vec![
+            row(1, Status::Active, "a"),
+            row(2, Status::Paused, "b"),
+            row(3, Status::Done, "c"),
+            row(4, Status::Error, "d"),
+        ];
+        let filter = FilterState::new();
+        assert_eq!(filter.visible(&rows).len(), 4);
+    }
+
+    #[test]
+    fn downloading_tab_matches_active_queued_and_paused() {
+        let rows = vec![
+            row(1, Status::Active, "a"),
+            row(2, Status::Queued, "b"),
+            row(3, Status::Paused, "c"),
+            row(4, Status::Done, "d"),
+            row(5, Status::Error, "e"),
+            row(6, Status::Canceled, "f"),
+        ];
+        let mut filter = FilterState::new();
+        filter.set_tab(Tab::Downloading);
+        let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn completed_tab_matches_only_done() {
+        let rows = vec![
+            row(1, Status::Active, "a"),
+            row(2, Status::Done, "b"),
+            row(3, Status::Error, "c"),
+        ];
+        let mut filter = FilterState::new();
+        filter.set_tab(Tab::Completed);
+        let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![2]);
+    }
+
+    #[test]
+    fn queues_tab_does_not_filter_rows() {
+        let rows = vec![row(1, Status::Done, "a"), row(2, Status::Active, "b")];
+        let mut filter = FilterState::new();
+        filter.set_tab(Tab::Queues);
+        assert_eq!(filter.visible(&rows).len(), 2);
+    }
+
+    #[test]
+    fn category_filter_selects_one_category_and_zero_means_all() {
+        let rows = vec![
+            row_in_category(1, 1, "a"),
+            row_in_category(2, 2, "b"),
+            row_in_category(3, 1, "c"),
+        ];
+        let mut filter = FilterState::new();
+        filter.set_category(Some(1));
+        assert_eq!(filter.category(), Some(1));
+        let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![1, 3]);
+
+        filter.set_category(Some(0));
+        assert_eq!(filter.category(), None);
+        assert_eq!(filter.visible(&rows).len(), 3);
+    }
+
+    #[test]
+    fn filters_combine_tab_category_and_search() {
+        let mut active = row_in_category(1, 7, "Report.pdf");
+        active.status = Status::Active;
+        let mut done = row_in_category(2, 7, "Report.pdf");
+        done.status = Status::Done;
+        let mut other_category = row_in_category(3, 8, "Report.pdf");
+        other_category.status = Status::Active;
+        let rows = vec![active, done, other_category];
+
+        let mut filter = FilterState::new();
+        filter.set_tab(Tab::Downloading);
+        filter.set_category(Some(7));
+        filter.set_search("report");
+        filter.set_status(StatusFilter::Downloading);
+        filter.set_file_type(FileTypeFilter::Other);
+        assert!(filter.has_refinements());
+        let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![1]);
+
+        filter.set_file_type(FileTypeFilter::Videos);
+        assert!(filter.visible(&rows).is_empty());
+        filter.reset_refinements();
+        assert!(!filter.has_refinements());
+        assert_eq!(filter.tab(), Tab::Downloading);
+        assert_eq!(filter.search(), "report");
+        let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn status_refinements_match_each_exact_status() {
+        let rows = vec![
+            row(1, Status::Active, "active"),
+            row(2, Status::Paused, "paused"),
+            row(3, Status::Queued, "queued"),
+            row(4, Status::Done, "done"),
+            row(5, Status::Error, "error"),
+            row(6, Status::Canceled, "canceled"),
+        ];
+        let mut filter = FilterState::new();
+        for (status, expected_id) in [
+            (StatusFilter::Downloading, 1),
+            (StatusFilter::Paused, 2),
+            (StatusFilter::Queued, 3),
+            (StatusFilter::Completed, 4),
+            (StatusFilter::Failed, 5),
+            (StatusFilter::Canceled, 6),
+        ] {
+            filter.set_status(status);
+            let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+            assert_eq!(ids, vec![expected_id], "{}", status.label());
+        }
+        filter.set_status(StatusFilter::All);
+        assert_eq!(filter.visible(&rows).len(), rows.len());
+    }
+
+    #[test]
+    fn file_type_refinements_cover_videos_packages_and_other() {
+        let rows = vec![
+            row(1, Status::Done, "movie.MP4"),
+            row(2, Status::Done, "clip.webm"),
+            row(3, Status::Done, "installer.apk"),
+            row(4, Status::Done, "archive.zip"),
+            row(5, Status::Done, "image.iso"),
+            row(6, Status::Done, "installer.AppImage"),
+            row(7, Status::Done, "backup.tar"),
+            row(8, Status::Done, "music.mp3"),
+            row(9, Status::Done, "document.pdf"),
+            row(10, Status::Done, "README"),
+        ];
+        let mut filter = FilterState::new();
+        for (file_type, expected) in [
+            (FileTypeFilter::Videos, vec![1, 2]),
+            (FileTypeFilter::PackagesArchives, vec![3, 4, 5, 6, 7]),
+            (FileTypeFilter::Other, vec![8, 9, 10]),
+        ] {
+            filter.set_file_type(file_type);
+            let ids: Vec<u32> = filter.visible(&rows).iter().map(|row| row.id).collect();
+            assert_eq!(ids, expected, "{}", file_type.label());
+        }
+        filter.set_file_type(FileTypeFilter::AllTypes);
+        assert_eq!(filter.visible(&rows).len(), rows.len());
+    }
+
+    #[test]
+    fn search_is_capped_at_the_c_buffer_size() {
+        let mut filter = FilterState::new();
+        let long = "x".repeat(MAX_SEARCH_CHARS + 50);
+        filter.set_search(&long);
+        assert_eq!(filter.search().chars().count(), MAX_SEARCH_CHARS);
+        filter.clear_search();
+        assert!(filter.search().is_empty());
+    }
+
+    // -- Sorting ------------------------------------------------------------
+
+    fn sorting_rows() -> Vec<DownloadRow> {
+        let mut rows = vec![
+            row(1, Status::Active, "beta.mp4"),
+            row(2, Status::Done, "Alpha.zip"),
+            row(3, Status::Paused, "alpha.mkv"),
+            row(4, Status::Queued, "Gamma.pdf"),
+        ];
+        for (row, size) in rows.iter_mut().zip([100, 300, 200, 0]) {
+            row.total_bytes = size;
+        }
+        rows
+    }
+
+    fn visible_ids(model: &Model) -> Vec<u32> {
+        model.visible_rows().iter().map(|row| row.id).collect()
+    }
+
+    #[test]
+    fn default_name_and_size_sorts_are_deterministic() {
+        let mut model = Model::new();
+        model.set_rows(sorting_rows());
+        assert_eq!(visible_ids(&model), vec![1, 2, 3, 4]);
+
+        for (sort, expected) in [
+            (DownloadSort::NameAscending, vec![3, 2, 1, 4]),
+            (DownloadSort::NameDescending, vec![4, 1, 2, 3]),
+            (DownloadSort::SizeDescending, vec![2, 3, 1, 4]),
+            (DownloadSort::SizeAscending, vec![4, 1, 3, 2]),
+        ] {
+            model.set_sort(sort);
+            assert_eq!(visible_ids(&model), expected, "{}", sort.label());
+        }
+
+        model.set_sort(DownloadSort::Default);
+        assert_eq!(visible_ids(&model), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn status_sort_groups_rows_in_workflow_order() {
+        let mut model = Model::new();
+        model.set_rows(vec![
+            row(1, Status::Unknown("VERIFYING".to_string()), "unknown"),
+            row(2, Status::Canceled, "canceled"),
+            row(3, Status::Error, "failed"),
+            row(4, Status::Done, "done"),
+            row(5, Status::Paused, "paused"),
+            row(6, Status::Queued, "queued"),
+            row(7, Status::Active, "beta"),
+            row(8, Status::Active, "alpha"),
+        ]);
+        model.set_sort(DownloadSort::Status);
+        assert_eq!(visible_ids(&model), vec![8, 7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn filtering_precedes_sorting_and_drives_visible_counts() {
+        let mut model = Model::new();
+        model.set_rows(sorting_rows());
+        model.filter.set_file_type(FileTypeFilter::Videos);
+        model.set_sort(DownloadSort::NameAscending);
+
+        assert_eq!(visible_ids(&model), vec![3, 1]);
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.visible_active_count(), 1);
+
+        model.filter.set_status(StatusFilter::Paused);
+        assert_eq!(visible_ids(&model), vec![3]);
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.visible_active_count(), 0);
+    }
+
+    // -- Snapshot merge -----------------------------------------------------
+
+    #[test]
+    fn snapshot_replaces_rows_and_drops_missing_ids() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a"), row(2, Status::Done, "b")]);
+        assert_eq!(model.rows().len(), 2);
+        model.apply_snapshot(vec![row(2, Status::Done, "b")]);
+        assert_eq!(model.rows().len(), 1);
+        assert_eq!(model.rows()[0].id, 2);
+    }
+
+    #[test]
+    fn snapshot_preserves_v2_metrics_when_status_is_unchanged() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_progress_v2(&ProgressV2 {
+            download_id: 1,
+            bytes_received: 512,
+            total_bytes: 1024,
+            speed_bps: 64,
+            eta_seconds: 8,
+            progress: 0.5,
+            status: "ACTIVE".to_string(),
+            error: "warning".to_string(),
+        });
+
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        let merged = model.row(1).unwrap();
+        assert!(merged.has_v2);
+        assert_eq!(merged.bytes_received, 512);
+        assert_eq!(merged.total_bytes, 1024);
+        assert_eq!(merged.speed_bps, 64);
+        assert_eq!(merged.eta_seconds, 8);
+        assert_eq!(merged.progress, 0.5);
+        assert_eq!(merged.error, "warning");
+    }
+
+    #[test]
+    fn snapshot_keeps_new_progress_when_status_changed() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_progress_v2(&ProgressV2 {
+            download_id: 1,
+            bytes_received: 512,
+            total_bytes: 1024,
+            speed_bps: 64,
+            eta_seconds: 8,
+            progress: 0.5,
+            status: "ACTIVE".to_string(),
+            error: String::new(),
+        });
+
+        let mut snapshot = row(1, Status::Paused, "a");
+        snapshot.progress = 0.25;
+        model.apply_snapshot(vec![snapshot]);
+        let merged = model.row(1).unwrap();
+        assert_eq!(merged.status, Status::Paused);
+        assert_eq!(merged.progress, 0.25);
+        // Metrics still carry over; only progress is status-gated.
+        assert_eq!(merged.bytes_received, 512);
+    }
+
+    #[test]
+    fn snapshot_ignores_v2_fields_on_incoming_rows() {
+        let mut incoming = row(1, Status::Active, "a");
+        incoming.has_v2 = true;
+        incoming.bytes_received = 999;
+        incoming.total_bytes = 1000;
+        incoming.eta_seconds = 1;
+        incoming.error = "stale".to_string();
+        let mut model = Model::new();
+        model.apply_snapshot(vec![incoming]);
+        let stored = model.row(1).unwrap();
+        assert!(!stored.has_v2);
+        assert_eq!(stored.bytes_received, 0);
+        assert_eq!(stored.total_bytes, 0);
+        assert_eq!(stored.eta_seconds, 0);
+        assert!(stored.error.is_empty());
+    }
+
+    #[test]
+    fn snapshot_caps_the_row_count() {
+        let mut model = Model::new();
+        let records = (0..MAX_ROWS + 10).map(|index| row(index as u32, Status::Queued, "a"));
+        model.apply_snapshot(records);
+        assert_eq!(model.rows().len(), MAX_ROWS);
+        assert_eq!(model.rows().last().unwrap().id, (MAX_ROWS - 1) as u32);
+    }
+
+    // -- Status transitions -------------------------------------------------
+
+    #[test]
+    fn v1_status_update_clears_v2_metrics() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_progress_v2(&ProgressV2 {
+            download_id: 1,
+            bytes_received: 100,
+            total_bytes: 200,
+            speed_bps: 10,
+            eta_seconds: 10,
+            progress: 0.5,
+            status: "ACTIVE".to_string(),
+            error: "boom".to_string(),
+        });
+
+        model.apply_status_update(1, Some("PAUSED"), 0.4);
+        let updated = model.row(1).unwrap();
+        assert_eq!(updated.status, Status::Paused);
+        assert_eq!(updated.progress, 0.4);
+        assert!(!updated.has_v2);
+        assert_eq!(updated.bytes_received, 0);
+        assert_eq!(updated.total_bytes, 0);
+        assert_eq!(updated.speed_bps, 0);
+        assert_eq!(updated.eta_seconds, UNKNOWN_ETA);
+        assert!(updated.error.is_empty());
+    }
+
+    #[test]
+    fn v1_status_update_with_empty_status_keeps_the_current_one() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_status_update(1, Some(""), 0.9);
+        assert_eq!(model.row(1).unwrap().status, Status::Active);
+        assert_eq!(model.row(1).unwrap().progress, 0.9);
+    }
+
+    #[test]
+    fn v2_progress_update_sets_metrics_and_status() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_progress_v2(&ProgressV2 {
+            download_id: 1,
+            bytes_received: 10,
+            total_bytes: 20,
+            speed_bps: 5,
+            eta_seconds: 2,
+            progress: 0.5,
+            status: "ACTIVE".to_string(),
+            error: "note".to_string(),
+        });
+        let updated = model.row(1).unwrap();
+        assert!(updated.has_v2);
+        assert_eq!(updated.bytes_received, 10);
+        assert_eq!(updated.total_bytes, 20);
+        assert_eq!(updated.speed_bps, 5);
+        assert_eq!(updated.eta_seconds, 2);
+        assert_eq!(updated.progress, 0.5);
+        assert_eq!(updated.error, "note");
+    }
+
+    #[test]
+    fn updates_for_unknown_ids_are_ignored() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_status_update(99, Some("DONE"), 1.0);
+        model.apply_progress_v2(&ProgressV2 {
+            download_id: 99,
+            ..ProgressV2::default()
+        });
+        model.apply_optimistic(99, Status::Done);
+        assert_eq!(model.rows().len(), 1);
+        assert_eq!(model.row(1).unwrap().status, Status::Active);
+    }
+
+    #[test]
+    fn optimistic_update_changes_only_status() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_optimistic(1, Status::Paused);
+        let updated = model.row(1).unwrap();
+        assert_eq!(updated.status, Status::Paused);
+        assert_eq!(updated.progress, 0.5);
+    }
+
+    #[test]
+    fn local_row_is_inserted_at_the_front_as_queued() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Done, "a")]);
+        model.add_local_row(2, "https://example.com/b", "/downloads/b");
+        assert_eq!(model.rows().len(), 2);
+        let first = &model.rows()[0];
+        assert_eq!(first.id, 2);
+        assert_eq!(first.status, Status::Queued);
+        assert_eq!(first.progress, 0.0);
+        assert_eq!(first.filename(), "b");
+    }
+
+    #[test]
+    fn local_row_is_dropped_when_the_model_is_full() {
+        let mut model = Model::new();
+        let records = (0..MAX_ROWS).map(|index| row(index as u32, Status::Queued, "a"));
+        model.apply_snapshot(records);
+        model.add_local_row(999, "https://example.com/new", "/downloads/new");
+        assert_eq!(model.rows().len(), MAX_ROWS);
+        assert!(model.row(999).is_none());
+    }
+
+    #[test]
+    fn remove_row_deletes_it_and_clears_selection() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![
+            row(1, Status::Active, "a"),
+            row(2, Status::Active, "b"),
+        ]);
+        model.select(Some(1));
+        model.remove_row(1);
+        assert!(model.row(1).is_none());
+        assert_eq!(model.selected_id(), None);
+        model.remove_row(1234);
+        assert_eq!(model.rows().len(), 1);
+    }
+
+    #[test]
+    fn selection_is_cleared_when_the_filter_hides_the_row() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a"), row(2, Status::Done, "b")]);
+        model.select(Some(2));
+        model.sync_selection();
+        assert_eq!(model.selected_id(), Some(2));
+
+        model.filter.set_tab(Tab::Downloading);
+        model.sync_selection();
+        assert_eq!(model.selected_id(), None);
+    }
+
+    #[test]
+    fn zero_id_is_not_selectable() {
+        let mut model = Model::new();
+        model.select(Some(0));
+        assert_eq!(model.selected_id(), None);
+    }
+
+    #[test]
+    fn oversized_queue_and_category_lists_are_rejected() {
+        let mut model = Model::new();
+        model.apply_queues(vec![Queue {
+            id: 1,
+            name: "kept".to_string(),
+            ..Queue::default()
+        }]);
+        let queues = (0..MAX_QUEUES + 5)
+            .map(|index| Queue {
+                id: index as u32,
+                name: format!("queue {index}"),
+                ..Queue::default()
+            })
+            .collect();
+        model.apply_queues(queues);
+        assert_eq!(model.queues().len(), 1);
+        assert_eq!(model.queues()[0].name, "kept");
+
+        model.apply_categories(vec![Category {
+            id: 1,
+            name: "kept".to_string(),
+            ..Category::default()
+        }]);
+        let categories = (0..MAX_CATEGORIES + 5)
+            .map(|index| Category {
+                id: index as u32,
+                name: format!("category {index}"),
+                ..Category::default()
+            })
+            .collect();
+        model.apply_categories(categories);
+        assert_eq!(model.categories().len(), 1);
+        assert_eq!(model.category(1).unwrap().name, "kept");
+    }
+
+    #[test]
+    fn clear_resets_everything() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![row(1, Status::Active, "a")]);
+        model.apply_queues(vec![Queue::default()]);
+        model.apply_categories(vec![Category::default()]);
+        model.select(Some(1));
+        model.clear();
+        assert!(model.rows().is_empty());
+        assert!(model.queues().is_empty());
+        assert!(model.categories().is_empty());
+        assert_eq!(model.selected_id(), None);
+    }
+
+    #[test]
+    fn category_counts_count_rows_per_category() {
+        let mut model = Model::new();
+        model.apply_snapshot(vec![
+            row_in_category(1, 1, "a"),
+            row_in_category(2, 1, "b"),
+            row_in_category(3, 2, "c"),
+        ]);
+        assert_eq!(model.count_in_category(1), 2);
+        assert_eq!(model.count_in_category(2), 1);
+        assert_eq!(model.count_in_category(3), 0);
+    }
+
+    #[test]
+    fn category_selection_resets_when_the_category_disappears() {
+        let mut model = Model::new();
+        model.apply_categories(vec![Category {
+            id: 4,
+            name: "Video".to_string(),
+            ..Category::default()
+        }]);
+        model.filter.set_category(Some(4));
+        model.apply_categories(Vec::new());
+        assert_eq!(model.filter.category(), None);
+    }
+
+    #[test]
+    fn set_rows_replaces_without_merging_and_caps() {
+        let mut model = Model::new();
+        let mut incoming = row(1, Status::Active, "a");
+        incoming.has_v2 = true;
+        incoming.bytes_received = 42;
+        model.set_rows(vec![incoming]);
+        assert!(model.row(1).unwrap().has_v2);
+        assert_eq!(model.row(1).unwrap().bytes_received, 42);
+
+        let records = (0..MAX_ROWS + 3).map(|index| row(index as u32, Status::Queued, "a"));
+        model.set_rows(records.collect());
+        assert_eq!(model.rows().len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn mock_app_model_has_consistent_counts() {
+        let app = AppModel::mock();
+        assert!(app.connected);
+        assert_eq!(app.total_count(), 10);
+        assert_eq!(app.downloads.categories().len(), 5);
+        assert_eq!(app.category_count(None), 10);
+        for category in 1..=5 {
+            assert_eq!(app.category_count(Some(category)), 2);
+        }
+        assert_eq!(app.tab_count(Tab::All), 10);
+        assert_eq!(app.tab_count(Tab::Downloading), 4);
+        assert_eq!(app.tab_count(Tab::Completed), 5);
+
+        let active = app.downloads.row(2).unwrap();
+        assert_eq!(active.status, Status::Active);
+        assert!(active.has_v2);
+        assert!(active.total_bytes > active.bytes_received);
+        assert_eq!(active.speed_bps, 3_400_000);
+        assert_eq!(active.eta_seconds, 9);
+        assert_eq!(app.downloads.row(5).unwrap().error, "connection reset");
+    }
+
+    #[test]
+    fn active_count_counts_only_transferring_rows() {
+        let mut app = AppModel::mock();
+        assert_eq!(app.active_count(), 1);
+        app.downloads.apply_optimistic(3, Status::Active);
+        assert_eq!(app.active_count(), 2);
+        app.downloads.apply_optimistic(2, Status::Paused);
+        assert_eq!(app.active_count(), 1);
+    }
+
+    #[test]
+    fn mock_app_model_filters_and_selects() {
+        let mut app = AppModel::mock();
+        app.downloads.filter.set_category(Some(4));
+        assert_eq!(app.visible_downloads().len(), 2);
+
+        app.downloads.filter.set_tab(Tab::Downloading);
+        assert_eq!(app.visible_downloads().len(), 2);
+
+        app.downloads.filter.set_search("documentary");
+        let visible = app.visible_downloads();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, 9);
+
+        app.downloads.select(Some(9));
+        assert_eq!(app.selected_row().unwrap().id, 9);
+
+        app.downloads.filter.set_category(Some(1));
+        app.downloads.sync_selection();
+        assert!(app.selected_row().is_none());
+    }
+
+    // -- Formatting ---------------------------------------------------------
+
+    #[test]
+    fn format_bytes_matches_the_c_helper() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1), "1 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+    }
+
+    #[test]
+    fn format_eta_matches_the_c_helper() {
+        assert_eq!(format_eta(UNKNOWN_ETA), "--:--");
+        assert_eq!(format_eta(0), "00:00");
+        assert_eq!(format_eta(59), "00:59");
+        assert_eq!(format_eta(60), "01:00");
+        assert_eq!(format_eta(3599), "59:59");
+        assert_eq!(format_eta(3600), "01:00:00");
+        assert_eq!(format_eta(3661), "01:01:01");
+        assert_eq!(format_eta(3600 * 25 + 62), "25:01:02");
+    }
+
+    #[test]
+    fn schedule_validation_matches_the_c_rules() {
+        assert!(schedule_valid("", ""));
+        assert!(schedule_valid("09:00", "17:30"));
+        assert!(!schedule_valid("09:00", ""));
+        assert!(!schedule_valid("", "17:30"));
+        assert!(!schedule_valid("9:00", "17:30"));
+        assert!(!schedule_valid("09:0", "17:30"));
+        assert!(!schedule_valid("24:00", "17:30"));
+        assert!(!schedule_valid("09:60", "17:30"));
+        assert!(!schedule_valid("09:00", "09:00"));
+        assert!(!schedule_valid("aa:bb", "17:30"));
+    }
+
+    #[test]
+    fn http_url_validation_matches_the_c_rules() {
+        assert!(is_http_url("https://example.com/file.zip"));
+        assert!(is_http_url("http://example.com"));
+        assert!(!is_http_url("ftp://example.com"));
+        assert!(!is_http_url("https://"));
+        assert!(!is_http_url("https:///path"));
+        assert!(!is_http_url("https:// example.com"));
+        assert!(!is_http_url("https://example.com/a b"));
+        assert!(!is_http_url("example.com"));
+    }
+
+    // -- Drafts -------------------------------------------------------------
+
+    #[test]
+    fn add_draft_validates_url_folder_and_speed_limit() {
+        let mut draft = AddDownloadDraft::new("/home/me/Downloads");
+        assert_eq!(draft.validate(), Err(DraftError::MissingUrl));
+
+        draft.url = "https://example.com/file".to_string();
+        assert_eq!(draft.validate(), Ok(0));
+
+        draft.url = "ftp://example.com/file".to_string();
+        assert_eq!(draft.validate(), Err(DraftError::InvalidUrl));
+        draft.url = "https://example.com/file".to_string();
+
+        draft.speed_limit_text = "5000000".to_string();
+        assert_eq!(draft.validate(), Ok(5_000_000));
+
+        draft.speed_limit_text = "1000000001".to_string();
+        assert_eq!(draft.validate(), Err(DraftError::InvalidSpeedLimit));
+
+        draft.speed_limit_text = "fast".to_string();
+        assert_eq!(draft.validate(), Err(DraftError::InvalidSpeedLimit));
+
+        draft.speed_limit_text = "0".to_string();
+        draft.folder.clear();
+        assert_eq!(draft.validate(), Err(DraftError::MissingFolder));
+    }
+
+    #[test]
+    fn add_draft_reset_restores_defaults() {
+        let mut draft = AddDownloadDraft::new("/tmp");
+        draft.url = "https://example.com".to_string();
+        draft.cookie = "c".to_string();
+        draft.referrer = "r".to_string();
+        draft.headers = "h".to_string();
+        draft.sha256 = "s".to_string();
+        draft.speed_limit_text = "42".to_string();
+        draft.queue_id = 3;
+        draft.advanced = true;
+        draft.folder_explicit = true;
+
+        draft.reset("/home/me/Downloads");
+        assert_eq!(draft, AddDownloadDraft::new("/home/me/Downloads"));
+    }
+
+    #[test]
+    fn batch_draft_parses_blank_and_comment_lines() {
+        let draft = BatchAddDraft {
+            urls_text: "  https://a.example/1  \n\n# comment\nhttps://b.example/2\r\n".to_string(),
+            folder: "/tmp".to_string(),
+            folder_explicit: false,
+        };
+        assert_eq!(
+            draft.parse_urls(),
+            vec![
+                "https://a.example/1".to_string(),
+                "https://b.example/2".to_string()
+            ]
+        );
+        assert_eq!(draft.validate(), Ok(draft.parse_urls()));
+    }
+
+    #[test]
+    fn batch_draft_rejects_empty_folder_missing_urls_and_bad_urls() {
+        let mut draft = BatchAddDraft::default();
+        assert_eq!(draft.validate(), Err(DraftError::MissingFolder));
+
+        draft.folder = "/tmp".to_string();
+        assert_eq!(draft.validate(), Err(DraftError::MissingUrl));
+
+        draft.urls_text = "# only a comment\n\n".to_string();
+        assert_eq!(draft.validate(), Err(DraftError::MissingUrl));
+
+        draft.urls_text = "https://ok.example\nnot-a-url".to_string();
+        assert_eq!(draft.validate(), Err(DraftError::InvalidUrl));
+    }
+
+    #[test]
+    fn queue_draft_validates_and_normalizes() {
+        let mut draft = QueueDraft {
+            name: "Night".to_string(),
+            priority_text: "5".to_string(),
+            max_concurrent_text: "2".to_string(),
+            schedule_start: "23:00".to_string(),
+            schedule_stop: "06:00".to_string(),
+            post_action: String::new(),
+            ..QueueDraft::default()
+        };
+        let queue = draft.validate(|_| true).unwrap();
+        assert_eq!(queue.name, "Night");
+        assert_eq!(queue.priority, 5);
+        assert_eq!(queue.max_concurrent, 2);
+        assert_eq!(queue.post_action, "none");
+
+        draft.name.clear();
+        assert_eq!(draft.validate(|_| true), Err(DraftError::MissingName));
+
+        draft.name = "Night".to_string();
+        draft.priority_text = "1001".to_string();
+        assert_eq!(draft.validate(|_| true), Err(DraftError::InvalidPriority));
+
+        draft.priority_text = "1".to_string();
+        draft.max_concurrent_text = "65".to_string();
+        assert_eq!(
+            draft.validate(|_| true),
+            Err(DraftError::InvalidMaxConcurrent)
+        );
+
+        draft.max_concurrent_text = "2".to_string();
+        draft.schedule_stop = "23:00".to_string();
+        assert_eq!(draft.validate(|_| true), Err(DraftError::InvalidSchedule));
+
+        draft.schedule_stop = "06:00".to_string();
+        draft.post_action = "shutdown".to_string();
+        assert_eq!(
+            draft.validate(|_| false),
+            Err(DraftError::PostActionDisabled)
+        );
+        assert!(draft.validate(|_| true).is_ok());
+
+        draft.post_action = "command".to_string();
+        assert_eq!(draft.validate(|_| true), Err(DraftError::MissingCommand));
+        draft.post_action_arg = "notify-send done".to_string();
+        assert!(draft.validate(|_| true).is_ok());
+    }
+
+    #[test]
+    fn queue_draft_round_trips_an_existing_queue() {
+        let queue = Queue {
+            id: 7,
+            name: "Batch".to_string(),
+            priority: 3,
+            max_concurrent: 1,
+            schedule_start: "01:00".to_string(),
+            schedule_stop: "02:00".to_string(),
+            post_action: "sleep".to_string(),
+            post_action_arg: String::new(),
+            created_at: 123,
+        };
+        let draft = QueueDraft::from_queue(&queue);
+        let validated = draft.validate(|_| true).unwrap();
+        assert_eq!(validated.id, 7);
+        assert_eq!(validated.name, "Batch");
+        assert_eq!(validated.priority, 3);
+        assert_eq!(validated.post_action, "sleep");
+    }
+
+    #[test]
+    fn category_draft_requires_a_name() {
+        let mut draft = CategoryDraft::default();
+        assert_eq!(draft.validate(), Err(DraftError::MissingName));
+        draft.name = "Videos".to_string();
+        draft.extensions = "mp4,mkv".to_string();
+        draft.default_dir = "/videos".to_string();
+        let category = draft.validate().unwrap();
+        assert_eq!(category.name, "Videos");
+        assert_eq!(category.extensions, "mp4,mkv");
+        assert_eq!(category.default_dir, "/videos");
+    }
+
+    #[test]
+    fn dialog_state_opens_and_closes_modals() {
+        let mut dialogs = DialogState::default();
+        assert_eq!(dialogs.active, None);
+
+        dialogs.open(Dialog::AddDownload);
+        assert!(dialogs.is_open(Dialog::AddDownload));
+        dialogs.close();
+        assert_eq!(dialogs.active, None);
+
+        dialogs.open_details(42);
+        assert!(dialogs.is_open(Dialog::Details));
+        assert_eq!(dialogs.details_id, Some(42));
+
+        let queue = Queue {
+            id: 2,
+            name: "Edit me".to_string(),
+            ..Queue::default()
+        };
+        dialogs.open_queue_edit(Some(&queue));
+        assert!(dialogs.is_open(Dialog::QueueEdit));
+        assert_eq!(dialogs.queue.name, "Edit me");
+        dialogs.open_queue_edit(None);
+        assert!(dialogs.is_open(Dialog::QueueAdd));
+        assert_eq!(dialogs.queue, QueueDraft::default());
+
+        let category = Category {
+            id: 4,
+            name: "Docs".to_string(),
+            ..Category::default()
+        };
+        dialogs.open_category_edit(Some(&category));
+        assert!(dialogs.is_open(Dialog::CategoryEdit));
+        assert_eq!(dialogs.category.name, "Docs");
+    }
+
+    #[test]
+    fn draft_error_messages_are_human_readable() {
+        assert_eq!(DraftError::MissingUrl.to_string(), "Enter a URL.");
+        assert!(
+            DraftError::InvalidSpeedLimit
+                .to_string()
+                .contains("1000000000")
+        );
+    }
+
+    #[test]
+    fn update_status_parses_daemon_json_and_banner_text() {
+        let value = serde_json::json!({
+            "ok": true,
+            "checked": true,
+            "available": true,
+            "managed": true,
+            "install_source": "deb",
+            "update_command": "sudo apt update && sudo apt upgrade cdm",
+            "current_version": "0.3.1-rc1",
+            "latest_version": "0.4.0",
+            "channel": "stable",
+            "mode": "notify",
+            "decision": "update",
+            "message": "a newer release is available",
+            "notes_url": "https://example.test/v0.4.0",
+            "last_check": 1_767_225_600
+        });
+        let status = UpdateStatus::from_json(&value).expect("valid status object");
+        assert!(status.banner_visible());
+        assert_eq!(
+            status.banner_text(),
+            "cdm 0.4.0 is available (you have 0.3.1-rc1)."
+        );
+        assert!(status.guidance().contains("sudo apt"));
+        assert!(!status.can_apply);
+        assert_eq!(UpdateStatus::from_json(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn epoch_formatting_is_utc_and_never_is_zero() {
+        assert_eq!(format_epoch_utc(0), "never");
+        assert_eq!(format_epoch_utc(1_767_225_600), "2026-01-01 00:00 UTC");
+    }
+}

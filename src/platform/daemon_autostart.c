@@ -2,19 +2,243 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "daemon_autostart.h"
-#include "file_io.h"
-#include "ipc_socket.h"
-#include "spawn.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
+#include "../utils/log.h"
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "ipc_socket.h"
+#include "spawn.h"
+#elif defined(__APPLE__)
+#include <errno.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "file_io.h"
+#include "ipc_socket.h"
+#include "spawn.h"
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "file_io.h"
+#include "ipc_socket.h"
+#include "paths.h"
+#include "spawn.h"
+#endif
+
+#if defined(_WIN32)
+
+/* -------------------------------------------------------------------------
+ * Windows: per-user Run key. Uninstall must remove only this value.
+ * ---------------------------------------------------------------------- */
+
+#define CDM_RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define CDM_RUN_VALUE L"cdm-daemon"
+
+static bool wide_from_utf8(const char *text, wchar_t *out, size_t out_count) {
+  if (!text || out_count == 0)
+    return false;
+  int length = MultiByteToWideChar(CP_UTF8, 0, text, -1, out,
+                                   (int)out_count);
+  return length > 0;
+}
+
+static int windows_show_status(void) {
+  HKEY key = NULL;
+  bool enabled = false;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, CDM_RUN_KEY, 0, KEY_QUERY_VALUE, &key) ==
+      ERROR_SUCCESS) {
+    wchar_t value[2048];
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    enabled = RegQueryValueExW(key, CDM_RUN_VALUE, NULL, &type, (LPBYTE)value,
+                               &size) == ERROR_SUCCESS &&
+              type == REG_SZ;
+    RegCloseKey(key);
+  }
+  printf("Autostart: %s\n", enabled ? "enabled" : "disabled");
+  printf("Entry: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\"
+         "cdm-daemon\n");
+  pid_t pid = 0;
+  int daemon_state = ipc_server_get_pid(&pid);
+  if (daemon_state == 1)
+    printf("Daemon: running (pid %ld)\n", (long)pid);
+  else
+    printf("Daemon: not running\n");
+  return daemon_state < 0 ? -1 : 0;
+}
+
+static int windows_set_enabled(bool enabled) {
+  HKEY key = NULL;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, CDM_RUN_KEY, 0, NULL, 0,
+                      KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS)
+    return -1;
+  LONG result = ERROR_SUCCESS;
+  if (!enabled) {
+    result = RegDeleteValueW(key, CDM_RUN_VALUE);
+    if (result == ERROR_FILE_NOT_FOUND)
+      result = ERROR_SUCCESS;
+  } else {
+    char executable[1024];
+    get_self_exe_path(executable, sizeof(executable));
+    wchar_t wide_exe[1024];
+    if (!executable[0] ||
+        !wide_from_utf8(executable, wide_exe,
+                        sizeof(wide_exe) / sizeof(wide_exe[0]))) {
+      RegCloseKey(key);
+      return -1;
+    }
+    wchar_t command[2048];
+    _snwprintf(command, sizeof(command) / sizeof(command[0]), L"\"%ls\" daemon",
+               wide_exe);
+    DWORD bytes = (DWORD)((wcslen(command) + 1) * sizeof(wchar_t));
+    result = RegSetValueExW(key, CDM_RUN_VALUE, 0, REG_SZ, (const BYTE *)command,
+                            bytes);
+  }
+  RegCloseKey(key);
+  if (result != ERROR_SUCCESS)
+    return -1;
+  printf("Autostart: %s (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion"
+         "\\Run\\cdm-daemon)\n",
+         enabled ? "enabled" : "disabled");
+  return 0;
+}
+
+int daemon_autostart_command(const char *action) {
+  if (strcmp(action, "status") == 0)
+    return windows_show_status() == 0 ? 0 : 1;
+  if (strcmp(action, "enable") == 0)
+    return windows_set_enabled(true) == 0 ? 0 : 1;
+  if (strcmp(action, "disable") == 0)
+    return windows_set_enabled(false) == 0 ? 0 : 1;
+  return 1;
+}
+
+#elif defined(__APPLE__)
+
+/* -------------------------------------------------------------------------
+ * macOS: per-user LaunchAgent. launchd owns process supervision.
+ * ---------------------------------------------------------------------- */
+
+#define LAUNCH_AGENT_LABEL "com.cdm.daemon"
+#define LAUNCH_AGENT_FILE "com.cdm.daemon.plist"
+
+static int launch_agent_path(char *out, size_t size) {
+  const char *home = getenv("HOME");
+  if (!home || home[0] != '/')
+    return -1;
+  int n = snprintf(out, size, "%s/Library/LaunchAgents/%s", home,
+                   LAUNCH_AGENT_FILE);
+  return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+static int write_launch_agent(const char *path, const char *content) {
+  char directory[PATH_MAX];
+  snprintf(directory, sizeof(directory), "%s", path);
+  char *slash = strrchr(directory, '/');
+  if (!slash)
+    return -1;
+  *slash = '\0';
+  if (file_ensure_directory(directory) != 0)
+    return -1;
+  char temporary[PATH_MAX];
+  int n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
+  if (n < 0 || (size_t)n >= sizeof(temporary))
+    return -1;
+  int fd = mkstemp(temporary);
+  if (fd < 0)
+    return -1;
+  bool ok = fchmod(fd, 0600) == 0;
+  FILE *file = ok ? fdopen(fd, "w") : NULL;
+  if (!file)
+    close(fd);
+  if (file) {
+    ok = fputs(content, file) != EOF && fflush(file) == 0 &&
+         fsync(fileno(file)) == 0;
+    if (fclose(file) != 0)
+      ok = false;
+  }
+  if (ok && rename(temporary, path) != 0)
+    ok = false;
+  if (!ok)
+    unlink(temporary);
+  return ok ? 0 : -1;
+}
+
+static int launch_agent_status(void) {
+  char path[PATH_MAX];
+  if (launch_agent_path(path, sizeof(path)) != 0)
+    return -1;
+  printf("Autostart: %s\n", access(path, F_OK) == 0 ? "enabled" : "disabled");
+  printf("Entry: %s\n", access(path, F_OK) == 0 ? path : "(none)");
+  pid_t pid = 0;
+  int daemon_state = ipc_server_get_pid(&pid);
+  if (daemon_state == 1)
+    printf("Daemon: running (pid %ld)\n", (long)pid);
+  else
+    printf("Daemon: not running\n");
+  return daemon_state < 0 ? -1 : 0;
+}
+
+static int launch_agent_set_enabled(bool enabled) {
+  char path[PATH_MAX];
+  if (launch_agent_path(path, sizeof(path)) != 0)
+    return -1;
+  if (!enabled) {
+    if (unlink(path) != 0 && errno != ENOENT)
+      return -1;
+    printf("Autostart: disabled (removed %s)\n", path);
+    return 0;
+  }
+  char executable[PATH_MAX];
+  get_self_exe_path(executable, sizeof(executable));
+  if (!executable[0])
+    return -1;
+  char content[PATH_MAX * 3];
+  int n = snprintf(
+      content, sizeof(content),
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+      "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+      "<plist version=\"1.0\">\n"
+      "<dict>\n"
+      "  <key>Label</key><string>%s</string>\n"
+      "  <key>ProgramArguments</key>\n"
+      "  <array><string>%s</string><string>daemon</string></array>\n"
+      "  <key>EnvironmentVariables</key>\n"
+      "  <dict><key>CDM_FOREGROUND</key><string>1</string></dict>\n"
+      "  <key>RunAtLoad</key><true/>\n"
+      "  <key>KeepAlive</key><false/>\n"
+      "</dict>\n"
+      "</plist>\n",
+      LAUNCH_AGENT_LABEL, executable);
+  if (n <= 0 || (size_t)n >= sizeof(content) ||
+      write_launch_agent(path, content) != 0)
+    return -1;
+  printf("Autostart: enabled (wrote %s)\n", path);
+  return 0;
+}
+
+int daemon_autostart_command(const char *action) {
+  if (strcmp(action, "status") == 0)
+    return launch_agent_status() == 0 ? 0 : 1;
+  if (strcmp(action, "enable") == 0)
+    return launch_agent_set_enabled(true) == 0 ? 0 : 1;
+  if (strcmp(action, "disable") == 0)
+    return launch_agent_set_enabled(false) == 0 ? 0 : 1;
+  return 1;
+}
+
+#else
 
 #define ENTRY_NAME "cdm-daemon.desktop"
 #define MAX_ENTRY_SIZE 65536
@@ -438,6 +662,7 @@ static int show_status(void) {
   int daemon_state = ipc_server_get_pid(&daemon_pid);
   if (daemon_state < 0) {
     free(content);
+    LOG_DEBUG("Autostart status: could not determine daemon PID");
     fprintf(stderr, "cdm daemon status: could not determine daemon PID\n");
     return -2;
   }
@@ -455,9 +680,179 @@ static int show_status(void) {
   return 0;
 }
 
+#define SYSTEMD_UNIT_NAME "cdm-daemon.service"
+
+/* systemd user units belong under $XDG_CONFIG_HOME/systemd/user, not under
+ * cdm's own config directory. CDM_CONFIG_HOME is treated as that base for
+ * portable/test installs. */
+static int systemd_base_dir(char *out, size_t size) {
+  char cdm_config[PATH_MAX];
+  cdm_path_dir(CDM_PATH_CONFIG, cdm_config, sizeof(cdm_config));
+  const char *configured = getenv("CDM_CONFIG_HOME");
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  if (configured && configured[0] == '/')
+    snprintf(out, size, "%s", configured);
+  else if (xdg && xdg[0] == '/')
+    snprintf(out, size, "%s", xdg);
+  else if (home && home[0] == '/')
+    snprintf(out, size, "%s/.config", home);
+  else if (cdm_config[0])
+    snprintf(out, size, "%s", cdm_config);
+  else
+    return -1;
+  return 0;
+}
+
+static int systemd_unit_path(char *out, size_t size) {
+  char base[PATH_MAX];
+  if (systemd_base_dir(base, sizeof(base)) != 0)
+    return -1;
+  char directory[PATH_MAX];
+  if (path_join(directory, sizeof(directory), base, "systemd/user") != 0)
+    return -1;
+  return path_join(out, size, directory, SYSTEMD_UNIT_NAME);
+}
+
+static int systemd_wants_path(char *out, size_t size) {
+  char base[PATH_MAX];
+  if (systemd_base_dir(base, sizeof(base)) != 0)
+    return -1;
+  char directory[PATH_MAX];
+  if (path_join(directory, sizeof(directory), base,
+                "systemd/user/default.target.wants") != 0)
+    return -1;
+  return path_join(out, size, directory, SYSTEMD_UNIT_NAME);
+}
+
+/* Explicit opt-in via CDM_AUTOSTART_BACKEND=systemd, or a unit file that a
+ * previous session already created. The packaged XDG entry stays the Linux
+ * default because it works without a user systemd manager. */
+static bool systemd_selected(void) {
+  const char *backend = getenv("CDM_AUTOSTART_BACKEND");
+  if (backend && strcmp(backend, "xdg") == 0)
+    return false;
+  if (backend && strcmp(backend, "systemd") == 0)
+    return true;
+  char unit[PATH_MAX];
+  return systemd_unit_path(unit, sizeof(unit)) == 0 &&
+         access(unit, F_OK) == 0;
+}
+
+static int systemd_set_enabled(bool enabled, AutostartChange *change) {
+  char unit[PATH_MAX];
+  char wants[PATH_MAX];
+  if (systemd_unit_path(unit, sizeof(unit)) != 0 ||
+      systemd_wants_path(wants, sizeof(wants)) != 0)
+    return -1;
+  snprintf(change->path, sizeof(change->path), "%s", enabled ? unit : wants);
+
+  if (!enabled) {
+    bool removed = false;
+    if (access(wants, F_OK) == 0) {
+      if (unlink(wants) != 0)
+        return -1;
+      removed = true;
+    }
+    if (access(unit, F_OK) == 0) {
+      if (unlink(unit) != 0)
+        return -1;
+      removed = true;
+    }
+    change->action = removed ? AUTOSTART_REMOVED : AUTOSTART_UPDATED;
+    return 0;
+  }
+
+  char exe[PATH_MAX] = {0};
+  get_self_exe_path(exe, sizeof(exe));
+  if (exe[0] != '/')
+    return -1;
+  char content[PATH_MAX * 2];
+  int length = snprintf(
+      content, sizeof(content),
+      "[Unit]\n"
+      "Description=Core Download Manager daemon\n"
+      "After=network-online.target\n"
+      "\n"
+      "[Service]\n"
+      "Type=simple\n"
+      "Environment=CDM_FOREGROUND=1\n"
+      "ExecStart=%s daemon\n"
+      "Restart=on-failure\n"
+      "\n"
+      "[Install]\n"
+      "WantedBy=default.target\n",
+      exe);
+  if (length <= 0 || (size_t)length >= sizeof(content))
+    return -1;
+  bool existed = access(unit, F_OK) == 0;
+  if (write_entry(unit, content) != 0)
+    return -1;
+
+  char wants_directory[PATH_MAX];
+  snprintf(wants_directory, sizeof(wants_directory), "%s", wants);
+  char *slash = strrchr(wants_directory, '/');
+  if (!slash)
+    return -1;
+  *slash = '\0';
+  if (file_ensure_directory(wants_directory) != 0)
+    return -1;
+  if (symlink(unit, wants) != 0) {
+    if (errno != EEXIST || unlink(wants) != 0 || symlink(unit, wants) != 0)
+      return -1;
+  }
+  change->action = existed ? AUTOSTART_UPDATED : AUTOSTART_WROTE;
+  return 0;
+}
+
+static int systemd_show_status(void) {
+  char unit[PATH_MAX];
+  char wants[PATH_MAX];
+  if (systemd_unit_path(unit, sizeof(unit)) != 0 ||
+      systemd_wants_path(wants, sizeof(wants)) != 0)
+    return -1;
+  bool enabled = access(wants, F_OK) == 0;
+  pid_t daemon_pid = 0;
+  int daemon_state = ipc_server_get_pid(&daemon_pid);
+  if (daemon_state < 0) {
+    LOG_DEBUG("Autostart systemd status: could not determine daemon PID");
+    fprintf(stderr, "cdm daemon status: could not determine daemon PID\n");
+    return -2;
+  }
+  printf("Autostart: %s\n", enabled ? "enabled" : "disabled");
+  printf("Entry: %s\n", access(unit, F_OK) == 0 ? unit : "(none)");
+  if (daemon_state == 1)
+    printf("Daemon: running (pid %ld)\n", (long)daemon_pid);
+  else
+    printf("Daemon: not running\n");
+  return 0;
+}
+
 int daemon_autostart_command(const char *action) {
   int result = -1;
   AutostartChange change = {0};
+  if (systemd_selected()) {
+    if (strcmp(action, "status") == 0)
+      return systemd_show_status() == 0 ? 0 : 1;
+    bool enable = strcmp(action, "enable") == 0;
+    if (enable || strcmp(action, "disable") == 0) {
+      result = systemd_set_enabled(enable, &change);
+      if (result == 0) {
+        const char *verb = change.action == AUTOSTART_REMOVED ? "removed"
+                           : change.action == AUTOSTART_UPDATED ? "updated"
+                                                                : "wrote";
+        printf("Autostart: %s (%s %s)\n", enable ? "enabled" : "disabled",
+               verb, change.path);
+        return 0;
+      }
+      LOG_DEBUG("Autostart systemd update failed for %s at %s", action,
+                change.path[0] ? change.path : "(unknown)");
+      fprintf(stderr, "cdm daemon %s: could not update systemd unit at %s\n",
+              action, change.path[0] ? change.path : "(unknown)");
+      return 1;
+    }
+    return 1;
+  }
   if (strcmp(action, "enable") == 0)
     result = set_enabled(true, &change);
   else if (strcmp(action, "disable") == 0)
@@ -475,11 +870,16 @@ int daemon_autostart_command(const char *action) {
       printf("Autostart: %s (%s %s)\n", state, verb, change.path);
     }
   } else if (result == -1) {
-    if (change.path[0])
+    if (change.path[0]) {
+      LOG_DEBUG("Autostart update failed for %s at %s", action, change.path);
       fprintf(stderr, "cdm daemon %s: could not update autostart at %s\n",
               action, change.path);
-    else
+    } else {
+      LOG_DEBUG("Autostart inspect failed for %s", action);
       fprintf(stderr, "cdm daemon %s: could not inspect autostart\n", action);
+    }
   }
   return result == 0 ? 0 : 1;
 }
+
+#endif /* !_WIN32 && !__APPLE__ */

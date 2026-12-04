@@ -1,10 +1,10 @@
 # Core Download Manager (cdm)
 
-cdm is a cross-platform download manager written in pure C11, with a CLI, a background daemon, an SDL2/Nuklear GUI, and optional browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.3.1-rc1` release is Linux-only (DEB and RPM assets plus an in-repo Arch PKGBUILD), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
+cdm is a Linux download manager with a C11 core (download engine, SQLite persistence, daemon, CLI, and browser native host) and a Rust/GPUI desktop client. It offers optional Chromium and Firefox browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.4.0-rc1` release is Linux-only (DEB, RPM, Arch, AppImage, and portable tarball assets plus an update feed that is Ed25519-signed when signing is configured), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
 
 ## Status
 
-The current release is [`v0.3.1-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.3.1-rc1) on GitHub Releases. The GitHub release provides Linux DEB and RPM assets, alongside an Arch PKGBUILD maintained in the repository. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
+The current release is [`v0.4.0-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.0-rc1) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for what changed in each version. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
 
 The cross-platform goal is architectural rather than shipped: the download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The ordered blocker map and acceptance gates for the remaining ports live in the [platform port plan](docs/platform-port.md). The browser extensions are installed manually as unpacked or temporary extensions.
 
@@ -12,35 +12,97 @@ The cross-platform goal is architectural rather than shipped: the download engin
 
 - **Reliable downloads:** HTTP(S), segmented transfer, resume with ETag/Last-Modified checks, retries, SHA-256 verification, speed limits, and HTTP/SOCKS5 proxies.
 - **Organization:** SQLite history, named queues with schedules and optional completion actions, and categories that route files into folders.
-- **Desktop GUI:** Add single or multiple URLs, manage downloads and queues, see speed and ETA, search history, choose Light/Dark/System theme, and switch between English and Spanish.
+- **Desktop GUI:** A Rust/GPUI client (`cdm-gui`) for adding single or multiple URLs, managing downloads and queues, viewing speed and ETA, searching history, and choosing Light/Dark/System theme. `cdm gui` launches the matching `cdm-gui` (same IPC protocol) from `$CDM_GUI_BINARY`, the directory containing `cdm`, or `PATH`.
 - **CLI:** Add, pause, resume, cancel, list, and export/import settings and history as JSON.
 - **Browser handoff:** Optional Chrome/Chromium and Firefox extensions offer supported downloads for confirmation; filters, context menus, and optional site-specific browser-session sharing are available.
 - **Video:** Download videos from the in-page control, including available YouTube resolutions and supported streaming video. See [video downloads](#video-downloads).
 - **Desktop extras:** On-demand or login-started daemon, notifications, optional tray and clipboard review, and an optional external antivirus scanner.
 
+## Install a release
+
+### Portable tarball or AppImage
+
+`install.sh` installs the published tarball into a versioned tree and verifies
+its SHA-256 against the release's `SHA256SUMS.txt` before extracting anything:
+
+```sh
+curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.4.0-rc1/install.sh
+chmod +x install.sh
+./install.sh --prefix "$HOME/.local"
+~/.local/bin/cdm gui
+```
+
+The default prefix is `/usr/local`. The version is pinned to the release that
+published the script, and `--version`, `--prefix`, and `--root` override it. The
+resulting `<root>/versions/<version>` + `current` layout supports
+`cdm update apply` and `cdm update rollback`.
+
+Download the AppImage directly if you prefer a single file:
+
+```sh
+curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.4.0-rc1/cdm-0.4.0-rc1-linux-x86_64.AppImage
+chmod +x cdm-0.4.0-rc1-linux-x86_64.AppImage
+./cdm-0.4.0-rc1-linux-x86_64.AppImage
+```
+
+AppImage installs are replaced in place by `cdm update apply` with a
+`.previous` copy retained for rollback.
+
+### Arch Linux
+
+Install the published package directly:
+
+```sh
+sudo pacman -U https://github.com/opu-hossain/cdm/releases/download/v0.4.0-rc1/cdm-0.4.0-rc1-linux-x86_64.pkg.tar.zst
+```
+
+The binary AUR package (`cdm-bin`) and the in-repo `packaging/arch/PKGBUILD`
+track the same release.
+
+### Flatpak
+
+The Flatpak manifest lives in `packaging/flatpak/`. Build and install it with
+`flatpak-builder` from the repository; see
+[`packaging/flatpak/README.md`](packaging/flatpak/README.md).
+
+## Build presets
+
+`CMakePresets.json` selects the common configurations, including the Rust/GPUI client:
+
+```sh
+cmake --preset dev      # Debug, tests, and cdm-gui in ./build
+cmake --build --preset dev
+ctest --preset dev      # when the Python/Criterion tools are installed
+
+cmake --preset core     # daemon/CLI only, no Rust toolchain
+cmake --preset package  # Release, /usr prefix, cdm-gui, reproducible flags
+```
+
+`dev` is the recommended local loop. `core` is for headless or minimal builds. `package` matches what distro packaging does; add `cpack --config build-package/CPackConfig.cmake -G DEB` (or RPM) afterwards.
+
 ## Install a locally built package
 
-Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.3.1-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.3.1-rc1-linux-amd64.deb` and `cdm-0.3.1-rc1-linux-x86_64.rpm`.
+Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.4.0-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.4.0-rc1-linux-amd64.deb`, `cdm-0.4.0-rc1-linux-x86_64.rpm`, and `cdm-0.4.0-rc1-linux-x86_64.pkg.tar.zst`.
 
 ### Debian or Ubuntu
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G DEB
-sudo apt install ./cdm-0.3.1-rc1-Linux.deb
+sudo apt install ./cdm-0.4.0-rc1-Linux.deb
 ```
 
 ### Fedora or RHEL
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G RPM
-sudo dnf install ./cdm-0.3.1-rc1-Linux.rpm
+sudo dnf install ./cdm-0.4.0-rc1-Linux.rpm
 ```
 
 ### Arch Linux
 
-The release helper builds an Arch package from this checkout and leaves it in `packaging/arch/`.
+The release helper builds an Arch package from this checkout and leaves it in `packaging/arch/`. The PKGBUILD builds the C core and `cdm-gui`.
 
 ```sh
 ./scripts/cdm-release arch
@@ -57,7 +119,7 @@ writes `/etc/xdg/autostart/cdm-daemon.desktop`, so it needs administrator access
 ```sh
 git clone https://github.com/opu-hossain/cdm.git
 cd cdm
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build -j
 sudo cmake --install build
 /usr/local/bin/cdm daemon status
@@ -77,10 +139,15 @@ To build and run the test suite before installing, follow
 cdm gui
 cdm cli add https://example.invalid/file.zip ~/Downloads
 cdm cli list --limit 20
+cdm config get downloads.max_concurrent
+cdm config set downloads.max_concurrent 6
+cdm config check
+cdm config export cdm-settings.json
 cdm daemon status
+cdm log tail -n 50
 ```
 
-Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. Configuration and the download database live in `~/.local/share/cdm/`.
+Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm log path` lists each process log destination and `cdm log tail` reads the daemon log without requiring a running daemon; `cdm doctor` prints version, platform, paths, daemon status, config health, and recent log lines for support; `CDM_LOG_LEVEL=debug cdm daemon` enables one-off verbose logging and `CDM_LOG_NATIVE=1` also sends records to the platform log (`syslog`/`os_log`/`OutputDebugString`). `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration lives in `~/.config/cdm/config.toml` (or the platform equivalent), the database in `~/.local/share/cdm/`, and logs in `~/.local/state/cdm/`. A `cdm.portable` marker next to the executable keeps all of them under a sibling `cdm-portable/` tree; `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`, `CDM_STATE_HOME`, and `CDM_RUNTIME_DIR` override individual locations. See [`docs/config.md`](docs/config.md) for every key, default, and range.
 
 ## Browser integration
 
@@ -90,7 +157,7 @@ The optional extensions hand supported GET downloads to cdm. Per-origin consent 
 
 The extension's **ON** badge enables browser-session sharing for one site; it does not start video detection. In extension **Options**, enable **Media detection**, save, and grant the requested permission. Play a video and use **Download with cdm** at the top right of its frame. YouTube qualities are discovered during playback and the picker updates automatically; changing playback quality or reloading should not be necessary. Other supported streams appear as **Video · Automatic quality**, while direct files show **Original quality**. Size is shown when known. **Finishing file…** means the transfer has ended and cdm is preparing or checking the output. Options also lists retained candidates. Detection alone does not start a download. See [media downloads](docs/media.md) for format limits.
 
-Browser-captured session values stay in memory. Cookies, proxy credentials, and request options entered directly into cdm use plaintext local storage; ordinary JSON exports omit secrets.
+Browser-captured session values stay in memory. The proxy password uses the OS keyring when one is available (`password = "@keyring"` in `config.toml`), then `CDM_PROXY_PASSWORD`, and only falls back to a plaintext `0600` file on headless systems without a keyring. Cookies and per-download credentials remain plaintext local storage; ordinary JSON exports omit secrets.
 
 ## Daemon lifecycle
 

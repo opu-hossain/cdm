@@ -1,9 +1,14 @@
 # Windows and macOS port plan
 
-Status: design only, 2026-09-28. Linux is the supported runtime. This document
-resolves the blocker list in `PROJECT_CONTEXT.md` §6 against the current source;
-it does not claim a Windows or macOS build has passed. Preserve the existing
-download, database, IPC message, and browser JSON formats during a port.
+Status: design only for the runtime port; update groundwork added 2026-12-04.
+Linux is the supported runtime. This document resolves the blocker list in
+`PROJECT_CONTEXT.md` §6 against the current source; it does not claim a Windows
+or macOS build has passed. Preserve the existing download, database, IPC
+message, and browser JSON formats during a port. Phase 6 of
+[`docs/version.md`](version.md) added the platform-neutral update manifest
+selection, install-source vocabulary, `update_windows.c`/`update_macos.c`
+primitives, and `packaging/windows`/`packaging/macos` definitions, but the C
+update core is still POSIX and the native gates below remain UNKNOWN.
 
 ## 1. Port boundaries and order
 
@@ -40,7 +45,7 @@ Implement in this dependency order:
 
 | Linux/POSIX assumption and evidence | Windows decision | macOS decision | Acceptance gate |
 |---|---|---|---|
-| `CMakeLists.txt:59-72` requires pkg-config `libnotify`, SDL2, epoxy; `CMakeLists.txt:270-290` links OpenGL and Linux GIO. | Split GUI and notification dependencies by OS; use SDL2/OpenGL, replace Linux epoxy/portal integration as needed. | Use SDL2/OpenGL and a macOS GL loader/backend; replace Linux portal integration. | Configure and link CLI, daemon, GUI, host without Linux-only pkg-config modules. |
+| `CMakeLists.txt:59-72` requires pkg-config `libnotify`, SDL2, epoxy; `CMakeLists.txt:270-290` links OpenGL and Linux GIO. `cdm-gui` is a separate Rust/GPUI client with X11/Wayland dependencies. | Split daemon/CLI, browser-popup, and Rust GUI dependencies by OS; keep SDL2/OpenGL for the popup and replace Linux epoxy/portal integration as needed. | Use the native window backend for the Rust GUI and a macOS GL loader; replace Linux portal integration. | Configure and link CLI, daemon, browser popup, GUI, and host without Linux-only pkg-config modules. |
 | `src/platform/ipc_socket.c:19-33`, `:67-163`, `:1455-1640` use Unix sockets, `flock`, UID, and `XDG_RUNTIME_DIR`. | Same-user named pipe with explicit user SID ACL, independent singleton mutex, bounded nonblocking reads/writes. | Unix-domain socket under a private per-user directory plus `flock` or a launchd-owned socket. | Two users cannot control each other's daemon; stale endpoint recovery and slow clients work. |
 | `src/daemon/daemon.c:97-147`, `:190`, `:250-253` use HOME/XDG, double fork, `isatty`, POSIX signals. | Foreground worker process launched detached through `CreateProcess`; process handle or named mutex for singleton; console-control/shutdown handler. | Foreground process supervised by per-user launchd agent, avoiding double fork under launchd; signal handling retained. | GUI/CLI auto-start, second-daemon rejection, graceful shutdown and database close. |
 | `src/platform/file_io.c:11-133`, `src/engine/finalize.c:110-151`, `src/platform/diskspace.c:3-34` use `open`, `pwrite`, `link`, `statvfs`, POSIX modes. | Use wide path APIs, exclusive creation, positioned `WriteFile`, volume free-space query, and atomic no-replace quarantine publication. | Existing POSIX calls mostly apply; validate APFS permissions, file naming and durability. | Paths with spaces/non-ASCII, collision safety, resume writes and quarantine all pass. |
@@ -50,7 +55,7 @@ Implement in this dependency order:
 | `src/platform/tray.c:7-11`, `:190-280` use StatusNotifier/GLib D-Bus; `src/daemon/daemon.c:35-84` owns action requests. | OS tray adapter behind `src/platform/tray.h`; callbacks post atomic requests to daemon owner. | macOS menu-bar adapter behind same header; daemon/GUI process ownership must be settled. | Pause/resume/quit work without cross-thread queue mutations. |
 | `src/utils/notify.c:7-59` uses libnotify or a silent stub. | Add native toast adapter with app identity and permission/activation handling. | Add native user-notification adapter with authorization handling. | Complete/error notifications work and degrade quietly when denied. |
 | `src/native_host/browser_install.c:14-93`, `:174`; `src/native_host/main_host.c:19-20`, `:46-90` assume Linux manifest dirs, `/` and `select`. | Resolve per-browser Windows manifest registration and absolute `.exe` paths; set stdin/stdout binary mode; replace `select` polling. | Resolve per-browser macOS manifest dirs and app-bundle executable path; `select` may remain. | Chromium-family/Firefox host handshake and popup handoff pass with real browsers. |
-| `src/utils/config.c:95-118`, `src/utils/i18n.c:330-341`, `src/gui/theme.c:73-104` use Linux config/data/catalog paths and XDG portal. | `%APPDATA%`/local app data policy, bundle-relative locale, OS theme query. | `~/Library/Application Support` policy, bundle-relative locale, OS theme query. | Config and Spanish locale survive restart; theme auto follows desktop preference. |
+| `src/utils/config.c:95-118`, `src/gui/theme.c:73-104` use Linux config/data paths and XDG portal. | `%APPDATA%`/local app data policy, OS theme query. | `~/Library/Application Support` policy, OS theme query. | Config survives restart; theme auto follows desktop preference. |
 
 The Windows named-pipe design must supply its own security descriptor: the
 documented default pipe ACL can grant read access beyond the owner
@@ -69,6 +74,9 @@ casting Windows `HANDLE` to POSIX `int`; provide a transport handle type or
 platform-specific transport module and keep message framing tests shared.
 Preserve HELLO/version negotiation, limits, malformed-frame rejection, event
 subscription, and browser offer expiry. `docs/ipc.md` is the wire reference.
+The Rust client already keeps this seam in `cdm-gui/src/ipc/transport.rs`
+(Unix `AF_UNIX` today, `Unsupported` elsewhere); see
+[`docs/ui/cross-platform.md`](ui/cross-platform.md) for the GUI module map.
 
 Windows: choose one same-user pipe name (containing the logged-on user SID or
 equivalent opaque identifier) and reject remote pipe clients; use an explicit
@@ -131,7 +139,12 @@ SDL2 and Criterion where available (`CMakeLists.txt:60-119`, `:325-341`).
 `:206-212`); a new OS tray backend should be an independent feature option.
 Do not call DEB/RPM/Arch scripts on other OSes. Decide Windows installer and
 macOS app bundle/signing/notarization as separate release work; these are
-`UNKNOWN` until tested with native build agents.
+`UNKNOWN` until tested with native build agents. Phase 6 defined a per-user WiX
+MSI plus winget manifests under `packaging/windows`, and app-bundle/pkg/signing/
+notarization scripts under `packaging/macos`; both are unbuilt until a native
+runner exists. The update checker selects assets by OS, architecture, and a
+per-platform format preference, so the same manifest feeds the portable tarball,
+AppImage, zip, MSI, and DMG channels.
 
 ## 6. Verification matrix and unresolved decisions
 
@@ -141,8 +154,11 @@ macOS app bundle/signing/notarization as separate release work; these are
 | Unit tests: thread, file, config, DB, IPC codec, curl, engine | Run all; use 127.0.0.1 fixtures | Run all; use 127.0.0.1 fixtures |
 | Integration: daemon singleton, CLI, GUI, native host | Test under a standard user with non-ASCII/space paths | Test under a standard user with a signed bundle path |
 | Media: HLS/DASH/site resume, ffmpeg, scanner quarantine | Test cancellation and process-tree cleanup | Test cancellation and launchd process ownership |
-| Desktop: autostart, tray, notification, locale/theme | Interactive session required | Interactive session required |
+| Desktop: autostart, tray, notification, theme | Interactive session required | Interactive session required |
 | Browser registration | Installed Chromium-family and Firefox; confirm absolute host path | Installed Chromium-family and Firefox; confirm bundle host path |
+| Update check | Same manifest/policy core; confirm the x64/arm64 asset and `unknown` install-source fallback | Confirm the universal/arm64 asset and `app-bundle` detection |
+| Update apply/rollback | Versioned directory + directory link; helper waits for daemon exit, swaps, relaunches; expect refusal for `msi`/`winget` | `.app` bundle swap retains the previous bundle; rollback relaunches; expect refusal for `pkg`/`brew` |
+| Signing | Authenticode on the MSI and every executable; verify with `signtool verify /pa` | Developer ID signature, hardened runtime, notarization, and stapled DMG/pkg |
 | Packaging | Installer install/upgrade/uninstall and no orphan startup/manifest | Bundle/pkg install/upgrade/uninstall, signing and notarization |
 
 Open design choices: Windows installer format (conventional vs MSIX), GUI and

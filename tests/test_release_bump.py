@@ -1,5 +1,6 @@
 """Release bumps must keep shipped version references together."""
 
+import hashlib
 import json
 import pathlib
 import re
@@ -12,15 +13,31 @@ import tempfile
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
 FILES = (
     ".release.toml",
+    "CMakeLists.txt",
+    "CHANGELOG.md",
+    "scripts/version.py",
+    "scripts/changelog.py",
     "scripts/cdm-release",
+    "scripts/generate_release_artifacts.sh",
+    "scripts/gen-update-manifest.py",
     "scripts/sync-release-version.py",
     "packaging/arch/PKGBUILD",
+    "packaging/aur/cdm-bin/PKGBUILD",
+    "packaging/aur/cdm-bin/.SRCINFO",
+    "packaging/fedora/cdm.spec",
+    "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+    "packaging/update-manifest.schema.json",
+    "install.sh",
     "browser/chromium/manifest.json",
     "browser/firefox/manifest.json",
+    "cdm-gui/Cargo.toml",
+    "cdm-gui/Cargo.lock",
+    "cdm-gui/build.rs",
     "README.md",
     "CONTRIBUTING.md",
     "docs/RELEASE_NOTES.md",
     "docs/RELEASE_CHECKLIST.md",
+    ".github/workflows/release.yml",
 )
 
 
@@ -34,6 +51,21 @@ def fixture(root):
         shutil.copy2(source, target)
 
 
+def version(root, key):
+    result = subprocess.run(
+        [sys.executable, "-B", "scripts/version.py", "get", key],
+        cwd=root, text=True, capture_output=True, check=True,
+    )
+    return result.stdout.strip()
+
+
+def check(root):
+    return subprocess.run(
+        [sys.executable, "-B", "scripts/version.py", "check"],
+        cwd=root, text=True, capture_output=True, check=False,
+    )
+
+
 def bump(root, *args, success=True):
     result = subprocess.run(
         ["bash", "scripts/cdm-release", "bump", *args],
@@ -42,30 +74,52 @@ def bump(root, *args, success=True):
     assert (result.returncode == 0) == success, result.stdout + result.stderr
 
 
-def check_versions(root, tag, package, base):
+def changelog_section(text, version):
+    match = re.search(
+        r"(?ms)^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|^\[Unreleased\]:|\Z)",
+        text,
+    )
+    assert match, f"CHANGELOG.md: missing section [{version}]"
+    return match.group(1).strip()
+
+
+def check_versions(root, product, package, arch, extension):
     read = lambda name: (root / name).read_text(encoding="utf-8")
-    expected_pkgver = tag.replace("-rc", "rc")
-    assert re.search(rf"^pkgver={re.escape(expected_pkgver)}$", read("packaging/arch/PKGBUILD"), re.M)
+    assert f"pkgver={arch}" in read("packaging/arch/PKGBUILD")
     assert "pkgrel=1" in read("packaging/arch/PKGBUILD")
     assert "_upstream_version=\"${pkgver/rc/-rc}\"" in read("packaging/arch/PKGBUILD")
+    assert f"pkgver={arch}" in read("packaging/aur/cdm-bin/PKGBUILD")
+    assert f"pkgver = {arch}" in read("packaging/aur/cdm-bin/.SRCINFO")
+    assert f"v{product}" in read("packaging/aur/cdm-bin/.SRCINFO")
+    assert f"CDM_VERSION_DEFAULT=\"{product}\"" in read("install.sh")
+    assert f"tag: v{product}" in read(
+        "packaging/flatpak/io.github.opu_hossain.cdm.yml"
+    )
+    spec = read("packaging/fedora/cdm.spec")
+    assert f"Version:        {product.split('-rc')[0]}" in spec
+    assert f"v{product}.tar.gz" in spec
+    assert f'version = "{product}"' in read("cdm-gui/Cargo.toml")
+    lock = read("cdm-gui/Cargo.lock")
+    assert f'name = "cdm-gui"\nversion = "{product}"' in lock
     for browser in ("chromium", "firefox"):
         manifest = json.loads(read(f"browser/{browser}/manifest.json"))
-        assert manifest["version"] == base
-    for name in ("README.md", "CONTRIBUTING.md", "docs/RELEASE_NOTES.md",
-                 "docs/RELEASE_CHECKLIST.md"):
-        assert tag in read(name), name
-    assert package in read("docs/RELEASE_NOTES.md")
+        assert manifest["version"] == extension
+    for name in ("README.md", "CONTRIBUTING.md", "docs/RELEASE_CHECKLIST.md"):
+        assert product in read(name), name
+    changelog = read("CHANGELOG.md")
+    assert changelog_section(changelog, product)
     assert package in read("docs/RELEASE_CHECKLIST.md")
-    assert f"v{tag}" in read("docs/RELEASE_CHECKLIST.md")
+    assert f"v{product}" in read("docs/RELEASE_CHECKLIST.md")
+
+    result = check(root)
+    assert result.returncode == 0, result.stderr
 
 
-def starting_version():
-    """Read the base version so this test survives future bumps."""
-    text = (SOURCE / ".release.toml").read_text(encoding="utf-8")
-    match = re.search(r'^version\s*=\s*["\']?([0-9]+\.[0-9]+\.[0-9]+)',
-                      text, re.MULTILINE)
-    assert match, ".release.toml: missing base version"
-    return match.group(1)
+def starting_release(root):
+    return {
+        key: version(root, key)
+        for key in ("base", "product", "package", "arch", "extension")
+    }
 
 
 def next_version(base, kind):
@@ -79,37 +133,193 @@ def next_version(base, kind):
     raise ValueError(kind)
 
 
+def expect_failure(root, name, old, new):
+    path = root / name
+    original = path.read_text(encoding="utf-8")
+    assert old in original, f"{name}: fixture does not contain {old!r}"
+    path.write_text(original.replace(old, new), encoding="utf-8")
+    try:
+        result = check(root)
+        assert result.returncode != 0, f"{name}: a {old!r} mismatch passed"
+    finally:
+        path.write_text(original, encoding="utf-8")
+
+
+def check_mismatches(root, current):
+    assert check(root).returncode == 0
+    expect_failure(root, ".release.toml",
+                   f'version = "{current["base"]}"', 'version = "9.9.9"')
+    expect_failure(root, "packaging/arch/PKGBUILD",
+                   f"pkgver={current['arch']}", "pkgver=9.9.9")
+    expect_failure(root, "packaging/aur/cdm-bin/PKGBUILD",
+                   f"pkgver={current['arch']}", "pkgver=9.9.9")
+    expect_failure(root, "packaging/aur/cdm-bin/.SRCINFO",
+                   f"pkgver = {current['arch']}", "pkgver = 9.9.9")
+    expect_failure(root, "install.sh",
+                   f'CDM_VERSION_DEFAULT="{current["product"]}"',
+                   'CDM_VERSION_DEFAULT="9.9.9-rc1"')
+    expect_failure(root, "packaging/fedora/cdm.spec",
+                   f"v{current['product']}.tar.gz", "v9.9.9-rc1.tar.gz")
+    expect_failure(root, "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+                   f"tag: v{current['product']}", "tag: v9.9.9-rc1")
+    expect_failure(root, "cdm-gui/Cargo.toml",
+                   f'version = "{current["product"]}"', 'version = "9.9.9"')
+    expect_failure(root, "cdm-gui/Cargo.lock",
+                   f'name = "cdm-gui"\nversion = "{current["product"]}"',
+                   'name = "cdm-gui"\nversion = "9.9.9"')
+    for browser in ("chromium", "firefox"):
+        expect_failure(root, f"browser/{browser}/manifest.json",
+                       f'"version": "{current["extension"]}"',
+                       '"version": "9.9.9.9"')
+    for name in ("README.md", "CONTRIBUTING.md", "docs/RELEASE_CHECKLIST.md"):
+        expect_failure(root, name, current["product"], "9.9.9-rc1")
+    expect_failure(root, "CHANGELOG.md",
+                   f"## [{current['product']}]", "## [9.9.9-rc1]")
+    expect_failure(root, "CMakeLists.txt", "emit-c", "emit-nope")
+
+
+def run_manifest(root, *args):
+    return subprocess.run(
+        [sys.executable, "-B", "scripts/gen-update-manifest.py", *args],
+        cwd=root, text=True, capture_output=True, check=False,
+    )
+
+
+def check_manifests(root, current):
+    version = current["product"]
+    assets = root / "dist"
+    assets.mkdir()
+    deb = assets / f"cdm-{version}-linux-amd64.deb"
+    rpm = assets / f"cdm-{version}-linux-x86_64.rpm"
+    pacman = assets / f"cdm-{version}-linux-x86_64.pkg.tar.zst"
+    tarball = assets / f"cdm-{version}-linux-x86_64.tar.gz"
+    appimage = assets / f"cdm-{version}-linux-x86_64.AppImage"
+    for path in (deb, rpm, pacman, tarball, appimage):
+        path.write_bytes(b"fake " + path.suffix.encode() + b" payload")
+    (assets / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (assets / "SHA256SUMS.txt").write_text("ignored\n", encoding="utf-8")
+    tag = f"v{version}"
+    out = root / "manifests"
+
+    result = run_manifest(
+        root,
+        "--assets", "dist",
+        "--out-dir", "manifests",
+        "--channel", "rc",
+        "--version", version,
+        "--tag", tag,
+        "--notes-url", f"https://example.invalid/cdm/releases/tag/{tag}",
+        "--min-supported", version,
+        "--rollout", "100",
+        "--released-at", "2026-12-03T12:00:00Z",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    combined_path = out / "update-rc.json"
+    combined = json.loads(combined_path.read_text(encoding="utf-8"))
+    assert combined["schema"] == 1
+    assert combined["channel"] == "rc"
+    assert combined["version"] == version
+    assert combined["tag"] == tag
+    assert combined["min_supported"] == version
+    assert combined["rollout"] == 100
+    assert len(combined["assets"]) == 5
+    by_format = {asset["format"]: asset for asset in combined["assets"]}
+    assert set(by_format) == {"deb", "rpm", "pacman", "tarball", "appimage"}
+    assert all(asset["os"] == "linux" for asset in combined["assets"])
+    assert all(asset["arch"] == "x86_64" for asset in combined["assets"])
+    for asset, name in (
+        (by_format["deb"], deb.name),
+        (by_format["rpm"], rpm.name),
+        (by_format["pacman"], pacman.name),
+        (by_format["tarball"], tarball.name),
+        (by_format["appimage"], appimage.name),
+    ):
+        payload = (assets / name).read_bytes()
+        assert asset["size"] == len(payload)
+        assert asset["sha256"] == hashlib.sha256(payload).hexdigest()
+        assert asset["url"].endswith(name)
+    assert (out / "update-rc-linux-x86_64.json").is_file()
+
+    result = run_manifest(root, "--check", str(combined_path))
+    assert result.returncode == 0, result.stderr
+
+    broken = json.loads(combined_path.read_text(encoding="utf-8"))
+    broken["channel"] = "beta"
+    broken_path = out / "broken.json"
+    broken_path.write_text(json.dumps(broken), encoding="utf-8")
+    result = run_manifest(root, "--check", str(broken_path))
+    assert result.returncode != 0
+    assert "channel" in result.stderr
+
+
 def main():
-    base = starting_version()
-    patch_base = next_version(base, "patch")
-    minor_base = next_version(base, "minor")
-    major_base = next_version(base, "major")
     with tempfile.TemporaryDirectory(prefix="cdm-release-bump-") as temp:
         root = pathlib.Path(temp)
         fixture(root)
+        current = starting_release(root)
+        base = current["base"]
+        patch_base = next_version(base, "patch")
+        minor_base = next_version(base, "minor")
+        major_base = next_version(base, "major")
+
+        check_mismatches(root, current)
+        check_manifests(root, current)
+
+        changelog_path = root / "CHANGELOG.md"
+        pending_entry = "### Added\n\n- Snapshot this unreleased entry."
+        changelog_path.write_text(
+            changelog_path.read_text(encoding="utf-8").replace(
+                "## [Unreleased]\n\n",
+                f"## [Unreleased]\n\n{pending_entry}\n\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        before_changelog = changelog_path.read_text(encoding="utf-8")
+        before_release = changelog_section(before_changelog, current["product"])
+        before_notes = (root / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8")
+
         bump(root, "rc", "2")
-        check_versions(root, f"{base}-rc2", f"{base}~rc2", base)
+        check_versions(root, f"{base}-rc2", f"{base}~rc2", f"{base}rc2",
+                       f"{base}.2")
+        after_changelog = changelog_path.read_text(encoding="utf-8")
+        assert changelog_section(after_changelog, current["product"]) == before_release
+        assert after_changelog.count(f"## [{base}-rc2]") == 1
+        assert "Snapshot this unreleased entry." in changelog_section(
+            after_changelog, f"{base}-rc2"
+        )
+        assert "Snapshot this unreleased entry." not in changelog_section(
+            after_changelog, "Unreleased"
+        )
+        assert (root / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8") == before_notes
         assert "- [x]" not in (root / "docs/RELEASE_CHECKLIST.md").read_text()
         bump(root, "rc")
-        check_versions(root, f"{base}-rc3", f"{base}~rc3", base)
+        check_versions(root, f"{base}-rc3", f"{base}~rc3", f"{base}rc3",
+                       f"{base}.3")
         bump(root, "stable")
-        check_versions(root, base, base, base)
+        check_versions(root, base, base, base, f"{base}.0")
         bump(root, "rcreset")
-        check_versions(root, f"{base}-rc1", f"{base}~rc1", base)
+        check_versions(root, f"{base}-rc1", f"{base}~rc1", f"{base}rc1",
+                       f"{base}.1")
         bump(root, "stable")
         bump(root, "patch")
-        check_versions(root, f"{patch_base}-rc1", f"{patch_base}~rc1", patch_base)
+        check_versions(root, f"{patch_base}-rc1", f"{patch_base}~rc1",
+                       f"{patch_base}rc1", f"{patch_base}.1")
         bump(root, "minor")
-        check_versions(root, f"{minor_base}-rc1", f"{minor_base}~rc1", minor_base)
+        check_versions(root, f"{minor_base}-rc1", f"{minor_base}~rc1",
+                       f"{minor_base}rc1", f"{minor_base}.1")
         bump(root, "major")
-        check_versions(root, f"{major_base}-rc1", f"{major_base}~rc1", major_base)
+        check_versions(root, f"{major_base}-rc1", f"{major_base}~rc1",
+                       f"{major_base}rc1", f"{major_base}.1")
         bump(root, "rc", "3")
         bump(root, "rcreset")
-        check_versions(root, f"{major_base}-rc1", f"{major_base}~rc1", major_base)
+        check_versions(root, f"{major_base}-rc1", f"{major_base}~rc1",
+                       f"{major_base}rc1", f"{major_base}.1")
         before = (root / ".release.toml").read_bytes()
         bump(root, "rc", "0", success=False)
         assert (root / ".release.toml").read_bytes() == before
-        (root / "docs/RELEASE_NOTES.md").unlink()
+        (root / "CHANGELOG.md").unlink()
         bump(root, "patch", success=False)
         assert (root / ".release.toml").read_bytes() == before
 

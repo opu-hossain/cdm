@@ -1,0 +1,75 @@
+# AGENTS.md
+
+`cdm` is a Linux-only C11 download manager (macOS/Windows are roadmap, not implemented). One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, `browser-popup`, and `browser install` from `src/main.c`; `gui`/`ui` exec the separate Rust/GPUI client `cdm-gui`. `cdm_native_host` is a separate browser-messaging binary. The C desktop GUI has been removed; `src/gui/` now contains only the browser confirmation popup and its SDL backend.
+
+## Build and verify
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
+```
+
+- `BUILD_TESTING=ON` requires Criterion. A fresh configure builds tests by default; an existing `build/` may have it cached `OFF`, so reconfigure or use a new directory.
+- Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. ffmpeg and yt-dlp are optional runtime tools, never bundled.
+- `scripts/version.py` is the only reader of `.release.toml`; it generates `cdm_version.h` and emits the C/Rust/JSON/package encodings. Use `python3 scripts/version.py check` to verify checked-in version references.
+- The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB, RPM, and Arch packages enable it and install `cdm-gui`. Without it, `cdm gui` reports that `cdm-gui` is missing. There is no C GUI fallback. `cmake --preset dev` enables the GUI, tests, and debug symbols; `cmake --preset core` builds without Rust.
+- Single test: `ctest --test-dir build -R test_db --output-on-failure`. For Criterion filtering, run the binary directly: `build/tests/test_db --filter 'pattern'` (note `test_dash`/`test_hls` are built at `build/`, not `build/tests/`).
+- Run one Python integration test directly with the binary: `python3 tests/test_cli_list.py build/cdm`.
+- Sanitizers: `-DDOWNLOADMGR_SANITIZER=address|undefined|thread` (GCC/Clang only).
+- System libcurl is the default. `-DDOWNLOADMGR_USE_SYSTEM_CURL=OFF` fetches pinned curl from Git, so it needs network access.
+- Warnings are on by default (`-Wall -Wextra -Wpedantic`) but are not errors.
+
+## Tests
+
+- Full suite is 68 tests and about 110 seconds locally; all C/Python/JS tests use loopback or mocks, no external network.
+- Integration tests isolate state with temp `HOME`, `XDG_RUNTIME_DIR`, and `DOWNLOADMGR_ROOT`, and start the daemon with a pty. This matters: `cdm daemon` double-forks and detaches when stdin is not a TTY, so a plain background launch from a script will lose the process.
+- New C tests go in `tests/CMakeLists.txt` `TEST_SOURCES`; Python/Node tests are registered there too and skipped when the interpreter is absent. Some tests compile extra source files or use linker wrapping (`test_scheduler`), so follow the existing per-test branches.
+
+## Architecture notes
+
+- Daemon owns the in-memory queue, SQLite DB, IPC socket, scheduler threads, and curl workers. CLI, the Rust GUI, the browser popup, and the native host are IPC clients; do not bypass IPC to mutate daemon state.
+- OS-specific code belongs behind `src/platform/*`. Linux assumptions (`fork`, `flock`, Unix sockets, XDG paths, libnotify) are pervasive; don't claim portability without an adapter.
+- IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag; check `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
+- Schema changes live in `src/persistence/db.c` migrations; bump `PRAGMA user_version` and handle existing installs.
+- `browser/chromium` and `browser/firefox` are parallel implementations. Keep shared behavior in sync; CMake validates both MV3 manifests and required scripts on every build.
+- Vendored libraries are in `src/vendor/` (cJSON, tomlc17, tinyfiledialogs, and Nuklear for the browser popup). Avoid adding new third-party dependencies.
+
+## Runtime state
+
+- Config and DB: `~/.local/share/cdm/config.toml` and `~/.local/share/cdm/downloads.db`.
+- IPC socket: `$XDG_RUNTIME_DIR/cdm.sock`, falling back to `~/.local/share/cdm/ipc.sock`.
+- `DOWNLOADMGR_ROOT` is a safety boundary for allowed download/import paths (defaults to `$HOME`), not the config/DB location; tests set it alongside `HOME`. Missing or malformed config silently falls back to defaults.
+
+## Release and CI
+
+- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora/Flatpak packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
+- CPack derives package versions from `.release.toml`. Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before building DEB/RPM, and build on the target distro for correct library deps.
+- Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`.
+- The CI metadata job fails on a dirty working tree or stray `*.deb`, `*.rpm`, `SHA256SUMS*`, `*.orig`, `*.rej`, `*.tmp`, `*.swp`, or `cosign.key`. Clean these before finishing.
+
+## Docs
+
+- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; release notes: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
+- Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec), `packaging/flatpak/`.
+- `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
+- `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
+
+## Rust GPUI Frontend (`cdm-gui/`)
+- **Scope Boundary:** The Rust client is the desktop UI. Do NOT bypass IPC to mutate daemon state, and keep the C daemon, engine, CLI, browser popup, and native host working. Keep `cmake --build build && ctest --test-dir build` intact.
+- **Reference Sources:**
+  - IPC wire format & socket protocol: `docs/ipc.md`, `src/platform/ipc_protocol.h`, `src/platform/ipc_socket.c`.
+  - Browser popup behavior and remaining C widgets: `src/gui/browser_popup.c`, `docs/ui/mockup.html`, and `docs/ui/verification/*.png`.
+  - Fonts: Use the bundled Inter and JetBrains Mono faces in `assets/fonts/`; do not add host font discovery.
+- **Verification Loop:** After every change in `cdm-gui/`, run `cargo fmt --check`, `cargo clippy`, and `cargo test` inside `cdm-gui/`. Fix all compiler warnings before finishing a turn.
+- **Blind-UI Rules:**
+  - Keep all IPC framing, state management, filtering/search, and config parsing in pure Rust modules (`cdm-gui/src/ipc/`, `cdm-gui/src/model/`) with unit tests.
+  - Keep `gpui::Render` views (`cdm-gui/src/ui/`) declarative and thin—never embed socket I/O or business logic inside `render()`.
+  - Write `#[gpui::test]` headless interaction tests for dialogs, category filters, and search inputs.
+
+## GPUI Kit (`cdm-gui`)
+- Always load and follow the `gpui-kit` and `gpui-kit-design-guides` skills before modifying `cdm-gui/src/`.
+- Import GPUI primitives from `gpui_kit::*` and styled controls from `gpui_kit::component::*` (`Button`, `Progress`, `Input`, `Table`, `Dialog`, `Label`, `IconName`).
+- Initialize windows exclusively via `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)`. Use `AllAssets` because the row/category icons come from the full Lucide catalog, not the default component subset.
+- Keep platform branches out of `src/ui/` and `src/model.rs`: desktop opening belongs in `src/platform.rs`, and socket/transport details belong in `src/ipc/transport.rs` (see `docs/ui/cross-platform.md`).
+- For UI tests, use `gpui-kit` headless UI integration testing (`#[gpui_kit::test]` / `TestAppContext`) and keep `cargo test -p cdm-gui` passing offline.

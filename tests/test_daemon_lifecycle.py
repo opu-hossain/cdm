@@ -244,8 +244,52 @@ def main() -> None:
             assert (new / "migration-marker").read_text() == "preserve"
             assert not old.exists()
             assert (home / ".local" / "share" / "cdm.lock").exists()
-            assert "Migrated data directory" in (new / "daemon.log").read_text()
+            state_log = home / ".local" / "state" / "cdm" / "daemon.log"
+            assert "Migrated data directory" in state_log.read_text()
             print("legacy data migrated before fallback IPC startup")
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+
+
+    with tempfile.TemporaryDirectory(prefix="cdm-log-migration-") as temporary:
+        home = Path(temporary) / "home"
+        data = home / ".local" / "share" / "cdm"
+        state = home / ".local" / "state" / "cdm"
+        runtime = Path(temporary) / "runtime"
+        data.mkdir(parents=True)
+        runtime.mkdir(mode=0o700)
+        (data / "daemon.log").write_text("legacy daemon log line\n")
+        env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime))
+        for _key in (
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "CDM_STATE_HOME",
+            "CDM_LOG_FILE",
+        ):
+            env.pop(_key, None)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [binary, "daemon"],
+            env=env,
+            stdin=slave,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not (runtime / "cdm.sock").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (runtime / "cdm.sock").exists()
+            migrated = (state / "daemon.log").read_text()
+            assert "legacy daemon log line" in migrated
+            assert "Migrated daemon log" in migrated
+            assert not (data / "daemon.log").exists()
+            print("legacy daemon.log migrated to the state directory")
         finally:
             process.terminate()
             process.wait(timeout=5)

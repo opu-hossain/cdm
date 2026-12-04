@@ -1,0 +1,68 @@
+{
+  "version": 2,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "Developer (Debug, tests, Rust GUI)",
+      "description": "Default local build: debug symbols, Criterion tests, and cdm-gui.",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
+      },
+      "generator": "Unix Makefiles"
+    },
+    {
+      "name": "core",
+      "displayName": "Core only (Release, no Rust toolchain)",
+      "description": "Daemon, CLI, browser popup, and native host without cdm-gui.",
+      "binaryDir": "${sourceDir}/build-core",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "OFF"
+      },
+      "generator": "Unix Makefiles"
+    },
+    {
+      "name": "package",
+      "displayName": "Packaging (Release, /usr, Rust GUI)",
+      "description": "Matches the distro package configuration; pair with CPack or make install.",
+      "binaryDir": "${sourceDir}/build-package",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "ON",
+        "DOWNLOADMGR_REPRODUCIBLE_BUILD": "ON"
+      },
+      "generator": "Unix Makefiles"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "core",
+      "configurePreset": "core"
+    },
+    {
+      "name": "package",
+      "configurePreset": "package"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    }
+  ]
+}

@@ -169,7 +169,8 @@ installation never edits a browser profile automatically.
   correct browser flag and ID. Restart the browser after registering the host.
 - **Popup cannot open:** cdm needs a graphical desktop session for SDL2. Run
   the daemon and browser as the same user and check
-  `~/.local/share/cdm/daemon.log` for IPC or download errors.
+  `~/.local/state/cdm/daemon.log`, `native-host.log`, and
+  `browser-popup.log` for IPC or download errors.
 - **Browser still has a partial file:** the browser may start writing before
   cancellation completes. Remove that partial browser file if it remains;
   cdm's chosen destination is separate.
@@ -186,13 +187,13 @@ context enablement and correlated headers are session memory, not sync settings.
 
 ## Phase 3 verification status
 
-On 2026-09-28, the current Debug and Release suites each pass 41/41 targets,
-including Node extension/options tests, native-host JSON/context tests, local
-HTTP/IPC refresh tests, and isolated registration tests for all seven flags.
-The staged native-host binary also passes its protocol smoke. Chrome/Chromium
-and Firefox are the release browser targets; Edge, Brave, Opera, and Vivaldi
-registration flags are shipped but their extension smoke is deferred by user
-decision. Installed-browser visual/handshake smoke for Chromium and Firefox
+On 2026-12-03, the Debug suite passes 51/51 targets, including Node
+extension/options tests, native-host JSON/context tests, local HTTP/IPC refresh
+tests, and isolated registration tests for all seven flags. The staged
+native-host binary also passes its protocol smoke. Chrome/Chromium and Firefox
+are the release browser targets; Edge, Brave, Opera, and Vivaldi registration
+flags are shipped but their extension smoke is deferred by user decision.
+Installed-browser visual/handshake smoke for Chromium and Firefox
 remains a manual release acceptance check: load each extension, register its
 host, verify confirmation and progress, test consent on/off,
 filters/exclusions and explicit menu bypass, and verify refresh success/failure

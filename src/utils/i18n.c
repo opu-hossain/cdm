@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "i18n.h"
 #include "log.h"
-#include "../platform/spawn.h"
 #include "../platform/thread.h"
-#include "../vendor/tomlc17.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
 
-typedef struct {
-  char *key;
-  char *value;
-} Translation;
 typedef struct MissingKey {
   char *key;
   struct MissingKey *next;
@@ -20,17 +13,10 @@ typedef struct MissingKey {
 
 static dm_mutex_t g_mutex;
 static once_flag g_once = ONCE_FLAG_INIT;
-static Translation *g_catalog;
-static size_t g_count;
-static bool g_loaded;
 static MissingKey *g_missing;
 
-/* English UI copy stays available when no locale catalog is installed. */
+/* Built-in English copy. cdm ships a single English UI. */
 static const struct { const char *key, *value; } builtin[] = {
-  {"gui.locale", "Language"},
-  {"gui.locale_english", "English"},
-  {"gui.locale_spanish", "Spanish"},
-  {"gui.locale_restart_required", "Restart cdm to apply the language."},
   {"notify.download_complete", "Download Complete"},
   {"notify.download_failed", "Download Failed"},
   {"host.error.invalid_site_exclusions", "invalid site exclusion list"},
@@ -278,6 +264,7 @@ static const struct { const char *key, *value; } builtin[] = {
   {"cli.help.list", "  list [--offset N] [--limit N] [--status S]"},
   {"cli.help.export", "  export --out FILE [--include-history] [--include-secrets]"},
   {"cli.help.import", "  import --in FILE [--merge|--replace] [--yes]"},
+  {"cli.help.log", "  log <path|tail>      Show log paths or tail the daemon log"},
   {"cli.error.invalid_offset", "Invalid list offset:"},
   {"cli.error.invalid_limit", "List limit must be 1.."},
   {"cli.error.invalid_status", "Invalid list status"},
@@ -326,44 +313,6 @@ static const char *builtin_value(const char *key) {
   return NULL;
 }
 
-bool tr_load_locale(const char *locale) {
-  if (!locale || strcmp(locale, "en") == 0)
-    return locale != NULL;
-  if (strcmp(locale, "es") != 0)
-    return false;
-  char executable[1024] = {0};
-  get_self_exe_path(executable, sizeof(executable));
-  /* TODO(platform): locate installed catalogs beside Windows/macOS bundles. */
-  char *slash = strrchr(executable, '/');
-  if (slash) {
-    *slash = '\0';
-    char path[1200];
-    int written = snprintf(path, sizeof(path), "%s/i18n/es.toml", executable);
-    if (written > 0 && (size_t)written < sizeof(path) &&
-        tr_load_catalog(path))
-      return true;
-    written = snprintf(path, sizeof(path),
-                       "%s/../share/cdm/i18n/es.toml", executable);
-    if (written > 0 && (size_t)written < sizeof(path) &&
-        tr_load_catalog(path))
-      return true;
-    written = snprintf(path, sizeof(path), "%s/../i18n/es.toml", executable);
-    if (written > 0 && (size_t)written < sizeof(path) &&
-        tr_load_catalog(path))
-      return true;
-  }
-#ifdef CDM_INSTALLED_I18N_DIR
-  char installed[1200];
-  int written = snprintf(installed, sizeof(installed),
-                         "%s/es.toml", CDM_INSTALLED_I18N_DIR);
-  if (written > 0 && (size_t)written < sizeof(installed) &&
-      tr_load_catalog(installed))
-    return true;
-#endif
-  LOG_WARN("Could not load Spanish catalog; using built-in English text");
-  return false;
-}
-
 static void init_mutex(void) { dm_mutex_init(&g_mutex); }
 static void ensure_mutex(void) { call_once(&g_once, init_mutex); }
 
@@ -376,97 +325,15 @@ static char *copy_string(const char *source, size_t length) {
   return copy;
 }
 
-static void free_catalog(Translation *catalog, size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    free(catalog[i].key);
-    free(catalog[i].value);
-  }
-  free(catalog);
-}
-
-static bool valid_key(const char *key, size_t length) {
-  if (!key || length == 0 || length > 128)
-    return false;
-  for (size_t i = 0; i < length; i++)
-    if (!((key[i] >= 'a' && key[i] <= 'z') ||
-          (key[i] >= 'A' && key[i] <= 'Z') ||
-          (key[i] >= '0' && key[i] <= '9')) && key[i] != '.' &&
-        key[i] != '_' && key[i] != '-')
-      return false;
-  return true;
-}
-
-bool tr_load_catalog(const char *path) {
-  if (!path || !path[0])
-    return false;
-  FILE *file = fopen(path, "r");
-  if (!file)
-    return false;
-  toml_result_t parsed = toml_parse_file(file);
-  fclose(file);
-  if (!parsed.ok) {
-    toml_free(parsed);
-    return false;
-  }
-  toml_datum_t root = parsed.toptab;
-  bool valid = root.type == TOML_TABLE && root.u.tab.size >= 0 &&
-               root.u.tab.size <= 10000;
-  size_t count = valid ? (size_t)root.u.tab.size : 0;
-  Translation *catalog = valid ? calloc(count ? count : 1, sizeof(*catalog)) : NULL;
-  valid = valid && catalog;
-  for (size_t i = 0; i < count && valid; i++) {
-    const char *key = root.u.tab.key[i];
-    size_t length = (size_t)root.u.tab.len[i];
-    toml_datum_t value = root.u.tab.value[i];
-    valid = valid_key(key, length) && value.type == TOML_STRING &&
-            value.u.str.ptr && value.u.str.len >= 0 &&
-            value.u.str.len <= 4096;
-    if (valid) {
-      catalog[i].key = copy_string(key, length);
-      catalog[i].value = copy_string(value.u.str.ptr,
-                                     (size_t)value.u.str.len);
-      valid = catalog[i].key && catalog[i].value;
-    }
-  }
-  toml_free(parsed);
-  if (!valid) {
-    free_catalog(catalog, count);
-    return false;
-  }
-  ensure_mutex();
-  dm_mutex_lock(&g_mutex);
-  if (g_loaded) {
-    dm_mutex_unlock(&g_mutex);
-    free_catalog(catalog, count);
-    return false;
-  }
-  g_catalog = catalog;
-  g_count = count;
-  g_loaded = true;
-  dm_mutex_unlock(&g_mutex);
-  return true;
-}
-
 const char *tr(const char *key) {
   if (!key)
     return "";
   ensure_mutex();
   dm_mutex_lock(&g_mutex);
-  if (g_loaded)
-    for (size_t i = 0; i < g_count; i++)
-      if (strcmp(g_catalog[i].key, key) == 0) {
-        const char *value = g_catalog[i].value;
-        dm_mutex_unlock(&g_mutex);
-        return value;
-      }
   const char *english = builtin_value(key);
   if (english) {
     dm_mutex_unlock(&g_mutex);
     return english;
-  }
-  if (!g_loaded) {
-    dm_mutex_unlock(&g_mutex);
-    return key;
   }
   for (MissingKey *it = g_missing; it; it = it->next)
     if (strcmp(it->key, key) == 0) {

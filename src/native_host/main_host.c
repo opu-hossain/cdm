@@ -483,7 +483,7 @@ static HostOffer *find_offer_slot(const char *request_id) {
   return NULL;
 }
 
-static bool handle_message(const char *json) {
+static bool handle_message_impl(const char *json) {
   /* cJSON string values have no separate length; reject escaped NUL first. */
   for (const char *p = json; *p; p++) {
     if (*p == '\\' && p[1]) {
@@ -541,6 +541,13 @@ static bool handle_message(const char *json) {
   clear_context_fields(root);
   cJSON_Delete(root);
 
+  char offer_context[256];
+  if (offered.offer_id)
+    snprintf(offer_context, sizeof(offer_context), "%u", offered.offer_id);
+  else
+    snprintf(offer_context, sizeof(offer_context), "%s", offered.request_id);
+  log_context_set("offer", offer_context);
+
   bool has_context = context.cookie[0] || context.user_agent[0] ||
                      context.referer[0];
   bool has_youtube_session = context.youtube_height != 0;
@@ -564,12 +571,14 @@ static bool handle_message(const char *json) {
   }
   if (!ensure_daemon_running()) {
     clear_json(context_json);
+    LOG_WARN("Browser offer could not start the cdm daemon");
     return send_error(offered.request_id, tr("host.error.daemon_start"));
   }
   uint16_t daemon_version = 1;
   int daemon = ipc_client_connect_compatible(1500, &daemon_version);
   if (daemon < 0) {
     clear_json(context_json);
+    LOG_WARN("Browser offer could not reach the cdm daemon");
     return send_error(offered.request_id, tr("host.error.daemon_unavailable"));
   }
   if (media_kind && daemon_version < 10) {
@@ -608,6 +617,9 @@ static bool handle_message(const char *json) {
   slot->reported_state = registered.state;
   slot->reported_bytes = 0;
   slot->reported_status[0] = '\0';
+  snprintf(offer_context, sizeof(offer_context), "%u", registered.offer_id);
+  log_context_set("offer", offer_context);
+  LOG_DEBUG("Browser offer %u registered", registered.offer_id);
   if (!send_registered(&registered))
     return false;
   if (launch) {
@@ -619,6 +631,13 @@ static bool handle_message(const char *json) {
       return send_error(offered.request_id, tr("host.error.popup_launch"));
   }
   return true;
+}
+
+static bool handle_message(const char *json) {
+  log_context_clear();
+  bool ok = handle_message_impl(json);
+  log_context_clear();
+  return ok;
 }
 
 static bool poll_offers(void) {
@@ -687,11 +706,14 @@ static bool poll_offers(void) {
 }
 
 int main(void) {
-  log_init(NULL, LOG_WARN); /* Native Messaging reserves stdout for JSON. */
+  /* Native Messaging reserves stdout for JSON; diagnostics go to the state
+   * log file and, when the browser leaves stderr attached, a stderr copy. */
+  LogConfig log_config = {.level = "warn", .file = NULL, .stderr_copy = true};
+  LogInitOptions log_options = {.role = "native-host",
+                                .config = &log_config};
+  (void)log_init(&log_options);
   config_init(NULL);
-  DownloadManagerConfig locale_config;
-  config_get(&locale_config);
-  tr_load_locale(locale_config.ui_locale);
+  LOG_INFO("Native host started (protocol %u)", IPC_PROTOCOL_VERSION);
   setvbuf(stdin, NULL, _IONBF, 0);
   for (;;) {
     fd_set input;

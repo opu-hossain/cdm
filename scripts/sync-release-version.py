@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Apply one release bump to the metadata and its checked-in references."""
+"""Apply one release bump to the metadata and its checked-in references.
+
+All version parsing and formatting lives in scripts/version.py; this script only
+mutates the files that carry the resolved values.
+"""
+
+from __future__ import annotations
 
 import os
 from pathlib import Path
@@ -7,10 +13,29 @@ import re
 import sys
 import tempfile
 
+# Import the version service from this directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import changelog  # noqa: E402
+import version as version_service  # noqa: E402
+
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCS = ("README.md", "CONTRIBUTING.md", "docs/RELEASE_NOTES.md",
-        "docs/RELEASE_CHECKLIST.md")
+DOCS = version_service.DOC_FILES
+FILES = (
+    ".release.toml",
+    "packaging/arch/PKGBUILD",
+    "packaging/aur/cdm-bin/PKGBUILD",
+    "packaging/aur/cdm-bin/.SRCINFO",
+    "packaging/fedora/cdm.spec",
+    "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+    "install.sh",
+    "browser/chromium/manifest.json",
+    "browser/firefox/manifest.json",
+    "cdm-gui/Cargo.toml",
+    "cdm-gui/Cargo.lock",
+    changelog.CHANGELOG,
+    *DOCS,
+)
 
 
 def one(text, pattern, replacement, name):
@@ -20,18 +45,7 @@ def one(text, pattern, replacement, name):
     return changed
 
 
-def field(text, key, pattern):
-    match = re.search(rf"^{key}\s*=\s*{pattern}\s*$", text, re.MULTILINE)
-    if not match:
-        raise ValueError(f".release.toml: missing or invalid {key}")
-    return match.group(1)
-
-
-def tag(channel, version, rc):
-    return f"{version}-rc{rc}" if channel == "rc" else version
-
-
-def replace_tag(text, old, new, name):
+def replace_value(text, old, new, name):
     if old != new:
         if old not in text:
             raise ValueError(f"{name}: current version {old} is missing")
@@ -39,21 +53,15 @@ def replace_tag(text, old, new, name):
     return text
 
 
-def bump(kind, requested=None):
-    paths = (".release.toml", "packaging/arch/PKGBUILD",
-             "browser/chromium/manifest.json", "browser/firefox/manifest.json",
-             *DOCS)
-    original = {name: (ROOT / name).read_text(encoding="utf-8") for name in paths}
-    current = original[".release.toml"]
-    channel = field(current, "channel", r'"(rc|stable)"')
-    version = field(current, "version", r'"([0-9]+\.[0-9]+\.[0-9]+)"')
-    rc = int(field(current, "rc", r"([0-9]+)"))
-    old_tag = tag(channel, version, rc)
-    old_package = old_tag.replace("-rc", "~rc")
+def next_release(kind, current, requested):
+    version = current.version
+    rc = current.rc
+    channel = current.channel
 
     if kind == "rc":
-        if requested is not None and (not requested.isascii() or
-                                      not requested.isdecimal() or int(requested) < 1):
+        if requested is not None and (
+            not requested.isascii() or not requested.isdecimal() or int(requested) < 1
+        ):
             raise ValueError("RC number must be a positive decimal integer")
         rc = int(requested) if requested is not None else rc + 1
         channel = "rc"
@@ -75,42 +83,136 @@ def bump(kind, requested=None):
     if kind != "rc" and requested is not None:
         raise ValueError(f"{kind} does not accept an RC number")
 
-    new_tag = tag(channel, version, rc)
-    new_package = new_tag.replace("-rc", "~rc")
-    updated = dict(original)
-    updated[".release.toml"] = one(current, r"^channel\s*=.*$",
-                                   f'channel = "{channel}"', ".release.toml")
-    updated[".release.toml"] = one(updated[".release.toml"], r"^version\s*=.*$",
-                                   f'version = "{version}"', ".release.toml")
-    updated[".release.toml"] = one(updated[".release.toml"], r"^rc\s*=.*$",
-                                   f"rc = {rc}", ".release.toml")
+    return version_service.Release(
+        channel=channel,
+        version=version,
+        rc=rc,
+        publish=current.publish,
+    )
 
-    pkg = original["packaging/arch/PKGBUILD"]
+
+def bump(kind, requested=None):
+    original = {name: (ROOT / name).read_text(encoding="utf-8") for name in FILES}
+    current = version_service.load_release(ROOT / ".release.toml")
+    new = next_release(kind, current, requested)
+
+    updated = dict(original)
+    updated[".release.toml"] = version_service.update_release_text(
+        original[".release.toml"], new, ".release.toml"
+    )
+
+    pkgbuild = original["packaging/arch/PKGBUILD"]
     updated["packaging/arch/PKGBUILD"] = one(
-        pkg, r"^pkgver=.*$", f'pkgver={new_tag.replace("-rc", "rc")}', "PKGBUILD")
+        pkgbuild, r"^pkgver=.*$", f"pkgver={new.arch}", "packaging/arch/PKGBUILD"
+    )
     updated["packaging/arch/PKGBUILD"] = one(
-        updated["packaging/arch/PKGBUILD"], r"^pkgrel=.*$", "pkgrel=1", "PKGBUILD")
-    for name in ("browser/chromium/manifest.json", "browser/firefox/manifest.json"):
-        updated[name] = one(original[name], r'^(\s*"version": )"[^"]+"(,\s*)$',
-                            rf'\g<1>"{version}"\g<2>', name)
+        updated["packaging/arch/PKGBUILD"],
+        r"^pkgrel=.*$",
+        "pkgrel=1",
+        "packaging/arch/PKGBUILD",
+    )
+
+    aur = original["packaging/aur/cdm-bin/PKGBUILD"]
+    updated["packaging/aur/cdm-bin/PKGBUILD"] = one(
+        aur, r"^pkgver=.*$", f"pkgver={new.arch}", "packaging/aur/cdm-bin/PKGBUILD"
+    )
+    updated["packaging/aur/cdm-bin/PKGBUILD"] = one(
+        updated["packaging/aur/cdm-bin/PKGBUILD"],
+        r"^pkgrel=.*$",
+        "pkgrel=1",
+        "packaging/aur/cdm-bin/PKGBUILD",
+    )
+
+    srcinfo = original["packaging/aur/cdm-bin/.SRCINFO"]
+    srcinfo = one(
+        srcinfo,
+        r"^\tpkgver = .*$",
+        f"\tpkgver = {new.arch}",
+        "packaging/aur/cdm-bin/.SRCINFO",
+    )
+    srcinfo = re.sub(
+        r"^(\tsource_[^=]+ = .*)$",
+        lambda match: match.group(1).replace(current.product, new.product),
+        srcinfo,
+        flags=re.MULTILINE,
+    )
+    updated["packaging/aur/cdm-bin/.SRCINFO"] = srcinfo
+
+    spec = original["packaging/fedora/cdm.spec"]
+    spec = one(
+        spec, r"^Version:\s+.*$", f"Version:        {new.version}",
+        "packaging/fedora/cdm.spec",
+    )
+    spec = one(
+        spec, r"^Release:\s+.*$", f"Release:        {new.rpm_release}%{{?dist}}",
+        "packaging/fedora/cdm.spec",
+    )
+    spec = replace_value(spec, f"v{current.product}", f"v{new.product}",
+                         "packaging/fedora/cdm.spec")
+    spec = replace_value(spec, f"cdm-{current.product}", f"cdm-{new.product}",
+                         "packaging/fedora/cdm.spec")
+    updated["packaging/fedora/cdm.spec"] = spec
+
+    flatpak = original["packaging/flatpak/io.github.opu_hossain.cdm.yml"]
+    updated["packaging/flatpak/io.github.opu_hossain.cdm.yml"] = replace_value(
+        flatpak,
+        f"tag: v{current.product}",
+        f"tag: v{new.product}",
+        "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+    )
+
+    install_script = original["install.sh"]
+    updated["install.sh"] = one(
+        install_script,
+        r'^CDM_VERSION_DEFAULT="[^"]+"$',
+        f'CDM_VERSION_DEFAULT="{new.product}"',
+        "install.sh",
+    )
+
+    for browser in ("chromium", "firefox"):
+        name = f"browser/{browser}/manifest.json"
+        updated[name] = one(
+            original[name], r'^(\s*"version": )"[^"]+"(,\s*)$',
+            rf'\g<1>"{new.extension}"\g<2>', name,
+        )
+
+    cargo = original["cdm-gui/Cargo.toml"]
+    updated["cdm-gui/Cargo.toml"] = one(
+        cargo, r'^version\s*=\s*"[^"]+"$', f'version = "{new.product}"',
+        "cdm-gui/Cargo.toml",
+    )
+    lock = original["cdm-gui/Cargo.lock"]
+    updated["cdm-gui/Cargo.lock"] = one(
+        lock,
+        r'(?ms)(^\[\[package\]\]\nname = "cdm-gui"\nversion = ")[^"]+(")',
+        rf'\g<1>{new.product}\g<2>',
+        "cdm-gui/Cargo.lock",
+    )
+
+    # Snapshot [Unreleased] into the new version's section. Older changelog
+    # sections and historical version strings are never rewritten.
+    updated[changelog.CHANGELOG] = changelog.ensure_release_section(
+        original[changelog.CHANGELOG],
+        new.product,
+        version_service.build_date(),
+    )
 
     for name in DOCS:
         text = original[name]
-        if (name in ("docs/RELEASE_NOTES.md", "docs/RELEASE_CHECKLIST.md")
-                and old_package == old_tag and old_package != new_package):
-            marker = ("CPack package version" if name.endswith("RELEASE_NOTES.md")
-                      else "internal version")
-            text = text.replace(f"{marker} `{old_package}`",
-                                f"{marker} `__CDM_PACKAGE_VERSION__`")
-        text = replace_tag(text, old_tag, new_tag, name)
-        if name in ("docs/RELEASE_NOTES.md", "docs/RELEASE_CHECKLIST.md"):
-            if old_package != old_tag and old_package != new_package:
-                text = replace_tag(text, old_package, new_package, name)
-            text = text.replace("__CDM_PACKAGE_VERSION__", new_package)
-        if name == "docs/RELEASE_CHECKLIST.md" and old_tag != new_tag:
-            text = text.replace("- [x] ", "- [ ] ")
-            text = re.sub(r"(^- \[ \] Verify local CPack package names[^\n]*?) \(2026-\d\d-\d\d\)",
-                          r"\1", text, flags=re.MULTILINE)
+        if (name == "docs/RELEASE_CHECKLIST.md"
+                and current.package == current.product
+                and current.package != new.package):
+            text = text.replace(f"internal version `{current.package}`",
+                                "internal version `__CDM_PACKAGE_VERSION__`")
+        text = replace_value(text, current.product, new.product, name)
+        if name == "docs/RELEASE_CHECKLIST.md":
+            if current.package != current.product and current.package != new.package:
+                text = replace_value(text, current.package, new.package, name)
+            text = text.replace("__CDM_PACKAGE_VERSION__", new.package)
+            if current.product != new.product:
+                text = text.replace("- [x] ", "- [ ] ")
+                text = re.sub(r"(^- \[ \] Verify local CPack package names[^\n]*?) \(2026-\d\d-\d\d\)",
+                              r"\1", text, flags=re.MULTILINE)
         updated[name] = text
 
     # Validate all expected files and patterns before writing any of them.
@@ -130,7 +232,7 @@ def bump(kind, requested=None):
     finally:
         for temporary, _ in pending:
             temporary.unlink(missing_ok=True)
-    print(f"release version: {new_tag} (package {new_package})")
+    print(f"release version: {new.product} (package {new.package})")
 
 
 if __name__ == "__main__":

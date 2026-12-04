@@ -67,7 +67,8 @@ Test(engine_runner, dash_dispatch_preserves_lost_context_guard) {
  cr_assert_eq(engine_run_download(&d), -5);
 }
 /* Mocks for external dependencies */
-int curl_client_head(const char *url, const RequestContext *ctx, FileInfo *out) {
+int __wrap_curl_client_head(const char *url, const RequestContext *ctx,
+                            FileInfo *out) {
   (void)url;
   (void)ctx;
   memset(out, 0, sizeof(*out));
@@ -91,7 +92,9 @@ WorkerPoolResult worker_pool_run(const char *url, const Range *ranges,
                                  _Atomic uint64_t **chunk_progress_slots,
                                  uint64_t total_speed_limit_bps,
                                  const RequestContext *ctx_in,
-                                 RebalancePool *rebalance) {
+                                 RebalancePool *rebalance,
+                                 uint32_t download_id) {
+  (void)download_id;
   (void)url;
   (void)ranges;
   (void)total_bytes_downloaded;

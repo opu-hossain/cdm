@@ -1,3 +1,5 @@
+const cdmApi = typeof browser !== "undefined" ? browser : chrome;
+cdmLog.load(cdmApi);
 const HOST_NAME = "org.cdm.browser";
 let hostPort = null;
 const pending = new Map();
@@ -146,7 +148,7 @@ function showError(message) {
   browser.action.setBadgeBackgroundColor({color: "#a34448"});
   browser.action.setBadgeText({text: "!"});
   browser.action.setTitle({title: `cdm: ${message}`});
-  console.error(`cdm: ${message}`);
+  cdmLog.error(message);
 }
 
 function clearError() {
@@ -164,12 +166,15 @@ function connectHost() {
       showError(message.error || "native host error");
       pending.delete(message.request_id);
     } else if (message.type === "offer_skipped") {
+      cdmLog.debug("offer skipped", message.request_id);
       pending.delete(message.request_id);
       browser.action.setBadgeText({text: "SKIP"});
       browser.action.setTitle({title: "cdm: left in browser (site is excluded)"});
     } else if (message.type === "offer_registered") {
+      cdmLog.debug("offer registered", message.offer_id);
       clearError();
     } else if (message.type === "offer_state") {
+      cdmLog.debug("offer state", message.offer_id, message.state);
       if (["complete", "dismissed", "canceled", "error"].includes(message.state)) {
         pending.delete(message.request_id);
       }
@@ -430,7 +435,7 @@ function queueMediaScriptSync() {
       await Promise.allSettled(tabs.map(tab => ensureMediaOverlay(tab.id, tab)));
     }
   }).catch(() => {
-    console.error("cdm: could not register the media button; check Media detection and site permissions in extension Options");
+    cdmLog.error("could not register the media button; check Media detection and site permissions in extension Options");
   });
 }
 function registerOptionalObservers() {

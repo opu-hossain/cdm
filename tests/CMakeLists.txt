@@ -5,9 +5,12 @@ set(TEST_SOURCES
     test_db.c
     test_file_io.c
     test_finalize.c
+    test_format.c
     test_ipc.c
     test_curl_client.c
     test_log.c
+    test_log_category.c
+    test_redact.c
     test_thread.c
     test_tray.c
     test_spawn.c
@@ -16,12 +19,19 @@ set(TEST_SOURCES
     test_engine_runner.c
     test_worker_pool.c
     test_path.c
-    test_gui_controller.c
-    test_gui_popup.c
+    test_platform_paths.c
     test_config.c
     test_i18n.c
     test_url.c
     test_youtube_sabr.c
+    test_update_version.c
+    test_update_manifest.c
+    test_update_policy.c
+    test_update_state.c
+    test_update_install_source.c
+    test_update_apply.c
+    test_update_checker.c
+    test_update_service.c
 )
 
 foreach(TEST_SOURCE ${TEST_SOURCES})
@@ -33,22 +43,27 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
         target_sources(${TEST_NAME} PRIVATE
             ${CMAKE_SOURCE_DIR}/src/engine/engine_runner.c
         )
-    elseif(TEST_NAME STREQUAL test_gui_controller)
-        target_sources(${TEST_NAME} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_controller.c
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_client.c
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_model.c
-        )
-    elseif(TEST_NAME STREQUAL test_gui_popup)
-        target_sources(${TEST_NAME} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src/gui/gui_popup.c
-        )
+        # The test supplies a deterministic probe stub. Wrap the real symbol so
+        # other core objects can still pull curl_client.o without a collision.
+        target_link_options(${TEST_NAME} PRIVATE -Wl,--wrap=curl_client_head)
     elseif(TEST_NAME STREQUAL test_tray AND DOWNLOADMGR_ENABLE_TRAY
            AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
            AND TRAY_GIO_FOUND AND TRAY_MENU_FOUND)
         target_compile_definitions(${TEST_NAME} PRIVATE CDM_HAVE_TRAY=1)
     endif()
     if(TEST_NAME STREQUAL test_db)
+        target_compile_definitions(${TEST_NAME} PRIVATE
+            CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    if(TEST_NAME STREQUAL test_config)
+        target_compile_definitions(${TEST_NAME} PRIVATE
+            CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    if(TEST_NAME STREQUAL test_log)
+        target_compile_definitions(${TEST_NAME} PRIVATE
+            CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    if(TEST_NAME STREQUAL test_platform_paths)
         target_compile_definitions(${TEST_NAME} PRIVATE
             CDM_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
@@ -91,6 +106,10 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_daemon_lifecycle.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_daemon_autostart_systemd
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_daemon_autostart_systemd.py
+                         $<TARGET_FILE:cdm>)
         add_test(NAME test_cli_headers
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_headers.py
@@ -111,13 +130,70 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_list.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_cli_config
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_config.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_cli_log
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_log.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_log_secrets
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_log_secrets.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_paths_portable
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_paths_portable.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_config_schema
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_config_schema.py
+                         ${CMAKE_SOURCE_DIR})
+        add_test(NAME test_ipc_protocol_sync
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_ipc_protocol_sync.py)
         add_test(NAME test_cli_export
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_export.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_update_cli
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_cli.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_update_daemon
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_daemon.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_update_apply_cli
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_apply.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_build_rust_gui_flags
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_build_rust_gui_flags.py
+                         ${CMAKE_COMMAND})
         add_test(NAME test_release_bump
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_release_bump.py)
+        add_test(NAME test_install_sh
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_install_sh.py)
+        add_test(NAME test_sign_update_manifest
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_sign_update_manifest.py)
+        add_test(NAME test_gen_appcast
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_gen_appcast.py)
+        add_test(NAME test_update_packaging
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_packaging.py)
+        add_test(NAME test_hardening
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_hardening.py)
+        add_test(NAME test_release_signing
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_release_signing.py)
         add_test(NAME test_ipc_fallback
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_ipc_fallback.py

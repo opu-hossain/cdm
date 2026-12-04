@@ -53,6 +53,37 @@ download data alone. Debian `remove` preserves the system-wide conffile
 until `purge`; RPM and Arch may save a modified global entry. Any retained
 entry will fail its `TryExec` check once the `cdm` binary is gone.
 
+## Optional systemd user unit (Linux)
+
+The packaged XDG entry remains the default. On a headless or systemd-managed
+account where XDG autostart is absent, opt into a per-user unit:
+
+```sh
+CDM_AUTOSTART_BACKEND=systemd cdm daemon enable
+CDM_AUTOSTART_BACKEND=systemd cdm daemon status
+CDM_AUTOSTART_BACKEND=systemd cdm daemon disable
+```
+
+`enable` writes `$XDG_CONFIG_HOME/systemd/user/cdm-daemon.service` (or the
+`CDM_CONFIG_HOME` equivalent) and links it from
+`default.target.wants/`. The unit starts `cdm daemon` with
+`CDM_FOREGROUND=1`, so the process stays in the foreground for systemd to
+supervise. `disable` removes both the link and the unit. Once a unit file
+exists, later `status`/`enable`/`disable` calls use it without requiring the
+environment variable. Use `systemctl --user daemon-reload` after enabling or
+disabling if the current session has already loaded the user manager
+configuration.
+
+The systemd backend manages only its user unit. Do not combine it with the
+system-wide `/etc/xdg/autostart` entry unless you accept that both login paths
+can attempt to start the singleton daemon.
+
+On macOS the same commands manage a per-user LaunchAgent
+(`~/Library/LaunchAgents/com.cdm.daemon.plist`). On Windows they write the
+per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\cdm-daemon`
+value. Those adapters live behind `src/platform/daemon_autostart.c`; Linux is
+the supported runtime and the only one covered by CTest.
+
 ## Other sessions
 
 Headless logins and minimal window managers without XDG autostart do not

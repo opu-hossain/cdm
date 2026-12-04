@@ -4,6 +4,7 @@
 #include "curl_client.h"
 
 #include "../utils/log.h"
+#include "../utils/redact.h"
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -163,7 +164,8 @@ CURLcode curl_apply_basic_auth(CURL *curl, const RequestContext *ctx) {
 int curl_client_head(const char *url, const RequestContext *ctx,
                      FileInfo *out) {
   memset(out, 0, sizeof(*out));
-  const char *log_url = "[REDACTED]";
+  char log_url[2048];
+  log_redact_url(url, log_url, sizeof(log_url));
   ProbeState state = {.info = out};
 
   CURL *curl = curl_easy_init();

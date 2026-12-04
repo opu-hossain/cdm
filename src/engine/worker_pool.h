@@ -87,6 +87,7 @@ typedef struct {
  * @param ctx_in                 Request metadata (headers, cookies, etc.).
  * @param rebalance              Optional rebalance pool; NULL disables
  *                               dynamic work stealing.
+ * @param download_id            Download id used in thread-local log context.
  * @return                       Aggregated result structure.
  */
 WorkerPoolResult
@@ -95,7 +96,7 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
                 _Atomic bool *cancel_flag, _Atomic bool *pause_flag,
                 _Atomic uint64_t **chunk_progress_slots,
                 uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
-                RebalancePool *rebalance);
+                RebalancePool *rebalance, uint32_t download_id);
 
 #ifdef __cplusplus
 }

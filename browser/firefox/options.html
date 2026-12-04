@@ -52,9 +52,11 @@
     button on a site to enable it for that site and grant optional permissions.
     Cookies may authenticate as you. Click again to turn it off. Restarting the
     extension resets the toggle; private browsing never supplies session data.</p>
-  <p>The cdm popup indicates when cookies or request headers are included.
-    Cancel discards the offer. Captured values stay in daemon memory and are
-    cleared when the download ends. A daemon restart needs a fresh browser offer.</p>
+  <h2>Diagnostics</h2>
+  <p><label><input id="verboseLogs" type="checkbox"> Verbose extension logs</label></p>
+  <p>Off by default. Verbose logs add offer IDs, hosts, and state transitions to
+    the browser console. They never contain URLs, cookies, headers, or offer
+    payloads.</p>
 </main>
 <script src="filters.js"></script>
 <script src="options.js"></script>

@@ -4,9 +4,11 @@ on:
   pull_request:
     branches:
       - main
+      - dev
   push:
     branches:
       - main
+      - dev
 
 permissions:
   contents: read
@@ -68,11 +70,119 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
-  fedora-rpm:
-    name: Fedora 41 (RPM dry run)
+  rust-gui:
+    name: Rust GUI (fmt, clippy, test)
     runs-on: ubuntu-24.04
-    container: fedora:41
     timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Disable broken Microsoft APT repository
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+
+      - name: Install build dependencies
+        run: ./packaging/deps/deb.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        working-directory: cdm-gui
+        run: cargo fmt --check
+
+      - name: Check UI platform isolation
+        working-directory: cdm-gui
+        run: |
+          if grep -RInE 'cfg\((target_os|unix|windows)' src/ui src/model.rs; then
+            echo "::error::platform cfg found in UI/model; use src/platform.rs or the IPC transport seam"
+            exit 1
+          fi
+
+      - name: Lint
+        working-directory: cdm-gui
+        run: cargo clippy --all-targets --locked
+
+      - name: Test
+        working-directory: cdm-gui
+        run: cargo test --locked
+
+      - name: Build GUI binary
+        working-directory: cdm-gui
+        run: cargo build --locked
+
+      - name: GUI smoke (X11)
+        working-directory: cdm-gui
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb
+          set +e
+          xvfb-run -a timeout 10s ./target/debug/cdm-gui
+          status=$?
+          set -e
+          # 124 is timeout: the process stayed up until the deadline.
+          test "$status" -eq 124
+
+      - name: GUI smoke (Wayland)
+        working-directory: cdm-gui
+        run: |
+          # GPUI requires a wl_seat. Weston's headless backend has no input
+          # devices, so its compositor exposes no seat and the client panics.
+          # Run Weston's X11 backend under Xvfb instead: the client still
+          # connects through Wayland, but the compositor provides a seat.
+          sudo apt-get install -y --no-install-recommends \
+            weston xvfb libxkbcommon-x11-0 libegl1 libgl1-mesa-dri
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          xvfb_pid=$!
+          weston_pid=
+          cleanup() {
+            [ -z "$weston_pid" ] || kill "$weston_pid" 2>/dev/null || true
+            kill "$xvfb_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.1
+          done
+          test -S /tmp/.X11-unix/X99
+
+          DISPLAY=:99 weston --backend=x11-backend.so --renderer=pixman \
+            --socket=cdm-ci --width=1280 --height=800 \
+            --log=/tmp/weston.log &
+          weston_pid=$!
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/cdm-ci" ] && break
+            sleep 0.1
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/cdm-ci" ]; then
+            echo "::error::Weston did not create the Wayland socket"
+            cat /tmp/weston.log
+            exit 1
+          fi
+
+          set +e
+          env -u DISPLAY WAYLAND_DISPLAY=cdm-ci timeout 10s \
+            ./target/debug/cdm-gui >/tmp/cdm-gui-wayland.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 124 ]; then
+            echo "::error::cdm-gui exited with $status under Weston"
+            tail -100 /tmp/cdm-gui-wayland.log
+            echo "--- weston ---"
+            tail -50 /tmp/weston.log
+            exit 1
+          fi
+
+  fedora-rpm:
+    name: Fedora 44 (RPM dry run)
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 60
     env:
       CCACHE_DIR: /github/home/.ccache
     steps:
@@ -95,9 +205,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /github/home/.ccache
-          key: fedora-41-ccache-${{ hashFiles('CMakeLists.txt', 'src/**') }}
+          key: fedora-44-ccache-${{ hashFiles('CMakeLists.txt', 'src/**') }}
           restore-keys: |
-            fedora-41-ccache-
+            fedora-44-ccache-
 
       - name: Configure
         run: >
@@ -105,6 +215,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
           -DCMAKE_INSTALL_PREFIX=/usr
+          -DDOWNLOADMGR_BUILD_RUST_GUI=ON
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
 
       - name: Build
@@ -121,13 +232,14 @@ jobs:
             exit 1
           fi
           rpm -qpi "$rpm_path" >/dev/null
+          rpm -qpl "$rpm_path" | grep -qx '/usr/bin/cdm-gui'
           echo "RPM dry run succeeded: $rpm_path"
 
   arch-pkgbuild:
     name: Arch Linux (PKGBUILD)
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - name: Bootstrap container tools
         run: |
@@ -160,8 +272,9 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           tarball="$(./scripts/cdm-release tarball)"
-          version="$(./scripts/cdm-release version | sed -n 's/^tag version:[[:space:]]*//p')"
-          if [[ -z "$version" ]]; then
+          version="$(python3 scripts/version.py get product)"
+          arch_version="$(python3 scripts/version.py get arch)"
+          if [[ -z "$version" || -z "$arch_version" ]]; then
             echo "::error::could not resolve release version"
             exit 1
           fi
@@ -177,7 +290,7 @@ jobs:
           trap restore_pkgbuild EXIT
 
           sed -i "s|^source=.*|source=(\"${tarball_name}::file://${PWD}/${pkgdir}/${tarball_name}\")|" "$pkgdir/PKGBUILD"
-          sed -i "s|^pkgver=.*|pkgver=${version/-rc/rc}|" "$pkgdir/PKGBUILD"
+          sed -i "s|^pkgver=.*|pkgver=${arch_version}|" "$pkgdir/PKGBUILD"
           sed -i "s|^pkgrel=.*|pkgrel=1|" "$pkgdir/PKGBUILD"
 
           (
@@ -206,6 +319,9 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      - name: Verify version references
+        run: python3 -B scripts/version.py check
 
       - name: Verify release metadata consistency
         run: python3 -B tests/test_release_bump.py

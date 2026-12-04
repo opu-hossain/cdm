@@ -18,6 +18,19 @@ void get_self_exe_path(char *buf, size_t buf_size) {
     buf[0] = '\0';
 }
 
+bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
+  (void)name;
+  (void)buf;
+  (void)buf_size;
+  return false;
+}
+
+int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
+  (void)path;
+  (void)timeout_ms;
+  return -1;
+}
+
 int spawn_daemon_detached(const char *exe_path) {
   STARTUPINFOA si;
   PROCESS_INFORMATION pi;
@@ -99,7 +112,9 @@ int spawn_post_action(const char *action, const char *argument) {
 #include <fcntl.h>
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -119,6 +134,111 @@ void get_self_exe_path(char *buf, size_t buf_size) {
     buf[len] = '\0';
 }
 #endif
+
+static bool executable_file(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
+  if (!name || !*name || !buf || buf_size == 0)
+    return false;
+
+  if (strchr(name, '/')) {
+    size_t length = strlen(name);
+    if (length >= buf_size || !executable_file(name))
+      return false;
+    memcpy(buf, name, length + 1);
+    return true;
+  }
+
+  const char *path = getenv("PATH");
+  if (!path)
+    return false;
+  for (const char *start = path;;) {
+    const char *end = strchr(start, ':');
+    size_t length = end ? (size_t)(end - start) : strlen(start);
+    if (length > 0) {
+      char candidate[1024];
+      int written = snprintf(candidate, sizeof(candidate), "%.*s/%s",
+                             (int)length, start, name);
+      if (written > 0 && (size_t)written < sizeof(candidate) &&
+          executable_file(candidate)) {
+        if ((size_t)written >= buf_size)
+          return false;
+        memcpy(buf, candidate, (size_t)written + 1);
+        return true;
+      }
+    }
+    if (!end)
+      break;
+    start = end + 1;
+  }
+  return false;
+}
+
+int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
+  if (!path || !*path)
+    return -1;
+  if (timeout_ms <= 0)
+    timeout_ms = 1500;
+
+  int output_pipe[2];
+  if (pipe(output_pipe) != 0)
+    return -1;
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(output_pipe[0]);
+    close(output_pipe[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    close(output_pipe[0]);
+    if (dup2(output_pipe[1], STDOUT_FILENO) < 0)
+      _exit(127);
+    close(output_pipe[1]);
+    int null_fd = open("/dev/null", O_WRONLY);
+    if (null_fd >= 0) {
+      (void)dup2(null_fd, STDERR_FILENO);
+      close(null_fd);
+    }
+    /* A pre-flag GUI ignores unknown arguments and tries to open a window.
+     * Removing the display lets it fail immediately instead of flashing. */
+    unsetenv("DISPLAY");
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("WAYLAND_SOCKET");
+    execl(path, path, "--ipc-version", (char *)NULL);
+    _exit(127);
+  }
+
+  close(output_pipe[1]);
+  char output[32] = {0};
+  ssize_t used = 0;
+  struct pollfd descriptor = {.fd = output_pipe[0], .events = POLLIN};
+  int ready;
+  do {
+    ready = poll(&descriptor, 1, timeout_ms);
+  } while (ready < 0 && errno == EINTR);
+  if (ready > 0 && (descriptor.revents & POLLIN))
+    used = read(output_pipe[0], output, sizeof(output) - 1);
+  close(output_pipe[0]);
+
+  if (ready <= 0)
+    (void)kill(pid, SIGKILL);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (ready <= 0 || used <= 0)
+    return -1;
+
+  output[used] = '\0';
+  char *end = NULL;
+  long value = strtol(output, &end, 10);
+  if (end == output || value <= 0 || value > 65535)
+    return -1;
+  return (int)value;
+}
 
 static int split_command(char *text, char *argv[32]) {
   char *read = text;

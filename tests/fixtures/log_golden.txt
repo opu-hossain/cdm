@@ -1,0 +1,2 @@
+2026-12-03T14:02:11.384+01:00 INFO  engine pid=1234 tid=5678 [download=42] engine_runner.c:394 Download complete: /home/u/Downloads/file.iso
+{"ts":"2026-12-03T14:02:11.384+01:00","level":"INFO","cat":"engine","pid":1234,"tid":5678,"ctx":{"download":"42"},"src":"engine_runner.c:394","msg":"Download complete: /home/u/Downloads/file.iso"}

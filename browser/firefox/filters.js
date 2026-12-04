@@ -1,3 +1,20 @@
+// Shared diagnostics helper: verbose debug output is opt-in and never receives
+// URLs, cookies, headers, or offer payloads.
+globalThis.cdmLog = {
+  _enabled: false,
+  setEnabled(value) { this._enabled = value === true; },
+  load(api) {
+    if (!api?.storage?.sync?.get) return Promise.resolve();
+    return api.storage.sync.get("verboseLogs")
+      .then(stored => cdmLog.setEnabled(stored.verboseLogs))
+      .catch(() => {});
+  },
+  debug(...args) { if (cdmLog._enabled) console.debug("cdm[sw]", ...args); },
+  info(...args) { console.info("cdm[sw]", ...args); },
+  warn(...args) { console.warn("cdm[sw]", ...args); },
+  error(...args) { console.error("cdm[sw]", ...args); },
+};
+
 // Pure validation/matching shared by each extension's background and options page.
 globalThis.CdmFilters = Object.freeze({
   mediaKind(url, mime = "") {

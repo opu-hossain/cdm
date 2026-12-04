@@ -1,12 +1,12 @@
-# cdm daemon IPC (protocol v13)
+# cdm daemon IPC (protocol v19)
 
 Source of truth: `src/platform/ipc_protocol.h`, `src/platform/ipc_socket.h`, and `src/platform/ipc_socket.c`. The transport is a per-user Unix stream socket (`XDG_RUNTIME_DIR/cdm.sock`, otherwise `$HOME/.local/share/cdm/ipc.sock`, otherwise `/tmp/cdm_<uid>.sock`). The socket is created with mode `0600` (`src/platform/ipc_socket.c:81`, `src/platform/ipc_socket.c:903`). The daemon accepts at most 16 clients (`src/platform/ipc_socket.c:32`).
 
 ## Framing and negotiation
 
-Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHeader`: `uint32_t length` (payload bytes, excluding the header), then `MsgType type` (C enum; four bytes on the supported ABI). The current header is eight bytes. Integers, `float`, and raw structs use native byte order, size, alignment, and padding; this is a local, same-ABI protocol, not a portable network format. Strings in length-prefixed fields are byte sequences without a wire NUL: `uint32_t length`, then exactly that many bytes. Fixed `char[]` fields in raw structs are NUL-terminated when populated. Request payloads over `IPC_MAX_FRAME_SIZE = 16384` bytes or with an invalid type/length are rejected by closing the connection (`src/platform/ipc_socket.c:397`). **Command replies have no `MsgHeader`**; their layouts are listed below. Event frames do have a header.
+Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHeader`: `uint32_t length` (payload bytes, excluding the header), then `MsgType type` (C enum; four bytes on the supported ABI). The current header is eight bytes. Integers, `float`, and raw structs use native byte order, size, alignment, and padding; this is a local, same-ABI protocol, not a portable network format. Strings in length-prefixed fields are byte sequences without a wire NUL: `uint32_t length`, then exactly that many bytes. Fixed `char[]` fields in raw structs are NUL-terminated when populated. Request payloads over `IPC_MAX_FRAME_SIZE = 32768` bytes or with an invalid type/length are rejected by closing the connection (`src/platform/ipc_socket.c:397`). **Command replies have no `MsgHeader`**; their layouts are listed below. Event frames do have a header.
 
-`MSG_HELLO` (41) is a v1-framed empty request. Its unframed reply is native `uint16_t IPC_PROTOCOL_VERSION`, currently **13**. `ipc_client_connect_compatible()` uses a bounded HELLO exchange; if an old daemon closes or fails the exchange, the client reconnects and treats it as v1. A version below 2 uses v1 messages. Clients must check for version 5 before sending queue commands or a nondefault `queue_id` in type 42; older daemons may ignore that JSON key. Existing message payloads must remain byte-compatible; add a new type/versioned payload for new fields, never append fields to an existing wire struct.
+`MSG_HELLO` (41) is a v1-framed empty request. Its unframed reply is native `uint16_t IPC_PROTOCOL_VERSION`, currently **19**. `ipc_client_connect_compatible()` uses a bounded HELLO exchange; if an old daemon closes or fails the exchange, the client reconnects and treats it as v1. A version below 2 uses v1 messages. Clients must check for version 5 before sending queue commands or a nondefault `queue_id` in type 42; older daemons may ignore that JSON key. Existing message payloads must remain byte-compatible; add a new type/versioned payload for new fields, never append fields to an existing wire struct.
 
 ## Message registry
 
@@ -63,10 +63,61 @@ Types 1–17 are legacy. Type 7 exists in the enum but has no producer or reques
 | 63 | `MSG_BROWSER_OFFER_FORMAT_V1` | Retired; framed JSON request gets an empty `IpcBrowserOffer` reply. |
 | 64 | `MSG_BROWSER_FORMAT_INFO_V1` | Retired; `uint32_t offer_id` gets a zero-filled `IpcBrowserSiteFormatV1`. |
 | 65 | `MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1` | Retired; framed JSON request gets an empty `IpcBrowserOffer` reply. |
+| 66 | `MSG_BROWSER_OFFER_YOUTUBE_V1` | JSON YouTube offer with a selected adaptive itag → legacy raw `IpcBrowserOffer`. |
+| 67 | `MSG_BROWSER_OFFER_YOUTUBE_V2` | JSON YouTube SABR session offer; held in memory only. |
+| 68 | `MSG_CONFIG_GET_V1` | Empty → `uint32_t length` then `length` bytes of UTF-8 JSON (`{"ok":true,"version":N,"config":{...}}`). |
+| 69 | `MSG_CONFIG_SET_V1` | UTF-8 JSON body `{"base_version":N,"config":{...}}` → same length-prefixed JSON envelope. |
+| 70 | `MSG_CONFIG_SCHEMA_V1` | Reserved for schema-driven clients; not handled yet. |
+| 71 | `MSG_CONFIG_CHANGED_V1` | Event: JSON `{"ok":true,"version":N,"config":{...}}` sent to subscribed sockets after a successful set or reload. |
+| 72 | `MSG_UPDATE_STATUS_V1` | Empty → length-prefixed JSON update status (see below). Read-only; never touches the network. |
+| 73 | `MSG_UPDATE_CHECK_V1` | Optional JSON `{"force":true}` → length-prefixed JSON status. The daemon runs the fetch on a worker thread. |
+| 74 | `MSG_UPDATE_DOWNLOAD_V1` | Reserved for a daemon-driven verified download; the CLI path is `cdm update download`. Replies with `code="not_available"` in v19. |
+| 75 | `MSG_UPDATE_APPLY_V1` | Reserved for a daemon-driven apply/rollback; the CLI paths are `cdm update apply|rollback`. Replies with `code="not_available"` in v19. |
+| 76 | `MSG_UPDATE_AVAILABLE_V1` | Event: JSON status object sent to subscribed sockets once per newly available version. |
+
+### Update messages (v19)
+
+The daemon owns update policy, the feed fetch, the state file, and notifications; clients never contact the update feed directly. Types 72–76 use the same `uint32_t length` + UTF-8 JSON reply convention as the configuration messages. The status object is:
+
+```json
+{
+  "ok": true,
+  "checked": true,
+  "not_modified": false,
+  "available": true,
+  "notify": false,
+  "managed": true,
+  "can_apply": false,
+  "install_source": "deb",
+  "update_command": "sudo apt update && sudo apt upgrade cdm",
+  "current_version": "0.3.1-rc1",
+  "latest_version": "0.4.0",
+  "channel": "stable",
+  "mode": "notify",
+  "decision": "update",
+  "message": "a newer release is available",
+  "notes_url": "https://github.com/opu-hossain/cdm/releases/tag/v0.4.0",
+  "asset_url": "https://github.com/opu-hossain/cdm/releases/download/v0.4.0/cdm-0.4.0.deb",
+  "error": "",
+  "last_check": 1767225600,
+  "rollout": 100,
+  "kill_switch": false
+}
+```
+
+`decision` is one of `update`, `up_to_date`, `disabled`, `interval_pending`, `channel_mismatch`, `rollout_pending`, `pinned`, `skipped`, `unsupported`, `killed`, or `invalid`. `killed` means the release manifest set `kill_switch` and the whole release is paused; `rollout` stages it per installation. `managed` is true for deb/rpm/pacman/flatpak/snap installs, which the GUI must never try to replace. Verified download/apply/rollback is currently a CLI surface (`cdm update download|apply|rollback`), so `can_apply` remains false and `MSG_UPDATE_DOWNLOAD_V1` / `MSG_UPDATE_APPLY_V1` still return `{"ok":false,"code":"not_available",...}` in v19; wiring the GUI Install action is the remaining step. A second concurrent check returns `code="busy"`. Type 76 is emitted only when a check first observes a newer release (once per version), and the same version is recorded in `update-state.json` so a restart does not re-notify. The daemon's 30-second policy loop initiates checks only for package-managed and self-managed installs; source checkouts and unknown installs stay manual (`cdm update check` or the GUI's Check now).
+
+### Configuration messages (v18)
+
+The daemon is the only writer of `config.toml`. Clients read with `MSG_CONFIG_GET_V1` and write with `MSG_CONFIG_SET_V1`; both replies are a `uint32_t` byte length followed by that many bytes of JSON, not an `MsgHeader` frame. The envelope is `{"ok":true,"version":N,"config":{...}}` on success and `{"ok":false,"version":N,"code":"...","error":"..."}` on failure.
+
+`config` has the same grouping as the TOML file: `config_version` at the root, then `downloads` (`max_concurrent`, `default_directory`, `max_connections_per_download`, `user_agent`), `retry` (`max_attempts`, `base_delay_sec`, `max_delay_sec`), `throttle` (`max_speed_bytes_per_sec`), `timeouts` (`connect_sec`, `transfer_sec`), `post_actions`, `ui` (`clipboard_monitor`, `theme`), `security` (`scanner_command`, `scanner_args`), `log` (`level`, `categories`, `format`, `max_size_mb`, `max_files`), `update` (`mode`, `channel`, `check_interval_hours`, `base_url`, `pinned_version`), and `proxy` (`mode`, `url`, `username`, `has_password`). `config_version` is the on-disk schema version; it is not the runtime `version` used for optimistic concurrency. The proxy password is never returned; `has_password` reports whether one is stored. A set request may include `proxy.password` to replace it, and omitting the field preserves the stored value.
+
+`base_version` must equal the daemon's current `version`; a mismatch returns `code="version_conflict"` so two clients cannot overwrite each other silently. Missing groups or fields keep their current values. Successful sets are written through a same-directory temporary file, fsynced, renamed, and then published to daemon threads under one lock. `MSG_RELOAD_CONFIG` re-reads the file and also emits `MSG_CONFIG_CHANGED_V1` to subscribed sockets.
 
 `Queue` is defined in `src/core/download_record.h`: `uint32_t id`, NUL-terminated `name[128]`, `int priority` (IPC accepts 0–1000), `int max_concurrent` (0 = unlimited, otherwise 1–64), `schedule_start[6]` and `schedule_stop[6]` (`HH:MM` or empty), `post_action[16]`, `post_action_arg[512]`, and `int64_t created_at` (Unix seconds). These commands require protocol v5. List order is priority descending, then creation time and ID ascending. Each successful mutation emits type 6 (or paired type 33/type 6 for v2 subscribers) with download ID 0 and status `QUEUES_CHANGED`. A named queue deletion reassigns live downloads to default queue 1; persisted references become NULL and restore maps them to 1. `queue_id` is a JSON option in types 42 and 50; an invalid/nonexistent queue returns `REJECTED` without adding a download. The raw Queue payload follows the existing local native ABI convention.
 
-`IpcCategoryV1` in `src/platform/ipc_protocol.h` has native `uint32_t id`, NUL-terminated `name[128]`, `extensions[512]`, `default_dir[1024]`, and `int64_t created_at` (Unix seconds). Category and export messages are available only after negotiating their protocol versions; the current daemon advertises v15. JSON import is daemon-owned and writes the local SQLite history transactionally; ordinary JSON export is performed by the client using type 62 pages plus local settings.
+`IpcCategoryV1` in `src/platform/ipc_protocol.h` has native `uint32_t id`, NUL-terminated `name[128]`, `extensions[512]`, `default_dir[1024]`, and `int64_t created_at` (Unix seconds). Category and export messages are available only after negotiating their protocol versions; the current daemon advertises v19. JSON import is daemon-owned and writes the local SQLite history transactionally; ordinary JSON export is performed by the client using type 62 pages plus local settings.
 
 `IpcResult`: `OK=0`, `NOT_FOUND=1`, `REJECTED=2`, `ERROR=3` (`src/platform/ipc_protocol.h`). `MSG_LIST_ALL` and `MSG_LIST_PAGE` rows are **field-by-field**, not raw `DownloadListRecord`: `uint32_t id`, length-prefixed `url`, `dest_path`, `status`, and `float progress` (0–1). Type 36 uses that row layout plus `uint64_t total_size` at the end. `IPC_LIST_ALL_MAX=200` and `IPC_LIST_PAGE_MAX=500` are defined in `src/platform/ipc_socket.h`; listing uses database order, currently newest first (`src/platform/ipc_socket.c`, `src/persistence/db.c`). Old v2 daemons do not know types 35/36 and close the socket when sent one; reconnect and use type 9 when talking to such a daemon. The CLI requires type 36 to report daemon-recorded size and reports an unsupported-daemon error if it is unavailable. `MSG_GET_DETAILS` success data is length-prefixed `cookie`, `referrer`, `extra_headers`, `expected_sha256` strings, followed by `uint64_t speed_limit_bps` (bytes/second). Add options JSON accepts those same keys; `extra_headers` is newline-delimited. Malformed JSON is ignored rather than rejecting the download (`src/platform/ipc_socket.c`). URL capacity is 2048 bytes including NUL, destination 1024 including NUL (`src/platform/ipc_protocol.h`).
 

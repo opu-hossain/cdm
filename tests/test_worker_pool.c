@@ -1,6 +1,7 @@
 #include "../src/engine/worker_pool.h"
 #include "../src/platform/file_io.h"
 #include "../src/platform/thread.h"
+#include "../src/utils/log.h"
 #include <criterion/criterion.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -157,8 +158,51 @@ Test(worker_pool, single_worker_failure) {
   // Use a non‑routable address to force failure.
   WorkerPoolResult res =
       worker_pool_run("http://127.0.0.1:1/", ranges, 1, test_file, &total_bytes,
-                      &cancel, &pause, slots, 1024, NULL, NULL);
+                      &cancel, &pause, slots, 1024, NULL, NULL, 0);
   cr_assert(!res.all_succeeded);
+  unlink(test_file);
+}
+
+Test(worker_pool, failure_logs_redacted_url_and_download_context) {
+  char log_path[] = "/tmp/cdm-worker-log-XXXXXX";
+  int log_fd = mkstemp(log_path);
+  cr_assert_geq(log_fd, 0);
+  close(log_fd);
+  LogConfig log_config = {.level = "debug", .file = log_path,
+                          .stderr_copy = false};
+  LogInitOptions log_options = {.role = "tests", .config = &log_config};
+  cr_assert(log_init(&log_options));
+
+  const char *test_file = "/tmp/test_worker_pool_redact";
+  unlink(test_file);
+  cr_assert_eq(file_preallocate(test_file, 100), 0);
+  Range ranges[1] = {
+      {.start = 0, .end = 99, .resume_offset = 0, .whole_file = false}};
+  _Atomic uint64_t total_bytes = 0;
+  _Atomic bool cancel = false;
+  _Atomic bool pause = false;
+  _Atomic uint64_t *slots[1] = {NULL};
+
+  WorkerPoolResult result = worker_pool_run(
+      "http://user:pass@127.0.0.1:1/file.bin?sec=synthetic-secret#frag",
+      ranges, 1, test_file, &total_bytes, &cancel, &pause, slots, 0, NULL,
+      NULL, 42);
+  cr_assert_not(result.all_succeeded);
+  log_close();
+
+  FILE *file = fopen(log_path, "rb");
+  cr_assert_not_null(file);
+  char content[4096];
+  size_t read = fread(content, 1, sizeof(content) - 1, file);
+  content[read] = '\0';
+  cr_assert_eq(fclose(file), 0);
+  cr_assert_not_null(strstr(content, "[download=42]"));
+  cr_assert_not_null(strstr(content, "127.0.0.1:1/file.bin"));
+  cr_assert_null(strstr(content, "synthetic-secret"));
+  cr_assert_null(strstr(content, "user:pass"));
+  cr_assert_null(strstr(content, "frag"));
+
+  unlink(log_path);
   unlink(test_file);
 }
 
@@ -196,7 +240,8 @@ Test(worker_pool, rebalance_splits_remain_locked_and_cover_file) {
   char url[128];
   snprintf(url, sizeof(url), "http://127.0.0.1:%d/file", port);
   WorkerPoolResult result = worker_pool_run(
-      url, ranges, 2, path, &bytes, &cancel, &pause, progress, 0, NULL, pool);
+      url, ranges, 2, path, &bytes, &cancel, &pause, progress, 0, NULL, pool,
+      7);
   rebalance_pool_destroy(pool);
   atomic_store(&state.sampling, false);
   thrd_join(sampler, NULL);
