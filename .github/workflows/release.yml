@@ -241,9 +241,12 @@ jobs:
           set -euo pipefail
           package_path="${{ steps.package.outputs.path }}"
           dpkg-deb --info "$package_path" >/dev/null
-          dpkg-deb --contents "$package_path" | grep -q './usr/bin/cdm$'
-          dpkg-deb --contents "$package_path" | grep -q './usr/bin/cdm-gui$'
-          dpkg-deb --contents "$package_path" | grep -q './usr/bin/cdm_native_host$'
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          dpkg-deb --contents "$package_path" > "$listing"
+          grep -q './usr/bin/cdm$' "$listing"
+          grep -q './usr/bin/cdm-gui$' "$listing"
+          grep -q './usr/bin/cdm_native_host$' "$listing"
 
       - name: Upload DEB artifact
         uses: actions/upload-artifact@v4
@@ -316,9 +319,12 @@ jobs:
           set -euo pipefail
           package_path="${{ steps.package.outputs.path }}"
           rpm -qpi "$package_path" >/dev/null
-          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm'
-          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm-gui'
-          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm_native_host'
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          rpm -qpl "$package_path" > "$listing"
+          grep -qx '/usr/bin/cdm' "$listing"
+          grep -qx '/usr/bin/cdm-gui' "$listing"
+          grep -qx '/usr/bin/cdm_native_host' "$listing"
           rpm -qpR "$package_path" >/dev/null
 
       - name: Upload RPM artifact
@@ -385,8 +391,11 @@ jobs:
           new_path="cdm-${version}-linux-${arch}.pkg.tar.zst"
           mv "$package_path" "$new_path"
           pacman -Qpi "$new_path" >/dev/null
-          pacman -Qpl "$new_path" | grep -qx '/usr/bin/cdm'
-          pacman -Qpl "$new_path" | grep -qx '/usr/bin/cdm-gui'
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
+          pacman -Qpl "$new_path" > "$listing"
+          grep -qx '/usr/bin/cdm' "$listing"
+          grep -qx '/usr/bin/cdm-gui' "$listing"
 
       - name: Upload Arch artifact
         uses: actions/upload-artifact@v4
@@ -554,7 +563,7 @@ jobs:
             exit 1
           fi
           for suffix in .deb .rpm .pkg.tar.zst .tar.gz .AppImage; do
-            if ! find . -maxdepth 1 -name "cdm-*${suffix}" -print -quit | grep -q .; then
+            if [[ -z "$(find . -maxdepth 1 -name "cdm-*${suffix}" -print -quit)" ]]; then
               echo "::error::missing release asset with suffix ${suffix}"
               exit 1
             fi
