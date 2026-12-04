@@ -68,7 +68,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git fetch origin main --tags
+          # actions/checkout rewrites the pushed tag to a lightweight ref.
+          # Force-fetch so the annotated (and, for stable, signed) tag object
+          # is restored for verify-release-tag.py; the check itself only needs
+          # origin/main.
+          git fetch --force origin main --tags
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::Commit $GITHUB_SHA (ref $GITHUB_REF) is not on main. Refusing to publish a release from a non-main branch/commit."
             exit 1
