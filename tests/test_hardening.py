@@ -88,6 +88,9 @@ def check_version_policy() -> None:
         "0.0.1": "0.0.0",
         "1.4.2": "1.3.0",
         "2.0.1": "2.0.0",
+        "0.4.0-rc1": "0.3.0",
+        "1.4.2-rc1+build.5": "1.3.0",
+        "2.0.0-rc1": "2.0.0",
     }
     for version, expected in cases.items():
         result = subprocess.run(
