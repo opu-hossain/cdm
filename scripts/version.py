@@ -46,6 +46,12 @@ CHECKS = (
 )
 
 _BASE_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+# The product version may carry an RC or build suffix (`0.4.0-rc1`); the
+# support window is still derived from its MAJOR.MINOR line.
+_PRODUCT_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
 _FIELD_LINE_RE = re.compile(
     r"^(?P<indent>\s*)(?P<key>channel|version|rc|publish)(?P<sep>\s*=\s*)(?P<value>.*)$"
 )
@@ -62,7 +68,7 @@ def minimum_supported(version: str) -> str:
     ``0.x`` product, the minor component is the compatibility boundary, so the
     same rule applies to ``0.MINOR`` releases.
     """
-    match = _BASE_RE.match(version)
+    match = _PRODUCT_RE.match(version)
     if not match:
         raise VersionError("version must be MAJOR.MINOR.PATCH")
     major, minor, _patch = (int(part) for part in match.groups())
