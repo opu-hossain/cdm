@@ -127,24 +127,56 @@ jobs:
       - name: GUI smoke (Wayland)
         working-directory: cdm-gui
         run: |
-          sudo apt-get install -y --no-install-recommends weston
+          # GPUI requires a wl_seat. Weston's headless backend has no input
+          # devices, so its compositor exposes no seat and the client panics.
+          # Run Weston's X11 backend under Xvfb instead: the client still
+          # connects through Wayland, but the compositor provides a seat.
+          sudo apt-get install -y --no-install-recommends \
+            weston xvfb libxkbcommon-x11-0 libegl1 libgl1-mesa-dri
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           chmod 700 "$XDG_RUNTIME_DIR"
-          weston --backend=headless-backend.so --renderer=pixman \
+
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          xvfb_pid=$!
+          weston_pid=
+          cleanup() {
+            [ -z "$weston_pid" ] || kill "$weston_pid" 2>/dev/null || true
+            kill "$xvfb_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.1
+          done
+          test -S /tmp/.X11-unix/X99
+
+          DISPLAY=:99 weston --backend=x11-backend.so --renderer=pixman \
             --socket=cdm-ci --width=1280 --height=800 \
             --log=/tmp/weston.log &
           weston_pid=$!
-          trap 'kill "$weston_pid" 2>/dev/null || true' EXIT
           for _ in $(seq 1 50); do
             [ -S "$XDG_RUNTIME_DIR/cdm-ci" ] && break
             sleep 0.1
           done
-          test -S "$XDG_RUNTIME_DIR/cdm-ci"
+          if [ ! -S "$XDG_RUNTIME_DIR/cdm-ci" ]; then
+            echo "::error::Weston did not create the Wayland socket"
+            cat /tmp/weston.log
+            exit 1
+          fi
+
           set +e
-          env -u DISPLAY WAYLAND_DISPLAY=cdm-ci timeout 10s ./target/debug/cdm-gui
+          env -u DISPLAY WAYLAND_DISPLAY=cdm-ci timeout 10s \
+            ./target/debug/cdm-gui >/tmp/cdm-gui-wayland.log 2>&1
           status=$?
           set -e
-          test "$status" -eq 124
+          if [ "$status" -ne 124 ]; then
+            echo "::error::cdm-gui exited with $status under Weston"
+            tail -100 /tmp/cdm-gui-wayland.log
+            echo "--- weston ---"
+            tail -50 /tmp/weston.log
+            exit 1
+          fi
 
   fedora-rpm:
     name: Fedora 44 (RPM dry run)
