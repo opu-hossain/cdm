@@ -193,3 +193,32 @@ Test(hls, argument_error_buffers_and_resource_limits) {
   cr_assert_null(p.maps);
   free(text);
 }
+
+Test(hls, explicit_variant_selection_and_rendition_catalog) {
+  HlsPlaylist p = parse(
+      "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\","
+      "LANGUAGE=\"en\",URI=\"audio.m3u8\",DEFAULT=YES\n"
+      "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"sub\",NAME=\"Captions\","
+      "LANGUAGE=\"en\",URI=\"captions.m3u8\"\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360,"
+      "CODECS=\"avc1,mp4a\",AUDIO=\"aud\",SUBTITLES=\"sub\"\nlow.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=1280x720,"
+      "AUDIO=\"aud\",SUBTITLES=\"sub\"\nhigh.m3u8\n");
+  cr_assert_eq(p.variant_count, 2);
+  cr_assert_eq(p.audio_rendition_count, 1);
+  cr_assert_eq(p.subtitle_rendition_count, 1);
+  cr_assert_eq(p.variants[0].width, 640);
+  cr_assert_eq(p.variants[1].height, 720);
+  cr_assert_str_eq(p.variants[0].audio_group, "aud");
+  char error[128];
+  cr_assert_eq(hls_select_variant(&p, "v0.100", error, sizeof(error)), HLS_OK,
+               "%s", error);
+  cr_assert_str_eq(p.selected_url, "https://example.invalid/path/low.m3u8");
+  cr_assert_eq(hls_select_variant(&p, "v0.900", error, sizeof(error)),
+               HLS_INVALID);
+  cr_assert_str_eq(p.selected_url, "https://example.invalid/path/low.m3u8",
+               "stale selection must not change the current variant");
+  cr_assert_eq(hls_select_variant(&p, "v0.100|a0", error, sizeof(error)),
+               HLS_UNSUPPORTED);
+  hls_playlist_free(&p);
+}

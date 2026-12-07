@@ -29,6 +29,7 @@ async function verify(file, globalName, expectedBrowser) {
   let menuListener;
   const menuItems = [];
   const messages = [];
+  const hellos = [];
   const canceled = [];
   const badges = [];
   let granted = true;
@@ -43,7 +44,8 @@ async function verify(file, globalName, expectedBrowser) {
   const port = {
     postMessage(message) {
       wireMessages.push(message);
-      if (message.type === "set_site_exclusions") configurations.push(message);
+      if (message.type === "hello") hellos.push(message);
+      else if (message.type === "set_site_exclusions") configurations.push(message);
       else messages.push(message);
     },
     onMessage: { addListener(listener) { nativeListener = listener; } },
@@ -140,6 +142,8 @@ async function verify(file, globalName, expectedBrowser) {
     vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "youtube_probe.js"), "utf8"), sandbox);
   if (globalName === "browser")
     vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "youtube_sabr_capture.js"), "utf8"), sandbox);
+  if (globalName === "browser")
+    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "media_manifest.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
   assert.equal(vm.runInContext("typeof cdmLog", sandbox), "object");
   assert.equal(vm.runInContext("typeof cdmLog.debug", sandbox), "function");
@@ -158,8 +162,8 @@ async function verify(file, globalName, expectedBrowser) {
   await installListener();
   assert.equal(menuItems.length, 2, "install/update must replace menu items");
   assert(headerOptions.includes("requestHeaders"));
-  assert.equal(headerOptions.includes("extraHeaders"),
-               expectedBrowser === "chromium");
+  assert.equal(headerOptions.includes("extraHeaders"), true,
+    `${expectedBrowser} must attempt rich header observation`);
   await downloadListener({ id: 7, state: "in_progress",
     url: "https://example.invalid/file.zip", filename: "/tmp/file.zip",
     totalBytes: 120, referrer: "https://example.invalid/" });
@@ -169,6 +173,9 @@ async function verify(file, globalName, expectedBrowser) {
   assert.equal(messages[0].filename, "file.zip");
   assert.equal(messages[0].browser, expectedBrowser);
   assert.equal(messages[0].request_id, "browser-test-request");
+  assert.equal(hellos.length, 1);
+  assert.equal(hellos[0].protocol, 1);
+  assert.equal(hellos[0].browser, expectedBrowser);
   assert.equal(permissionRequests.length, 0);
   assert.equal(cookieReads, 0);
   assert.equal(messages[0].cookie, undefined);
@@ -258,10 +265,11 @@ async function verify(file, globalName, expectedBrowser) {
   nativeListener({ type: "offer_registered", request_id: "browser-test-request" });
   assert.equal(badges.at(-1), "ON");
   assert.equal(typeof disconnectListener, "function");
+  let nextAutomaticId = 30;
   async function automatic(item, expected) {
     const before = messages.length;
     const cancels = canceled.length;
-    await downloadListener({id: 30, state: "in_progress",
+    await downloadListener({id: nextAutomaticId++, state: "in_progress",
       url: "https://example.invalid/file.zip", totalBytes: 128, ...item});
     assert.equal(messages.length - before, expected ? 1 : 0, JSON.stringify(item));
     assert.equal(canceled.length - cancels, expected ? 1 : 0);
@@ -308,7 +316,8 @@ async function verify(file, globalName, expectedBrowser) {
   assert.equal(messages.length, explicit + 1);
   assert.equal(messages.at(-1).automatic, false);
   assert.equal(configurations.at(-1).sites[0], "*.example.invalid");
-  assert.equal(wireMessages[0].type, "set_site_exclusions");
+  assert.equal(wireMessages.find(message => message.type === "set_site_exclusions").type,
+    "set_site_exclusions");
   assert.equal(wireMessages.at(-2).type, "set_site_exclusions");
   siteExclusions = ["sub.example.invalid"];
   await automatic({}, true);
@@ -424,8 +433,9 @@ async function verify(file, globalName, expectedBrowser) {
     7, 0, youtubePage);
   assert.equal(adaptiveRows.length, 2);
   assert.equal(adaptiveRows[1].quality, "2160p");
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab",
-    id: adaptiveRows[1].id}, 7, 0, youtubePage)).ok, true);
+  const adaptiveOffer = await callTabRuntime({type: "cdm_media_offer_tab",
+    id: adaptiveRows[1].id}, 7, 0, youtubePage);
+  assert.equal(adaptiveOffer.ok, true, JSON.stringify(adaptiveOffer));
   assert.equal(messages.at(-1).youtube_itag, 401);
   assert.equal(messages.at(-1).youtube_height, 2160);
   assert.equal(messages.at(-1).youtube_sabr_url,
@@ -435,9 +445,12 @@ async function verify(file, globalName, expectedBrowser) {
   assert.equal(messages.at(-1).url, youtubePage);
   assert.equal(messages.at(-1).filename, "Fixture video 2160p.mp4");
   tabUpdatedListener(7, {url: "https://www.youtube.com/watch?v=another1234"});
-  assert.equal((await callTabRuntime({type: "cdm_youtube_formats_tab"},
-    7, 0, youtubePage)).length, 1,
-    "navigation must not reuse another video's playback authorization");
+  const afterNavigation = await callTabRuntime({type: "cdm_youtube_formats_tab"},
+    7, 0, youtubePage);
+  assert.equal(afterNavigation.length, 2,
+    "adaptive metadata stays visible after navigation without reusing authorization");
+  assert.equal(afterNavigation.at(-1).refreshRequired, true,
+    "navigation must require fresh playback authorization");
   youtubeAdaptive = false;
   youtubeMediaUrl = "https://127.0.0.1/private?token=fixture";
   assert.equal((await callTabRuntime({type: "cdm_youtube_formats_tab"}, 7, 0,
@@ -480,9 +493,11 @@ async function verify(file, globalName, expectedBrowser) {
     await mediaListener(item);
   assert.equal((await callRuntime({type: "cdm_media_list"})).length, 3);
   siteExclusions = ["*.example.invalid"];
+  storageListener({siteExclusions: {newValue: siteExclusions}}, "sync");
   await mediaListener({...response, url: "https://example.invalid/excluded.mpd"});
   assert.equal((await callRuntime({type: "cdm_media_list"})).length, 3);
   siteExclusions = undefined;
+  storageListener({siteExclusions: {newValue: siteExclusions}}, "sync");
   for (let i = 0; i < 80; i++)
     await mediaListener({...response, url: `https://example.invalid/segment-${i}.mp4`});
   candidates = await callRuntime({type: "cdm_media_list"});
@@ -644,6 +659,86 @@ async function verifyOptions(file, globalName) {
     filters.normalize({mimeAllow: ["*/*"]})), "");
 }
 
+async function verifyEarlyInterception(file) {
+  let earlyListener, createdListener, nativeListener, actionListener;
+  const order = [], offers = [], erased = [], restored = [];
+  let cookieReads = 0, suggests = 0;
+  const port = {
+    postMessage(message) {
+      if (message.type === "download_offer") {
+        offers.push(message);
+        order.push("offer");
+      }
+    },
+    onMessage: {addListener(listener) { nativeListener = listener; }},
+    onDisconnect: {addListener() {}}
+  };
+  const api = {
+    action: {setTitle() {}, setBadgeText() {}, setBadgeBackgroundColor() {},
+      onClicked: {addListener(listener) { actionListener = listener; }}},
+    downloads: {
+      onCreated: {addListener(listener) { createdListener = listener; }},
+      onDeterminingFilename: {addListener(listener) { earlyListener = listener; }},
+      cancel(id) { order.push(`cancel:${id}`); return Promise.resolve(); },
+      erase(query) { erased.push(query.id); return Promise.resolve(); },
+      download(options) { restored.push(options); return Promise.resolve(99); }
+    },
+    cookies: {getAll() { cookieReads++; order.push("cookies"); return Promise.resolve([]); }},
+    storage: {sync: {get() { return Promise.resolve({}); }, set() { return Promise.resolve(); }},
+      onChanged: {addListener() {}}},
+    runtime: {connectNative() { return port; },
+      getManifest() { return {version: "test"}; },
+      getURL: name => `extension://cdm/${name}`,
+      onInstalled: {addListener() {}}, onMessage: {addListener() {}}},
+    permissions: {request() { return Promise.resolve(true); },
+      contains() { return Promise.resolve(true); }, remove() { return Promise.resolve(true); },
+      onAdded: {addListener() {}}, onRemoved: {addListener() {}}},
+    contextMenus: {onClicked: {addListener() {}}},
+    scripting: {getRegisteredContentScripts() { return Promise.resolve([]); },
+      registerContentScripts() { return Promise.resolve(); },
+      unregisterContentScripts() { return Promise.resolve(); },
+      executeScript() { return Promise.resolve([]); }},
+    webRequest: {
+      onBeforeRequest: {addListener() {}}, onHeadersReceived: {addListener() {}},
+      onSendHeaders: {addListener() {}}
+    }
+  };
+  const sandbox = vm.createContext({chrome: api, URL, TextEncoder, console,
+    crypto: {randomUUID: () => "early-request"},
+    importScripts(...names) {
+      for (const name of names)
+        vm.runInContext(fs.readFileSync(path.join(path.dirname(file), name), "utf8"), sandbox);
+    }});
+  vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
+  assert.equal(typeof earlyListener, "function");
+  assert.equal(typeof createdListener, "function");
+  await actionListener({url: "https://example.invalid/page"});
+  const first = {id: 7, state: "in_progress", url: "https://example.invalid/early.zip",
+    filename: "early.zip", totalBytes: 100};
+  assert.equal(earlyListener(first, () => { suggests++; }), false);
+  assert.equal(suggests, 1);
+  assert.equal(order[0], "cancel:7");
+  assert.equal(cookieReads, 0, "early cancel must precede all cookie/header work");
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(offers.length, 1);
+  assert(order.indexOf("cancel:7") < order.indexOf("cookies"));
+  nativeListener({type: "offer_registered", request_id: "early-request", offer_id: 1});
+  assert.deepEqual(erased, [7]);
+  await createdListener(first);
+  assert.equal(offers.length, 1, "onCreated must not duplicate early interception");
+  const second = {id: 8, state: "in_progress", url: "https://example.invalid/rejected.zip",
+    filename: "rejected.zip", totalBytes: 100};
+  earlyListener(second, () => {});
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(offers.length, 2);
+  nativeListener({type: "error", request_id: "early-request", error: "rejected"});
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].url, second.url);
+  assert.equal(erased.length, 1, "a rejected offer must not erase the browser entry");
+}
+
 async function verifyWithoutOptionalWebRequest(file, globalName) {
   let downloadListener;
   let permissionListener;
@@ -669,11 +764,13 @@ async function verifyWithoutOptionalWebRequest(file, globalName) {
   };
   const sandbox = vm.createContext({[globalName]: api, URL, TextEncoder, console,
     crypto: {randomUUID() { return "optional-api-fixture"; }},
-    importScripts(name) {
-      vm.runInContext(fs.readFileSync(path.join(path.dirname(file), name), "utf8"), sandbox);
+    importScripts(...names) {
+      for (const name of names)
+        vm.runInContext(fs.readFileSync(path.join(path.dirname(file), name), "utf8"), sandbox);
     }});
-  if (globalName === "browser")
-    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "filters.js"), "utf8"), sandbox);
+  for (const dependency of globalName === "browser"
+      ? ["filters.js", "youtube_probe.js", "youtube_sabr_capture.js", "media_manifest.js"] : [])
+    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), dependency), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
   assert.equal(typeof downloadListener, "function",
     "automatic downloads must register without optional webRequest permission");
@@ -917,6 +1014,9 @@ for (const file of [process.argv[2], process.argv[3]]) {
   assert(manifest.permissions.includes("storage"));
   assert(manifest.permissions.includes("scripting"));
   assert.equal(manifest.options_ui.page, "options.html");
+  assert.equal(manifest.action.default_popup, "popup.html");
+  for (const name of ["popup.html", "popup.js", "popup.css", "media_manifest.js"])
+    assert(fs.existsSync(path.join(path.dirname(file), name)), name);
   assert(fs.existsSync(path.join(path.dirname(file), "options.html")));
   assert(fs.readFileSync(path.join(path.dirname(file), "options.html"), "utf8")
     .includes('id="verboseLogs"'));
@@ -928,6 +1028,7 @@ for (const file of [process.argv[2], process.argv[3]]) {
 Promise.all([
   verify(process.argv[2], "chrome", "chromium"),
   verify(process.argv[3], "browser", "firefox"),
+  verifyEarlyInterception(process.argv[2]),
   verifyWithoutOptionalWebRequest(process.argv[2], "chrome"),
   verifyWithoutOptionalWebRequest(process.argv[3], "browser"),
   verifyOptions(process.argv[2], "chrome"),

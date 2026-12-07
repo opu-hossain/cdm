@@ -163,7 +163,8 @@ def main(host: str) -> None:
             ("hls", 9, False, False, False), ("video", 15, False, True, False),
             ("video", 16, False, True, False),
             ("video", 16, False, True, True),
-            ("video", 17, False, True, True)):
+            ("video", 17, False, True, True),
+            ("hls", 20, True, False, False)):
         with tempfile.TemporaryDirectory(prefix="cdm-host-context-") as root:
             runtime = Path(root) / "runtime"
             runtime.mkdir(mode=0o700)
@@ -226,6 +227,8 @@ def main(host: str) -> None:
             if playback:
                 payload.update(youtube_sabr_url="https://rr1.googlevideo.com/videoplayback?sabr=1",
                                youtube_request="A" * 18000, youtube_height=2160)
+            if media == "hls" and version == 20:
+                payload["selection"] = {"video": "v0.1000", "audio": "", "subtitle": ""}
             result = subprocess.run([host], input=frame(json.dumps(configuration).encode()) +
                                     frame(json.dumps(payload).encode()),
                                     env=env, capture_output=True, timeout=5)
@@ -248,7 +251,9 @@ def main(host: str) -> None:
                 assert "Update cdm daemon" in replies[1]["error"], replies
                 continue
             assert observed, result.stderr.decode(errors="replace")
-            assert observed[0][0] == (67 if playback else 66 if youtube else 56), observed
+            expected_type = (80 if media == "hls" and version == 20 else
+                             67 if playback else 66 if youtube else 56)
+            assert observed[0][0] == expected_type, observed
             if youtube:
                 assert observed[0][1]["youtube_itag"] == 401, observed
             if playback:
@@ -256,6 +261,8 @@ def main(host: str) -> None:
                 assert observed[0][1]["youtube_request"] == payload["youtube_request"]
             if media:
                 assert observed[0][1]["kind"] == media, observed
+            if media == "hls" and version == 20:
+                assert observed[0][1]["selection"]["video"] == "v0.1000", observed
             assert all(observed[0][1].get(key, "") == payload.get(key, "")
                        for key in ("cookie", "user_agent", "referer")), observed
             replies = decode_frames(result.stdout)

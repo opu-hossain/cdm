@@ -209,3 +209,40 @@ Test(dash, additional_xml_and_resource_guards) {
                     '/', 'M', 'P', 'D', '>', 0};
   reject(invalid, DASH_INVALID);
 }
+
+Test(dash, explicit_video_audio_and_stale_selection) {
+  const char *xml =
+      "<MPD mediaPresentationDuration='PT5S'><Period>"
+      "<AdaptationSet mimeType='video/mp4'><SegmentTemplate timescale='1' "
+      "duration='1' initialization='$RepresentationID$/init' "
+      "media='$RepresentationID$/segment-$Number$'/><Representation id='low' "
+      "bandwidth='10' width='640' height='360'/><Representation id='high' "
+      "bandwidth='20' width='1280' height='720'/></AdaptationSet>"
+      "<AdaptationSet contentType='audio'><Representation id='audio' "
+      "bandwidth='5'><SegmentList timescale='1' duration='1'>"
+      "<SegmentURL media='audio.m4s'/></SegmentList></Representation>"
+      "</AdaptationSet></Period></MPD>";
+  DashManifest m = {0};
+  char error[128];
+  cr_assert_eq(dash_parse_selected(xml, strlen(xml),
+                                   "https://example.invalid/main.mpd",
+                                   "v0.10|a0", &m, error, sizeof(error)),
+               DASH_OK, "%s", error);
+  cr_assert_eq(m.video_catalog_count, 2);
+  cr_assert_eq(m.audio_catalog_count, 1);
+  cr_assert_str_eq(m.video.representation_id, "low");
+  cr_assert_eq(m.video_catalog[0].height, 360);
+  cr_assert_str_eq(m.audio.representation_id, "audio");
+  cr_assert_str_eq(m.selection, "v0.10|a0");
+  dash_manifest_free(&m);
+  cr_assert_eq(dash_parse_selected(xml, strlen(xml),
+                                   "https://example.invalid/main.mpd",
+                                   "v0.11|a0", &m, error, sizeof(error)),
+               DASH_INVALID);
+  cr_assert_null(m.video.segments);
+  cr_assert_null(m.audio.segments);
+  cr_assert_eq(dash_parse_selected(xml, strlen(xml),
+                                   "https://example.invalid/main.mpd", "s0",
+                                   &m, error, sizeof(error)),
+               DASH_UNSUPPORTED);
+}

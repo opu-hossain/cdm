@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Core Download Manager</title>
+<link rel="stylesheet" href="popup.css">
+<body>
+<header><strong>cdm</strong><span id="connection" role="status">Connecting…</span><button id="options" class="quiet" type="button">Options</button></header>
+<main>
+  <section aria-labelledby="downloads-title">
+    <div class="section-title"><h1 id="downloads-title">Downloads</h1><button id="refresh-downloads" class="quiet" type="button">Refresh</button></div>
+    <div id="downloads" class="rows"></div>
+    <p id="downloads-empty" class="muted">No active or recent downloads.</p>
+  </section>
+  <section aria-labelledby="media-title">
+    <div class="section-title"><h2 id="media-title">Media on this tab</h2><button id="refresh-media" class="quiet" type="button">Detect</button></div>
+    <div id="media" class="rows"></div>
+    <p id="media-empty" class="muted">Play a video to detect downloadable media.</p>
+  </section>
+  <section aria-labelledby="site-title">
+    <h2 id="site-title">This site</h2>
+    <p id="origin" class="muted origin">No HTTP site selected</p>
+    <label>Automatic capture<select id="site-mode"><option value="ask">Ask</option><option value="always">Always capture</option><option value="never">Never</option></select></label>
+    <label class="check"><input id="session" type="checkbox"> Share browser cookies and request context</label>
+    <label class="check"><input id="authorization" type="checkbox"> Include Authorization headers</label>
+    <p class="muted">Session and authorization choices never store secret values. Authorization requires separate consent.</p>
+  </section>
+</main>
+<div id="status" role="status" aria-live="polite"></div>
+<script src="popup.js"></script>
+</body>
+</html>

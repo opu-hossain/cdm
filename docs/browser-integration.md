@@ -1,23 +1,30 @@
 # Browser integration
 
-cdm offers HTTP(S) browser downloads to a native host and a confirmation popup.
-Automatic interception applies the extension's filters and exclusions first;
-only allowed downloads are canceled in the browser. Cancellation is best effort
-and can leave a partial browser file. Link/page **Download with cdm** menu choices
-use the same confirmation flow without canceling browser downloads.
+cdm offers HTTP(S) browser downloads to a native host and the Rust GPUI
+confirmation window. Chromium uses `downloads.onDeterminingFilename` for early
+interception, with `onCreated` as fallback; Firefox uses `onCreated`. Filters and
+per-site Ask/Always/Never policy are evaluated before cancellation. Cancellation
+starts before cookie/header lookup; an accepted offer is erased from browser
+history, while a rejected/failed offer is restored exactly once. Partial files
+created before cancellation are not guaranteed to be deleted. Link/page
+**Download with cdm** menu choices never cancel browser downloads.
 
-URL-only offers are the default. Click the extension action on a site to enable
-browser-session capture for that origin; the browser requests optional cookie,
-webRequest, and site permissions. Click again to disable it. Cookie, User-Agent,
-and Referer capture is bounded and best effort; ambiguous request correlation,
-incognito, or unavailable permissions omit context. Authorization headers,
-POST bodies, Blob/data URLs, and browser-internal URLs are unsupported.
+URL-only offers are the default. In the toolbar popup, enable browser-session
+capture per origin; the browser requests optional cookie, webRequest, and site
+permissions. Cookie, User-Agent, Referer, Origin, and Accept capture is bounded
+and best effort. Authorization requires a separate per-origin opt-in. Ambiguous
+correlation, incognito, or unavailable permissions omit context. POST bodies,
+Blob/data URLs, and browser-internal URLs are unsupported.
 
 Captured values stay in memory and are not saved in SQLite, logs, or sync
-settings. A persisted presence marker makes affected downloads require a fresh
-confirmed browser offer after daemon restart. Captured context is not forwarded
-through redirects; re-offer the final URL. The popup reports header presence
-without exposing values. See [browser-context.md](browser-context.md).
+settings. Only non-secret site policy persists in browser settings. A presence
+marker makes affected downloads require a fresh confirmed browser offer after
+daemon restart. Captured context is not forwarded through redirects; re-offer
+the final URL. The GPUI offer window reports header presence without exposing
+values and provides filename/folder editing, media selection, duplicate state,
+progress/speed/ETA, refresh, cancel, and open actions. The legacy SDL popup is
+used only as a core-only compatibility fallback. See
+[browser-context.md](browser-context.md).
 
 ## Install Chrome or Chromium
 
@@ -102,6 +109,22 @@ and Snap registration are not covered by these flags. See installer source
 comments for the researched path references. Real browser handshakes remain
 unverified for the four added flags in this environment.
 
+## Toolbar, handshake, and progress
+
+The action opens a toolbar popup with active/recent downloads, byte progress,
+speed/ETA, pause/resume/cancel/open controls, current-tab media and supported
+track choices, and per-site automation/session/Authorization controls. Badge
+count and single-download percentage update from daemon events. Options remains
+available for global filters and media detection.
+
+On connection the extension sends native `{type:"hello",protocol:1,...}`. The
+host responds with host/daemon versions and capability names. Hello-capable
+clients use one persistent v2 progress socket and a v20 offer-event
+subscription, with reconnect reconciliation; legacy clients retain the old
+polling behavior. `list_downloads` reads daemon-owned snapshots and
+`download_command` performs queue actions through IPC. No queue is duplicated in
+browser storage.
+
 ## Automatic interception settings
 
 Open the extension's options page. `storage.sync` stores configuration only:
@@ -167,8 +190,11 @@ installation never edits a browser profile automatically.
   the host manifest path and extension ID match the installed extension.
 - **Host not found or access denied:** rerun `cdm browser install` with the
   correct browser flag and ID. Restart the browser after registering the host.
-- **Popup cannot open:** cdm needs a graphical desktop session for SDL2. Run
-  the daemon and browser as the same user and check
+- **Popup cannot open:** cdm needs a graphical desktop session and a matching
+  `cdm-gui` beside `cdm_native_host` (or `CDM_GUI_BINARY`). Wayland/Hyprland
+  should treat the offer as a normal resizable utility window; float it with a
+  window rule if desired. The legacy SDL fallback requires SDL2. Run the daemon
+  and browser as the same user and check
   `~/.local/state/cdm/daemon.log`, `native-host.log`, and
   `browser-popup.log` for IPC or download errors.
 - **Browser still has a partial file:** the browser may start writing before
@@ -181,7 +207,7 @@ installation never edits a browser profile automatically.
   restarts. Reload it through `about:debugging` or install a signed package.
 
 Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
-`contextMenus`, and `storage`. Optional `cookies`, `webRequest`, and HTTP(S)
+`contextMenus`, `storage`, and `scripting`. Optional `cookies`, `webRequest`, and HTTP(S)
 host access are requested only by the site-specific user gesture. Extension
 context enablement and correlated headers are session memory, not sync settings.
 

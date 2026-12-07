@@ -11,6 +11,7 @@ mod commands;
 mod dialogs;
 mod forms;
 mod menu;
+mod offer;
 mod root;
 mod settings;
 mod sidebar;
@@ -45,6 +46,12 @@ pub(crate) const FONT_FAMILY: &str = "Inter";
 /// Family for aligned numeric data, resolved from the bundled
 /// `assets/fonts/JetBrainsMono-*.ttf` faces.
 pub(crate) const MONO_FONT_FAMILY: &str = "JetBrains Mono";
+
+/// Open one focused browser-offer utility window. The native host has already
+/// ensured the daemon exists, so this path never starts the manager or daemon.
+pub fn run_offer(offer_id: u32) -> Result<(), String> {
+    offer::run(offer_id)
+}
 
 /// Starts the GPUI Kit application and opens the main window.
 pub fn run() {

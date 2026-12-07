@@ -378,6 +378,8 @@ add_executable(cdm_native_host
 )
 downloadmgr_enable_warnings(cdm_native_host)
 downloadmgr_enable_sanitizer(cdm_native_host)
+target_include_directories(cdm_native_host PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 target_link_libraries(cdm_native_host PRIVATE downloadmgr_core)
 
@@ -392,6 +394,11 @@ add_custom_target(browser_extension_validate ALL
             browser/chromium/youtube_probe.js browser/firefox/youtube_probe.js
             browser/chromium/youtube_sabr_capture.js
             browser/firefox/youtube_sabr_capture.js
+            browser/chromium/background.js browser/firefox/background.js
+            browser/chromium/media_manifest.js browser/firefox/media_manifest.js
+            browser/chromium/popup.html browser/firefox/popup.html
+            browser/chromium/popup.js browser/firefox/popup.js
+            browser/chromium/popup.css browser/firefox/popup.css
     VERBATIM
 )
 
@@ -418,6 +425,11 @@ foreach(_browser IN ITEMS chromium firefox)
                 browser/${_browser}/media_overlay.js
                 browser/${_browser}/youtube_probe.js
                 browser/${_browser}/youtube_sabr_capture.js
+                browser/${_browser}/background.js
+                browser/${_browser}/media_manifest.js
+                browser/${_browser}/popup.html
+                browser/${_browser}/popup.js
+                browser/${_browser}/popup.css
                 cmake/BundleBrowserExtension.py
         VERBATIM
     )

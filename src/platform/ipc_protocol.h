@@ -77,12 +77,23 @@ typedef enum {
   MSG_UPDATE_DOWNLOAD_V1 = 74,  // reserved for verified download (phase 4)
   MSG_UPDATE_APPLY_V1 = 75,     // reserved for apply/rollback (phase 4)
   MSG_UPDATE_AVAILABLE_V1 = 76, // event: JSON status when a release appears
+  /* Browser offer subscriptions use the unchanged raw IpcBrowserOffer payload.
+   * Media catalogs and v3 confirmations use bounded JSON envelopes. */
+  MSG_BROWSER_OFFER_SUBSCRIBE_V1 = 77, // empty request; raw offer events follow
+  MSG_BROWSER_OFFER_EVENT_V1 = 78, // event: raw IpcBrowserOffer, secrets redacted
+  MSG_BROWSER_MEDIA_INFO_V1 = 79, // uint32 offer ID -> length-prefixed JSON
+  MSG_BROWSER_OFFER_MEDIA_V3 = 80, // JSON offer with optional media selection
+  MSG_BROWSER_CONFIRM_MEDIA_V1 = 81, // JSON destination/selection -> IpcAddResponse
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 19
+#define IPC_PROTOCOL_VERSION 20
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u
 #define IPC_BROWSER_HAS_REFERER 4u
+#define IPC_BROWSER_HAS_EXTRA_HEADERS 8u
+#define IPC_BROWSER_HAS_AUTHORIZATION 16u
+#define IPC_BROWSER_HAS_ORIGIN 32u
+#define IPC_BROWSER_HAS_ACCEPT 64u
 typedef struct {
   char id[64]; // retired site format ID; kept for wire compatibility
   char label[128]; // display only; browser supplied

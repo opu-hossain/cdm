@@ -38,9 +38,8 @@ int spawn_post_action(const char *action, const char *argument) {
   return 0;
 }
 
-/* Scheduler tests replace the engine and never create HLS staging files. */
-void hls_discard_state(const char *destination) { (void)destination; }
-void dash_discard_state(const char *destination) { (void)destination; }
+/* Scheduler tests replace the engine and never create HLS staging files. The
+ * real media cleanup symbols are linked but never invoked by these tests. */
 
 int engine_run_download(struct Download *d) {
   atomic_fetch_add(&engine_runs, 1);

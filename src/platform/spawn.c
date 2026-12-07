@@ -72,6 +72,23 @@ int spawn_browser_popup_detached(const char *exe_path, unsigned int offer_id) {
   return 0;
 }
 
+int spawn_rust_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  memset(&pi, 0, sizeof(pi));
+  char cmdline[1200];
+  snprintf(cmdline, sizeof(cmdline), "\"%s\" --offer %u", gui_path, offer_id);
+  BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
+                           DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                           NULL, NULL, &si, &pi);
+  if (!ok) return -1;
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+  return 0;
+}
+
 void spawn_media_tools_init(void) {}
 bool spawn_ffmpeg_available(void) { return false; }
 int spawn_ffmpeg_remux(const char *input, const char *output,
@@ -386,7 +403,8 @@ int spawn_daemon_detached(const char *exe_path) {
   return 0;
 }
 
-int spawn_browser_popup_detached(const char *exe_path, unsigned int offer_id) {
+static int spawn_offer_popup_detached(const char *exe_path, unsigned int offer_id,
+                                      bool rust_gui) {
   int ready_pipe[2];
   if (pipe(ready_pipe) != 0)
     return -1;
@@ -417,8 +435,11 @@ int spawn_browser_popup_detached(const char *exe_path, unsigned int offer_id) {
       }
       char id[16];
       snprintf(id, sizeof(id), "%u", offer_id);
-      execl(exe_path, exe_path, "browser-popup", "--offer", id,
-            (char *)NULL);
+      if (rust_gui)
+        execl(exe_path, exe_path, "--offer", id, (char *)NULL);
+      else
+        execl(exe_path, exe_path, "browser-popup", "--offer", id,
+              (char *)NULL);
       _exit(127);
     }
     close(ready_pipe[1]);
@@ -441,6 +462,14 @@ int spawn_browser_popup_detached(const char *exe_path, unsigned int offer_id) {
     ready = (int)read(ready_pipe[0], &marker, 1);
   close(ready_pipe[0]);
   return ready == 1 && marker == 'R' ? 0 : -1;
+}
+
+int spawn_rust_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
+  return spawn_offer_popup_detached(gui_path, offer_id, true);
+}
+
+int spawn_browser_popup_detached(const char *exe_path, unsigned int offer_id) {
+  return spawn_offer_popup_detached(exe_path, offer_id, false);
 }
 
 /* Presence is immutable after call_once; no mutable path lookup during jobs. */

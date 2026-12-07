@@ -14,7 +14,8 @@ the toggle off stops collection immediately and clears extension-side pending
 context. Do not persist the toggle as a blanket host permission grant beyond
 what the browser stores; revocation must be handled on each offer.
 
-Data path: browser `downloads.onCreated` + observed request headers → extension
+Data path: Chromium `downloads.onDeterminingFilename` (with `onCreated` fallback)
+or Firefox `downloads.onCreated` + observed request headers → extension
 offer JSON → native messaging host → daemon versioned browser-offer IPC →
 daemon-owned pending offer → explicit popup confirmation → ephemeral per-download
 context → curl request → zero/clear on finalization, cancellation, error, or
@@ -28,6 +29,16 @@ hold cookies, User-Agent, or Referer captured by this feature.
 | Cookie | `cookies.getAll({url})` for the offered URL after grant; UTF-8 bytes capped at 4096 | Build one `Cookie: name=value; …` header, reject CR/LF and oversize. Do not include unrelated domains or duplicate an observed Cookie header. |
 | User-Agent | Matching `webRequest.onSendHeaders` header; 256 bytes | Forward as curl's User-Agent only for this download. If unavailable, use cdm's configured default. |
 | Referer | Matching `webRequest.onSendHeaders` header, falling back to `downloadItem.referrer`; 2048 bytes | Forward as curl Referer only. Preserve the original HTTP spelling in JSON (`referer`); map explicitly to cdm's `referrer` field. |
+| Origin | Matching request header; 512 bytes | Sent only with site-session consent and validated like other fields. |
+| Accept | Matching request header; 1024 bytes | Sent only with site-session consent. |
+| Authorization | Matching request header; 4096 bytes | Requires a **separate per-origin opt-in**, never just the cookie/session toggle. Never logged, displayed, or persisted. |
+
+Chromium reads base and `partitionKey.topLevelSite` cookies when a top-level site
+is known; a failed partition-specific read does not fall back to a different
+cookie identity. Firefox maps a correlated `cookieStoreId` to the cookie API's
+`storeId`. Header listeners try `extraHeaders` and explicitly fall back to
+`requestHeaders` on Firefox builds that reject it. Incognito offers never supply
+context.
 
 Correlate `onSendHeaders` with the `downloads` offer by browser request ID or a
 bounded URL/time lookup; do not attach headers from a different tab, redirect,
@@ -39,7 +50,7 @@ third-party rules, redirects, and browser-restricted headers can differ.
 
 Current native messages are length-prefixed JSON with a 1 MiB frame cap
 (`src/native_host/main_host.c:19,70`). Daemon IPC browser-offer JSON is capped at
-16 KiB (`src/platform/ipc_protocol.h:82`); reject an oversize context before
+32 KiB (`IPC_MAX_FRAME_SIZE = 32768` in `src/platform/ipc_protocol.h`); reject an oversize context before
 sending to the daemon rather than truncate it. Validate UTF-8/string type,
 per-field byte caps, no NUL/CR/LF in header values, and the combined serialized
 frame. Existing `IpcBrowserOffer` is a raw-wire reply struct
@@ -84,7 +95,7 @@ tests do not print real values.
 
 Required tests for tasks 3.1.2–3.1.4: permissions refused/off produce no
 context; matched request fields are forwarded; unmatched/oversize/CRLF values
-are dropped or rejected; native 1 MiB and daemon 16 KiB limits are enforced;
+are dropped or rejected; native 1 MiB and daemon 32 KiB limits are enforced;
 popup shows presence only; confirm applies context to curl; dismiss, expiry,
 completion, cancellation, and restart clear it; SQLite and logs contain no
 browser-captured sentinel. Use only `127.0.0.1` test servers and fake tokens.
@@ -97,7 +108,8 @@ API references: [Chrome optional permissions](https://developer.chrome.com/docs/
 
 IPC v8 uses type 56 JSON for contextual offers and the unchanged raw offer
 reply with an empty `referrer`. Type 57 takes a native `uint32_t` offer ID and
-returns only `uint32_t` presence bits: Cookie=1, User-Agent=2, Referer=4.
+returns only `uint32_t` presence bits: Cookie=1, User-Agent=2, Referer=4,
+extra headers=8, Authorization=16, Origin=32, Accept=64.
 Confirmation copies ephemeral `RequestOptions` into the queued download before
 it becomes runnable; captured fields are excluded from SQLite and details.
 Schema v10 stores only `requires_browser_context`. Restore pauses marked jobs;

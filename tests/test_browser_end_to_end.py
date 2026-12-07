@@ -21,7 +21,10 @@ import time
 CONTENT = b"cdm-browser-integration\n" * 4096
 CONTEXT = {"cookie": "sid=browser-context-fixture",
            "user_agent": "cdm-browser-context-fixture-UA",
-           "referer": "https://example.invalid/browser-context-fixture"}
+           "referer": "https://example.invalid/browser-context-fixture",
+           "authorization": "Bearer browser-context-fixture",
+           "origin": "https://example.invalid",
+           "accept": "application/octet-stream"}
 OBSERVED = []
 
 
@@ -34,7 +37,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         fields = {"cookie": self.headers.get("Cookie"),
                   "user_agent": self.headers.get("User-Agent"),
-                  "referer": self.headers.get("Referer")}
+                  "referer": self.headers.get("Referer"),
+                  "authorization": self.headers.get("Authorization"),
+                  "origin": self.headers.get("Origin"),
+                  "accept": self.headers.get("Accept")}
         OBSERVED.append((self.command, fields))
         if fields != CONTEXT:
             self.send_response(403)
@@ -126,6 +132,14 @@ def main(cdm: str, native_host: str) -> None:
             host = subprocess.Popen([native_host], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=environment)
+            hello = json.dumps({"type": "hello", "protocol": 1,
+                                "browser": "chromium", "request_id": "flow-hello"}).encode()
+            host.stdin.write(struct.pack("=I", len(hello)) + hello)
+            host.stdin.flush()
+            reply = native_reply(host, time.monotonic() + 10)
+            assert reply["type"] == "hello", reply
+            assert "offer_events" in reply["capabilities"], reply
+            assert "media_selection" in reply["capabilities"], reply
             url = f"http://127.0.0.1:{server.server_port}/sample.bin"
             offer = json.dumps({
                 "type": "download_offer", "request_id": "flow-test-1",
@@ -157,6 +171,9 @@ def main(cdm: str, native_host: str) -> None:
                     continue  # The test intentionally has no graphical display.
                 if event["type"] == "offer_state":
                     states.append(event["state"])
+                    if event["state"] == "complete":
+                        assert "speed_bps" in event, event
+                        assert "eta_seconds" in event, event
                     if event["state"] in ("complete", "error"):
                         break
             assert "complete" in states, states

@@ -35,15 +35,15 @@ pub(crate) fn display_backend() -> &'static str {
 
 /// Open a filesystem path with the desktop's default handler.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn open_path(path: &str) {
-    spawn(path_opener(), path);
+pub(crate) fn open_path(path: &str) -> bool {
+    !path.is_empty() && spawn(path_opener(), path)
 }
 
 /// Open an HTTP(S) URL in the user's browser. Other schemes are ignored.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn open_url(url: &str) {
     if is_web_url(url) {
-        spawn(path_opener(), url);
+        let _ = spawn(path_opener(), url);
     }
 }
 
@@ -55,7 +55,9 @@ fn is_web_url(url: &str) -> bool {
 /// Non-Linux/macOS targets have no desktop opener yet; the UI still renders,
 /// but the external action is inert until the port supplies its own backend.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn open_path(_path: &str) {}
+pub(crate) fn open_path(_path: &str) -> bool {
+    false
+}
 
 /// Non-Linux/macOS targets have no desktop opener yet; see [`open_path`].
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -72,14 +74,40 @@ fn path_opener() -> &'static str {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn spawn(opener: &str, target: &str) {
-    let _ = Command::new(opener)
+fn spawn(opener: &str, target: &str) -> bool {
+    Command::new(opener)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .is_ok()
 }
+
+/// Tell the native host that the GPUI native window exists. The descriptor is
+/// intentionally inherited only for this one-byte handshake.
+#[cfg(unix)]
+pub(crate) fn report_browser_ready() {
+    let Some(value) = std::env::var_os("CDM_BROWSER_READY_FD") else {
+        return;
+    };
+    let valid = value
+        .to_str()
+        .and_then(|text| text.parse::<i32>().ok())
+        .is_some_and(|fd| (3..=1024).contains(&fd));
+    if valid {
+        let fd = value.to_str().unwrap().parse::<i32>().unwrap();
+        let marker = b'R';
+        unsafe {
+            libc::write(fd, (&marker as *const u8).cast(), 1);
+            libc::close(fd);
+        }
+    }
+    unsafe { std::env::remove_var("CDM_BROWSER_READY_FD") };
+}
+
+#[cfg(not(unix))]
+pub(crate) fn report_browser_ready() {}
 
 #[cfg(test)]
 mod tests {
