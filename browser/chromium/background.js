@@ -11,7 +11,6 @@ const MEDIA_MAX = 64;
 const EMPTY_SELECTION = Object.freeze({video: "", audio: "", subtitle: ""});
 
 let hostPort = null;
-let hostCapabilities = null; // Null means a legacy host has not replied to hello.
 const pendingOffers = new Map();
 const interceptedItems = new Map();
 const restoreBypass = new Map();
@@ -23,7 +22,6 @@ const youtubeRefreshes = new Map();
 const mediaCandidates = new Map();
 const mediaInflight = new Map();
 const queueDownloads = new Map();
-const popupListWaiters = new Map();
 let mediaCaptureEnabled = false;
 let mediaScriptSync = Promise.resolve();
 let badgeError = "";
@@ -408,13 +406,6 @@ function sanitizeDownload(message) {
     state, totalBytes, receivedBytes, speedBps, etaSeconds};
 }
 
-function broadcastPopup(message) {
-  try {
-    const sent = cdmApi.runtime.sendMessage?.(message);
-    if (sent?.catch) sent.catch(() => {});
-  } catch (_) { /* No popup is listening. */ }
-}
-
 function updateQueue(message) {
   const row = sanitizeDownload(message);
   if (!row) return;
@@ -422,35 +413,11 @@ function updateQueue(message) {
   queueDownloads.set(String(row.id), row);
   while (queueDownloads.size > 256) queueDownloads.delete(queueDownloads.keys().next().value);
   updateQueueBadge();
-  broadcastPopup({type: "cdm_popup_state", download: row});
-}
-
-function settlePopupLists(message) {
-  const rows = (Array.isArray(message.downloads) ? message.downloads :
-    Array.isArray(message.items) ? message.items : []).map(sanitizeDownload)
-    .filter(Boolean).slice(0, 256);
-  queueDownloads.clear();
-  for (const row of rows) queueDownloads.set(String(row.id), row);
-  updateQueueBadge();
-  const waiters = message.request_id && popupListWaiters.has(message.request_id)
-    ? [[message.request_id, popupListWaiters.get(message.request_id)]] : [...popupListWaiters];
-  for (const [id, waiter] of waiters) {
-    clearTimeout(waiter.timer);
-    popupListWaiters.delete(id);
-    waiter.reply({ok: true, downloads: rows});
-  }
-  broadcastPopup({type: "cdm_popup_list_state", downloads: rows});
 }
 
 function handleNativeMessage(message) {
   if (!message || typeof message.type !== "string") return;
-  if (message.type === "hello" || message.type === "hello_reply") {
-    hostCapabilities = Array.isArray(message.capabilities)
-      ? new Set(message.capabilities.filter(value => typeof value === "string").slice(0, 64))
-      : new Set();
-    return;
-  }
-  if (message.type === "download_list") { settlePopupLists(message); return; }
+  if (message.type === "hello" || message.type === "hello_reply") return;
   if (message.type === "download_state") {
     updateQueue(message);
     const state = String(message.state || message.status || "").toLowerCase();
@@ -485,8 +452,6 @@ function handleNativeMessage(message) {
       showError("The cdm download failed");
     } else if (["complete", "dismissed", "canceled"].includes(message.state))
       finishOffer(record, message.state);
-  } else if (message.type === "download_command_result" && message.ok === false) {
-    showError("The download command was rejected");
   }
 }
 
@@ -494,23 +459,16 @@ function connectHost() {
   if (hostPort) return hostPort;
   const port = cdmApi.runtime.connectNative(HOST_NAME);
   hostPort = port;
-  hostCapabilities = null;
   port.onMessage.addListener(handleNativeMessage);
   port.onDisconnect.addListener(() => {
     if (hostPort === port) hostPort = null;
     for (const record of [...pendingOffers.values()]) restoreOffer(record);
-    for (const [id, waiter] of popupListWaiters) {
-      clearTimeout(waiter.timer);
-      waiter.reply({ok: false, error: "Native host disconnected"});
-      popupListWaiters.delete(id);
-    }
     if (queueDownloads.size) updateQueueBadge();
   });
   const version = safeValue(cdmApi.runtime.getManifest?.().version || "0.4.0.1", 32);
   port.postMessage({type: "hello", protocol: 1, browser: CDM_BROWSER,
     extension_version: version,
-    capabilities: ["list_downloads", "download_command", "download_state",
-      "offer_state", "media_selection"]});
+    capabilities: ["download_state", "offer_state", "media_selection"]});
   return port;
 }
 
@@ -1118,28 +1076,6 @@ async function popupMedia(refresh = false) {
   return rows.slice(0, MEDIA_MAX);
 }
 
-async function popupList(reply) {
-  if (hostCapabilities && !hostCapabilities.has("list_downloads")) {
-    reply({ok: false, supported: false, downloads: []});
-    return;
-  }
-  try {
-    const port = connectHost(), id = requestId();
-    const timer = setTimeout(() => {
-      const waiter = popupListWaiters.get(id);
-      if (waiter) { popupListWaiters.delete(id); waiter.reply({ok: false, downloads: []}); }
-    }, 5000);
-    popupListWaiters.set(id, {reply, timer});
-    while (popupListWaiters.size > 8) {
-      const oldest = popupListWaiters.keys().next().value;
-      clearTimeout(popupListWaiters.get(oldest).timer);
-      popupListWaiters.get(oldest).reply({ok: false, downloads: []});
-      popupListWaiters.delete(oldest);
-    }
-    port.postMessage({type: "list_downloads", request_id: id});
-  } catch (_) { reply({ok: false, downloads: []}); }
-}
-
 async function popupSite() {
   const tab = await activeTab(), origin = originFor(tab?.url || "");
   return {origin: origin || "", mode: origin ? siteMode(origin) : "ask",
@@ -1166,7 +1102,6 @@ cdmApi.runtime.onMessage.addListener((message, sender, reply) => {
   (async () => {
     pruneMedia();
     if (fromPopup) {
-      if (message.type === "cdm_popup_list") { await popupList(reply); return; }
       if (message.type === "cdm_popup_site") { reply(await popupSite()); return; }
       if (message.type === "cdm_popup_media") { reply(await popupMedia(message.refresh === true)); return; }
       if (message.type === "cdm_popup_set_site_mode") {
@@ -1198,19 +1133,6 @@ cdmApi.runtime.onMessage.addListener((message, sender, reply) => {
         policy.authorizationOrigins = new Set(values);
         purgeRevokedAuthorization();
         reply({ok: true});
-        return;
-      }
-      if (message.type === "cdm_popup_command") {
-        const id = boundedId(message.id);
-        if (id === null || !["pause", "resume", "cancel", "open_file", "open_folder"].includes(message.action) ||
-            (hostCapabilities && !hostCapabilities.has("download_command"))) {
-          reply({ok: false}); return;
-        }
-        try {
-          connectHost().postMessage({type: "download_command", id, action: message.action,
-            request_id: requestId()});
-          reply({ok: true});
-        } catch (_) { reply({ok: false}); }
         return;
       }
       if (message.type === "cdm_popup_media_offer") {

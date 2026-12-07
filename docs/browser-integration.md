@@ -111,19 +111,18 @@ unverified for the four added flags in this environment.
 
 ## Toolbar, handshake, and progress
 
-The action opens a toolbar popup with active/recent downloads, byte progress,
-speed/ETA, pause/resume/cancel/open controls, current-tab media and supported
-track choices, and per-site automation/session/Authorization controls. Badge
-count and single-download percentage update from daemon events. Options remains
-available for global filters and media detection.
+The action opens a toolbar popup with current-tab media and supported track
+choices, and per-site automation/session/Authorization controls. Downloads
+themselves are managed in cdm; the popup does not list the daemon queue or DB
+history. Badge count and single-download percentage update from daemon events.
+Options remains available for global filters and media detection.
 
 On connection the extension sends native `{type:"hello",protocol:1,...}`. The
 host responds with host/daemon versions and capability names. Hello-capable
 clients use one persistent v2 progress socket and a v20 offer-event
 subscription, with reconnect reconciliation; legacy clients retain the old
-polling behavior. `list_downloads` reads daemon-owned snapshots and
-`download_command` performs queue actions through IPC. No queue is duplicated in
-browser storage.
+polling behavior. Offer state and progress arrive as events, so no queue is
+duplicated in browser storage.
 
 ## Automatic interception settings
 

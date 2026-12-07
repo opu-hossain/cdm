@@ -11,8 +11,8 @@ to be removed. Header observation tries `extraHeaders` and explicitly falls back
 to `requestHeaders` on Firefox builds that reject it. Container cookie stores
 are correlated when the browser exposes `cookieStoreId`.
 
-The toolbar popup matches Chromium: queue controls, detected media/track
-choices, and per-site Ask/Always/Never policy. Browser-session cookies and
+The toolbar popup matches Chromium: detected media/track choices and per-site
+Ask/Always/Never policy, with the daemon queue staying in cdm. Browser-session cookies and
 request context require site consent; Authorization requires separate consent.
 POST bodies, Blob/data URLs, and browser-internal pages remain unsupported.
 Secrets stay in memory and never enter extension storage. Temporary add-ons are

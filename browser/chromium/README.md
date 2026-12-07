@@ -9,8 +9,8 @@ Chromium uses `downloads.onDeterminingFilename` for early interception, with
 erases accepted handoffs, and restores a rejected native offer once. Partial
 files created before cancellation are not guaranteed to be removed.
 
-The toolbar popup shows queue progress and controls, detected media and track
-choices, and per-site Ask/Always/Never policy. Browser-session cookies and
+The toolbar popup shows detected media and track choices plus per-site
+Ask/Always/Never policy; the daemon queue stays in cdm. Browser-session cookies and
 request context require site consent; Authorization requires separate consent.
 POST bodies, Blob/data URLs, and browser-internal pages remain unsupported.
 Secrets stay in memory and never enter extension storage. Inspect the extension

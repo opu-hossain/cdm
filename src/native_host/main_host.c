@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "../platform/ipc_socket.h"
-#include "../platform/open_path.h"
 #include "../platform/spawn.h"
 #include "../platform/thread.h"
 #include "../utils/config.h"
@@ -605,111 +604,6 @@ static HostOffer *find_offer_slot(const char *request_id) {
   return NULL;
 }
 
-static int open_daemon_command(void) {
-  return ensure_daemon_running() ? ipc_client_connect_compatible(1500, NULL) : -1;
-}
-
-static bool handle_list_downloads(const cJSON *root) {
-  char request_id[128] = {0};
-  if (!copy_field(root, "request_id", request_id, sizeof(request_id), true))
-    return send_error(NULL, "invalid download list request");
-  int daemon = open_daemon_command();
-  if (daemon < 0) return send_error(request_id, tr("host.error.daemon_unavailable"));
-  IpcDownloadRecord *rows = calloc(IPC_LIST_PAGE_MAX, sizeof(*rows));
-  uint32_t total = 0;
-  int count = rows ? ipc_send_list_page_with_size(daemon, 0, IPC_LIST_PAGE_MAX,
-                                                  rows, IPC_LIST_PAGE_MAX, &total) : -1;
-  ipc_client_disconnect(daemon);
-  if (count < 0) {
-    free(rows);
-    return send_error(request_id, "could not read daemon downloads");
-  }
-  cJSON *reply = cJSON_CreateObject();
-  if (!reply) {
-    free(rows);
-    return false;
-  }
-  cJSON *downloads = cJSON_AddArrayToObject(reply, "downloads");
-  if (!downloads) {
-    free(rows);
-    cJSON_Delete(reply);
-    return false;
-  }
-  cJSON_AddStringToObject(reply, "type", "download_list");
-  cJSON_AddStringToObject(reply, "request_id", request_id);
-  cJSON_AddNumberToObject(reply, "total", total);
-  for (int i = 0; i < count; i++) {
-    cJSON *row = cJSON_CreateObject();
-    if (!row) continue;
-    const char *filename = strrchr(rows[i].dest_path, '/');
-    filename = filename ? filename + 1 : rows[i].dest_path;
-    double fraction = rows[i].progress < 0 ? 0 : rows[i].progress > 1 ? 1 : rows[i].progress;
-    cJSON_AddNumberToObject(row, "id", rows[i].id);
-    cJSON_AddStringToObject(row, "url", rows[i].url);
-    cJSON_AddStringToObject(row, "dest_path", rows[i].dest_path);
-    cJSON_AddStringToObject(row, "filename", filename);
-    cJSON_AddStringToObject(row, "status", rows[i].status);
-    cJSON_AddNumberToObject(row, "progress", rows[i].progress);
-    cJSON_AddNumberToObject(row, "total_bytes", (double)rows[i].total_size);
-    cJSON_AddNumberToObject(row, "bytes_received",
-                            (double)rows[i].total_size * fraction);
-    cJSON_AddItemToArray(downloads, row);
-  }
-  free(rows);
-  bool ok = native_send(reply);
-  cJSON_Delete(reply);
-  return ok;
-}
-
-static bool handle_download_command(const cJSON *root) {
-  char request_id[128] = {0}, action[24] = {0};
-  const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
-  if (!copy_field(root, "request_id", request_id, sizeof(request_id), true) ||
-      !copy_field(root, "action", action, sizeof(action), true) ||
-      !cJSON_IsNumber(id) || id->valuedouble < 1 ||
-      id->valuedouble > UINT32_MAX ||
-      id->valuedouble != (double)(uint32_t)id->valuedouble)
-    return send_error(NULL, "invalid download command");
-  uint32_t download_id = (uint32_t)id->valuedouble;
-  int daemon = open_daemon_command();
-  if (daemon < 0) return send_error(request_id, tr("host.error.daemon_unavailable"));
-  int result = -1;
-  if (strcmp(action, "pause") == 0) result = ipc_send_pause(daemon, download_id);
-  else if (strcmp(action, "resume") == 0) result = ipc_send_resume(daemon, download_id);
-  else if (strcmp(action, "cancel") == 0) result = ipc_send_cancel(daemon, download_id);
-  else if (strcmp(action, "open_file") == 0 || strcmp(action, "open_folder") == 0) {
-    IpcDownloadRecord rows[IPC_LIST_PAGE_MAX];
-    uint32_t total = 0;
-    int count = ipc_send_list_page_with_size(daemon, 0, IPC_LIST_PAGE_MAX,
-                                             rows, IPC_LIST_PAGE_MAX, &total);
-    result = -1;
-    for (int i = 0; i < count; i++)
-      if (rows[i].id == download_id) {
-        char path[IPC_MAX_PATH_LEN];
-        snprintf(path, sizeof(path), "%s", rows[i].dest_path);
-        if (strcmp(action, "open_folder") == 0) {
-          char *slash = strrchr(path, '/');
-          if (!slash || slash == path) snprintf(path, sizeof(path), "/");
-          else *slash = '\0';
-        }
-        result = platform_open_path(path);
-        break;
-      }
-  }
-  ipc_client_disconnect(daemon);
-  cJSON *reply = cJSON_CreateObject();
-  if (!reply) return false;
-  cJSON_AddStringToObject(reply, "type", "download_command_result");
-  cJSON_AddStringToObject(reply, "request_id", request_id);
-  cJSON_AddNumberToObject(reply, "id", download_id);
-  cJSON_AddStringToObject(reply, "action", action);
-  cJSON_AddBoolToObject(reply, "ok", result == 0);
-  if (result != 0) cJSON_AddStringToObject(reply, "error", "command was rejected");
-  bool ok = native_send(reply);
-  cJSON_Delete(reply);
-  return ok;
-}
-
 static bool handle_hello(const cJSON *root) {
   const cJSON *protocol = cJSON_GetObjectItemCaseSensitive(root, "protocol");
   const cJSON *browser = cJSON_GetObjectItemCaseSensitive(root, "browser");
@@ -741,9 +635,6 @@ static bool handle_hello(const cJSON *root) {
   cJSON_AddNumberToObject(reply, "protocol", 1);
   cJSON_AddNumberToObject(reply, "daemon_version", daemon_version);
   if (request_id[0]) cJSON_AddStringToObject(reply, "request_id", request_id);
-  cJSON_AddItemToArray(capabilities, cJSON_CreateString("queue_control"));
-  cJSON_AddItemToArray(capabilities, cJSON_CreateString("list_downloads"));
-  cJSON_AddItemToArray(capabilities, cJSON_CreateString("download_command"));
   cJSON_AddItemToArray(capabilities, cJSON_CreateString("download_state"));
   cJSON_AddItemToArray(capabilities, cJSON_CreateString("offer_state"));
   cJSON_AddItemToArray(capabilities, cJSON_CreateString("rich_context"));
@@ -771,16 +662,6 @@ static bool handle_message_impl(const char *json) {
   const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
   if (cJSON_IsString(type) && strcmp(type->valuestring, "hello") == 0) {
     bool ok = handle_hello(root);
-    cJSON_Delete(root);
-    return ok;
-  }
-  if (cJSON_IsString(type) && strcmp(type->valuestring, "list_downloads") == 0) {
-    bool ok = handle_list_downloads(root);
-    cJSON_Delete(root);
-    return ok;
-  }
-  if (cJSON_IsString(type) && strcmp(type->valuestring, "download_command") == 0) {
-    bool ok = handle_download_command(root);
     cJSON_Delete(root);
     return ok;
   }
