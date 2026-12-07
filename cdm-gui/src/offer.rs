@@ -90,7 +90,20 @@ impl OfferModel {
     pub fn confirm_started(&mut self, outcome: AddOutcome, destination: String) -> bool {
         self.submitting = false;
         if outcome.id == 0 || (!outcome.result.is_ok() && !outcome.is_duplicate()) {
-            self.error = Some("The daemon could not start this download.".into());
+            self.error = Some(
+                match outcome.result {
+                    crate::ipc::IpcResult::NotFound => {
+                        "The daemon no longer has this offer. Close the browser offer and try again."
+                    }
+                    crate::ipc::IpcResult::Rejected => {
+                        "The daemon rejected this offer. Check site exclusions and filters."
+                    }
+                    _ => {
+                        "The daemon could not reserve the destination or enqueue the download. Check the daemon log and destination permissions."
+                    }
+                }
+                .into(),
+            );
             return false;
         }
         self.duplicate = outcome.is_duplicate();
@@ -277,6 +290,21 @@ mod tests {
         assert_eq!(model.download_id, 9);
         assert_eq!(model.phase, OfferPhase::Progress);
         assert!(!model.should_dismiss_on_close());
+    }
+
+    #[test]
+    fn confirmation_failure_keeps_review_and_explains_recovery() {
+        let mut model = model();
+        assert!(!model.confirm_started(
+            AddOutcome {
+                result: IpcResult::Error,
+                id: 0,
+            },
+            "/tmp/master.ts".into()
+        ));
+        assert_eq!(model.phase, OfferPhase::Review);
+        assert!(model.error.as_deref().unwrap().contains("daemon"));
+        assert!(model.error.as_deref().unwrap().contains("daemon log"));
     }
 
     #[test]

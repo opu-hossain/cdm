@@ -36,8 +36,11 @@ def main(host: str) -> None:
         json.dumps({"type": "unsupported", "request_id": "second"}).encode()
     )
     with tempfile.TemporaryDirectory(prefix="cdm-host-default-") as root:
+        runtime = Path(root) / "runtime"
+        runtime.mkdir(mode=0o700)
         default_env = os.environ.copy()
-        default_env["HOME"] = root
+        default_env.update({"HOME": root, "XDG_RUNTIME_DIR": str(runtime),
+                            "DOWNLOADMGR_ROOT": root})
         result = subprocess.run([host], input=input_bytes, env=default_env,
                                 capture_output=True, timeout=5)
         assert result.returncode == 0, result.stderr.decode(errors="replace")

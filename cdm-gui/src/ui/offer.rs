@@ -477,12 +477,20 @@ impl OfferView {
                 id: 1,
             }
         };
+        let result = (outcome.result, outcome.id);
         if self.model.confirm_started(outcome, destination) {
             self.model.progress.download_id = self.model.download_id;
             self.model.progress.status = "QUEUED".into();
             if self.live {
                 self.start_progress(self.model.download_id);
             }
+        } else {
+            tracing::warn!(
+                offer_id,
+                result = result.0.as_str(),
+                download_id = result.1,
+                "browser offer confirmation failed"
+            );
         }
         cx.notify();
     }
