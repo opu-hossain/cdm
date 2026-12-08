@@ -22,7 +22,7 @@ use crate::ipc::{
     self, AddOptions, AddOutcome, CategoryRecord, EventProgressV2, EventRead, IpcClient, IpcEvent,
     IpcResult, Page,
 };
-use crate::model::ProgressV2;
+use crate::model::{ProgressV2, TransferControl};
 use serde_json::Value;
 
 /// How often the UI refreshes its snapshot even without an event.
@@ -242,18 +242,6 @@ impl DaemonClient {
         self.retry(|client| client.update_check(force))
     }
 
-    pub fn pause(&mut self, id: u32) -> ipc::Result<IpcResult> {
-        self.retry(|client| client.pause(id))
-    }
-
-    pub fn resume(&mut self, id: u32) -> ipc::Result<IpcResult> {
-        self.retry(|client| client.resume(id))
-    }
-
-    pub fn cancel(&mut self, id: u32) -> ipc::Result<IpcResult> {
-        self.retry(|client| client.cancel(id))
-    }
-
     pub fn remove(&mut self, id: u32, delete_file: bool) -> ipc::Result<IpcResult> {
         self.retry(|client| client.remove_download(id, delete_file))
     }
@@ -278,6 +266,16 @@ impl DaemonClient {
             }
             Err(other) => Err(other),
         }
+    }
+}
+
+/// Use a separate connection so a transfer command can run off the UI thread.
+pub fn control_download(id: u32, control: TransferControl) -> ipc::Result<IpcResult> {
+    let mut client = IpcClient::connect()?;
+    match control {
+        TransferControl::Pause => client.pause(id),
+        TransferControl::Resume => client.resume(id),
+        TransferControl::Cancel => client.cancel(id),
     }
 }
 

@@ -93,6 +93,39 @@ impl fmt::Display for Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferControl {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl TransferControl {
+    pub fn pending_label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pausing…",
+            Self::Resume => "Resuming…",
+            Self::Cancel => "Canceling…",
+        }
+    }
+
+    pub fn failure_message(self) -> &'static str {
+        match self {
+            Self::Pause => "Could not pause the download.",
+            Self::Resume => "Could not resume the download.",
+            Self::Cancel => "Could not cancel the download.",
+        }
+    }
+
+    pub fn awaiting_status(self, status: &Status) -> bool {
+        match self {
+            Self::Pause => matches!(status, Status::Active | Status::Queued),
+            Self::Resume => *status == Status::Paused,
+            Self::Cancel => matches!(status, Status::Active | Status::Queued | Status::Paused),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------

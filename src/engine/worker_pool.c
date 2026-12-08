@@ -221,6 +221,11 @@ typedef struct {
   bool range_invalidated;
 } WorkerContext;
 
+static bool worker_stop_requested(const WorkerContext *ctx) {
+  return (ctx->cancel_flag && atomic_load(ctx->cancel_flag)) ||
+         (ctx->pause_flag && atomic_load(ctx->pause_flag));
+}
+
 static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
                                      void *userdata) {
   WorkerContext *ctx = (WorkerContext *)userdata;
@@ -252,8 +257,7 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
   WorkerContext *ctx = (WorkerContext *)userdata;
   size_t total = size * nmemb;
 
-  if ((ctx->cancel_flag && atomic_load(ctx->cancel_flag)) ||
-      (ctx->pause_flag && atomic_load(ctx->pause_flag))) {
+  if (worker_stop_requested(ctx)) {
     return 0;
   }
 
@@ -389,7 +393,8 @@ static void run_one_segment(WorkerContext *ctx) {
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
   }
 
-  CURLcode res = curl_easy_perform(curl);
+  CURLcode res = curl_perform_interruptible(curl, ctx->cancel_flag,
+                                            ctx->pause_flag);
 
   long http_status = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
@@ -415,7 +420,7 @@ static void run_one_segment(WorkerContext *ctx) {
   ctx->succeeded = http_ok && exact_bytes &&
                    (res == CURLE_OK || ctx->truncated);
 
-  if (!ctx->succeeded) {
+  if (!ctx->succeeded && !worker_stop_requested(ctx)) {
     LOG_WARN("segment request failed url='%s' http=%ld curl=%s",
              log_url, http_status, curl_easy_strerror(res));
   }

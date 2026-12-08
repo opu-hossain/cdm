@@ -37,8 +37,14 @@ pub(super) fn build_row_menu(
     _: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let Some(row) = view
-        .read_with(cx, |this, _| this.model.downloads.row(row_id).cloned())
+    let Some((row, pending)) = view
+        .read_with(cx, |this, _| {
+            this.model
+                .downloads
+                .row(row_id)
+                .cloned()
+                .map(|row| (row, this.pending_control(row_id).is_some()))
+        })
         .ok()
         .flatten()
     else {
@@ -65,7 +71,7 @@ pub(super) fn build_row_menu(
         let view = view.clone();
         let mut menu_item = PopupMenuItem::new(item.label)
             .icon(item.icon)
-            .disabled(!item.enabled)
+            .disabled(!item.enabled || pending)
             .on_click(move |_, window, cx| {
                 if let Some(view) = view.upgrade() {
                     view.update(cx, |this, cx| {

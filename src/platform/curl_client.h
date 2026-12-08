@@ -6,6 +6,7 @@
 
 #include "../utils/config.h"
 #include <curl/curl.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -50,6 +51,13 @@ typedef struct {
  * @return 0 on success, -1 on failure.
  */
 int curl_client_head(const char *url, const RequestContext *ctx, FileInfo *out);
+int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
+                                   FileInfo *out, const _Atomic bool *cancel,
+                                   const _Atomic bool *pause);
+
+/* Check control flags while waiting for a transfer socket to become ready. */
+CURLcode curl_perform_interruptible(CURL *curl, const _Atomic bool *cancel,
+                                    const _Atomic bool *pause);
 
 /**
  * Build a curl_slist from a "Key: Value\nKey2: Value2" string.

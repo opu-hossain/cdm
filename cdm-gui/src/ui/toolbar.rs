@@ -18,11 +18,14 @@ use super::{RootView, actions};
 /// Search and download actions. This bar belongs to the main content pane;
 /// settings and the theme preference remain in the sidebar's Settings view.
 pub(super) fn topbar(
-    model: &AppModel,
+    view: &RootView,
     search_input: &Entity<InputState>,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    let selected = model.selected_row();
+    let selected = view
+        .model
+        .selected_row()
+        .filter(|row| view.pending_control(row.id).is_none());
     let can_pause = command_enabled(selected, RowCommand::Pause);
     let can_delete = command_enabled(selected, RowCommand::DeleteFile);
     let background = cx.theme().background;

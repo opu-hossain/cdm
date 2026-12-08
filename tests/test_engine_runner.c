@@ -67,10 +67,15 @@ Test(engine_runner, dash_dispatch_preserves_lost_context_guard) {
  cr_assert_eq(engine_run_download(&d), -5);
 }
 /* Mocks for external dependencies */
-int __wrap_curl_client_head(const char *url, const RequestContext *ctx,
-                            FileInfo *out) {
+int __wrap_curl_client_head_interruptible(const char *url,
+                                          const RequestContext *ctx,
+                                          FileInfo *out,
+                                          const _Atomic bool *cancel,
+                                          const _Atomic bool *pause) {
   (void)url;
   (void)ctx;
+  if (atomic_load(cancel) || atomic_load(pause))
+    return -1;
   memset(out, 0, sizeof(*out));
   out->total_size = fallback_scenario ? fallback_size : 1000;
   out->supports_ranges = true;

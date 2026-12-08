@@ -278,8 +278,10 @@ static int engine_run_download_impl(struct Download *d) {
   };
 
   FileInfo info;
-  if (curl_client_head(d->url, &req_ctx, &info) != 0) {
-    LOG_ERROR("Metadata probe failed for download %u", d->id);
+  if (curl_client_head_interruptible(d->url, &req_ctx, &info,
+                                    &d->cancel_requested, &d->pause_requested) != 0) {
+    if (!atomic_load(&d->cancel_requested) && !atomic_load(&d->pause_requested))
+      LOG_ERROR("Metadata probe failed for download %u", d->id);
     return -1;
   }
 

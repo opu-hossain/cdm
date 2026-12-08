@@ -75,6 +75,7 @@ pub(super) fn download_list(
                     let row = this.model.downloads.row(id)?;
                     Some(row_view(
                         row,
+                        this.pending_control(id),
                         selected == Some(id),
                         surface_height,
                         &view,
@@ -124,6 +125,7 @@ pub(super) fn download_list(
 
 fn row_view(
     row: &DownloadRow,
+    pending: Option<crate::model::TransferControl>,
     selected: bool,
     row_height: Pixels,
     view: &WeakEntity<RootView>,
@@ -219,7 +221,7 @@ fn row_view(
                         .flex()
                         .justify_end()
                         .flex_shrink_0()
-                        .child(status_tag(row, cx)),
+                        .child(status_tag(row, pending, cx)),
                 )
                 .child(
                     div()
@@ -365,7 +367,11 @@ fn progress_lane(row: &DownloadRow, cx: &Context<RootView>) -> impl IntoElement 
         .child(progress)
 }
 
-fn status_tag(row: &DownloadRow, cx: &Context<RootView>) -> Tag {
+fn status_tag(
+    row: &DownloadRow,
+    pending: Option<crate::model::TransferControl>,
+    cx: &Context<RootView>,
+) -> Tag {
     let tint = tokens::status_tint(&row.status, cx);
     let label = match &row.status {
         Status::Active => "Downloading".to_string(),
@@ -383,7 +389,7 @@ fn status_tag(row: &DownloadRow, cx: &Context<RootView>) -> Tag {
         .py_0p5()
         .rounded_full()
         .flex_shrink_0()
-        .child(label)
+        .child(pending.map_or(label, |control| control.pending_label().to_string()))
 }
 
 fn empty_state(connected: bool, cx: &Context<RootView>) -> impl IntoElement {

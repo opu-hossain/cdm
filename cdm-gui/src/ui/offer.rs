@@ -26,7 +26,9 @@ use crate::ipc::browser::{
     OfferTrack,
 };
 use crate::ipc::{IpcClient, IpcResult};
-use crate::model::{UNKNOWN_ETA, default_download_folder, format_bytes, format_eta};
+use crate::model::{
+    TransferControl, UNKNOWN_ETA, default_download_folder, format_bytes, format_eta,
+};
 use crate::offer::{OfferModel, OfferPhase, track_choices};
 
 use super::forms::{input_widget, new_input, normalize, sync_input};
@@ -103,6 +105,7 @@ pub struct OfferView {
     sender: mpsc::Sender<OfferEvent>,
     stop: Arc<AtomicBool>,
     selects_dirty: bool,
+    cancel_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -231,6 +234,7 @@ impl OfferView {
             sender,
             stop,
             selects_dirty: false,
+            cancel_pending: false,
             _subscriptions: subscriptions,
         };
         view.start_sync(cx);
@@ -312,7 +316,7 @@ impl OfferView {
                 }
                 OfferEvent::Rich(progress) => self.model.apply_rich_progress(progress),
                 OfferEvent::Disconnected => {
-                    if !self.model.is_done() && !self.model.is_stopped() {
+                    if !self.model.is_done() && !self.model.is_stopped() && !self.cancel_pending {
                         self.model.error = Some("Progress connection lost; retrying.".into());
                     }
                 }
@@ -515,10 +519,28 @@ impl OfferView {
     }
 
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
-        if let Some(client) = self.client.as_mut() {
-            let _ = client.cancel(self.model.download_id);
+        if !self.live || self.cancel_pending {
+            return;
         }
+        self.cancel_pending = true;
+        self.model.error = None;
         cx.notify();
+        let id = self.model.download_id;
+        let request = cx.background_spawn(async move {
+            crate::daemon::control_download(id, TransferControl::Cancel)
+        });
+        cx.spawn(async move |view, cx| {
+            if !request.await.is_ok_and(|reply| reply.is_ok()) {
+                let _ = view.update(cx, |this, cx| {
+                    this.cancel_pending = false;
+                    if !this.model.is_done() && !this.model.is_stopped() {
+                        this.model.error = Some(TransferControl::Cancel.failure_message().into());
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn refresh_url(&mut self, cx: &mut Context<Self>) {
@@ -732,6 +754,8 @@ impl OfferView {
             "Download complete"
         } else if canceled {
             "Download canceled"
+        } else if self.cancel_pending && !self.model.is_stopped() {
+            TransferControl::Cancel.pending_label()
         } else if self.model.is_finishing() {
             "Finishing file"
         } else if self.model.is_stopped() {
@@ -766,7 +790,10 @@ impl OfferView {
                             .xsmall()
                             .value(self.model.progress_fraction().clamp(0.0, 1.0) * 100.0)
                             .loading(
-                                total == 0 && !self.model.is_done() && !self.model.is_stopped(),
+                                total == 0
+                                    && !self.cancel_pending
+                                    && !self.model.is_done()
+                                    && !self.model.is_stopped(),
                             )
                             .accessibility_label("Download progress"),
                     )
@@ -826,6 +853,7 @@ impl OfferView {
             actions = actions.child(
                 Button::new("offer-cancel-download")
                     .label("Cancel download")
+                    .loading(self.cancel_pending)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_download(cx))),
             );
         }

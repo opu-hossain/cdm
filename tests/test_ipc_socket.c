@@ -721,7 +721,7 @@ Test(ipc, client_connect_send_receive, .disabled = true) {
 static int browser_server_thread(void *unused) {
   (void)unused;
   while (atomic_load(&browser_server_running))
-    ipc_server_poll();
+    ipc_server_poll(20);
   return 0;
 }
 

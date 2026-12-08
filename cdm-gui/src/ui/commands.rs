@@ -186,7 +186,7 @@ impl RootView {
             cx.notify();
             return;
         };
-        if !spec.enabled {
+        if !spec.enabled || self.pending_control(row_id).is_some() {
             cx.notify();
             return;
         }
@@ -196,9 +196,15 @@ impl RootView {
             RowCommand::CopyUrl => {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(row.url.clone()))
             }
-            RowCommand::Pause => self.pause_download(row_id),
-            RowCommand::Resume => self.resume_download(row_id),
-            RowCommand::Cancel => self.cancel_download(row_id),
+            RowCommand::Pause => {
+                self.request_control(row_id, crate::model::TransferControl::Pause, window, cx)
+            }
+            RowCommand::Resume => {
+                self.request_control(row_id, crate::model::TransferControl::Resume, window, cx)
+            }
+            RowCommand::Cancel => {
+                self.request_control(row_id, crate::model::TransferControl::Cancel, window, cx)
+            }
             RowCommand::Redownload => self.redownload(&row),
             RowCommand::RefreshUrl => {
                 let applied = command_applies(

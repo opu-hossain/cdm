@@ -40,7 +40,6 @@
 
 /* Constants */
 #define MAX_CLIENTS 16
-#define IPC_POLL_TIMEOUT_US 20000 /* 20 ms */
 #define MAX_BROWSER_OFFERS 64
 #define BROWSER_OFFER_TTL_SECONDS 600
 
@@ -815,12 +814,13 @@ static int update_check_worker(void *arg) {
   CdmUpdateResult result;
   (void)cdm_update_check_run(&config, CDM_VERSION, job->force, &result);
   char *json = cdm_update_result_json(&result);
+  /* The persisted check is complete before clients can receive its reply. */
+  atomic_store(&g_update_check_active, false);
   if (json)
     send_json_reply(job->client_fd, json);
   announce_update(&result, json);
   cdm_update_result_json_free(json);
   close(job->client_fd);
-  atomic_store(&g_update_check_active, false);
   free(job);
   return 0;
 }
@@ -1728,8 +1728,10 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       break;
     }
     bool was_active = queue_manager_pause(id);
-    if (!was_active)
+    if (!was_active) {
       db_update_status(id, "PAUSED");
+      ipc_broadcast_status(id, "Paused", 0.0f);
+    }
     send_command_result(client_fd, IPC_RESULT_OK);
     break;
   }
@@ -1751,6 +1753,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     }
     if (queue_manager_resume(id)) {
       db_update_status(id, "QUEUED");
+      ipc_broadcast_status(id, "QUEUED", 0.0f);
       send_command_result(client_fd, IPC_RESULT_OK);
     } else {
       send_command_result(client_fd, IPC_RESULT_REJECTED);
@@ -1782,6 +1785,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       if (canceled_path[0] != '\0')
         unlink(canceled_path);
       db_update_status(id, "CANCELED");
+      ipc_broadcast_status(id, "Canceled", 0.0f);
     }
     send_command_result(client_fd, IPC_RESULT_OK);
     break;
@@ -2219,7 +2223,7 @@ int ipc_server_start(void) {
   return 0;
 }
 
-void ipc_server_poll(void) {
+void ipc_server_poll(int timeout_ms) {
   browser_expire_offers();
   fd_set rfds;
   FD_ZERO(&rfds);
@@ -2232,7 +2236,7 @@ void ipc_server_poll(void) {
       max_fd = g_client_fds[i];
   }
 
-  struct timeval tv = {0, IPC_POLL_TIMEOUT_US};
+  struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
   int ready = select(max_fd + 1, &rfds, NULL, NULL, &tv);
 
   if (ready < 0) {

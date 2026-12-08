@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Internal helpers */
@@ -49,6 +50,12 @@ static _Atomic int g_tray_request = TRAY_NONE;
 static _Atomic bool g_update_stop = false;
 static dm_thread_t g_update_thread;
 static bool g_update_thread_started = false;
+
+static int64_t monotonic_ms(void) {
+  struct timespec now = {0};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
 static void broadcast_update(const CdmUpdateResult *result, const char *json) {
   if (!result->available || !result->notify)
@@ -451,11 +458,15 @@ int run_daemon(void) {
       LOG_DEBUG("Daemon heartbeat: iter %d", iteration);
     iteration++;
 
+    int64_t next_tick = monotonic_ms() + 200;
     scheduler_tick();
     scheduler_report_progress();
     bandwidth_tick();
-    ipc_server_poll();
-    dm_thread_sleep_ms(200);
+    int64_t remaining = next_tick - monotonic_ms();
+    do {
+      ipc_server_poll(remaining > 0 ? (int)remaining : 0);
+      remaining = next_tick - monotonic_ms();
+    } while (remaining > 0 && !g_shutdown_requested);
   }
 
   LOG_INFO("Received shutdown signal, cleaning up");
