@@ -18,8 +18,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, Bounds, Context, Entity, PathPromptOptions, Render, Subscription, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, PathPromptOptions, Render, Subscription, TextOverflow, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::ipc::browser::{
@@ -657,8 +657,13 @@ impl OfferView {
             .child(
                 Field::new().label("Download URL").child(
                     Label::new(self.model.offer.url.clone())
+                        .id("offer-download-url")
                         .text_sm()
-                        .text_color(muted),
+                        .text_color(muted)
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_overflow(TextOverflow::Truncate("...".into())),
                 ),
             )
             .child(
@@ -1086,6 +1091,32 @@ mod tests {
 
     fn draw(cx: &mut VisualTestContext) {
         cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn long_download_url_keeps_the_same_space_as_a_short_url(cx: &mut TestAppContext) {
+        let (view, cx) = add_window(cx);
+        draw(cx);
+        let short_bounds = cx.update(|window, _| {
+            let url = window.find("offer-download-url");
+            assert_eq!(url.value(), Some("https://example.invalid/master.m3u8"));
+            url.bounds()
+        });
+
+        let long = format!(
+            "https://example.invalid/file?signature={}",
+            "abcdefgh01234567".repeat(96)
+        );
+        view.update(cx, |view, cx| {
+            view.model.offer.url = long.clone();
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            let url = window.find("offer-download-url");
+            assert_eq!(url.bounds(), short_bounds);
+            assert_eq!(url.value(), Some(long.as_str()));
+        });
     }
 
     #[gpui_kit::test]
