@@ -11,10 +11,6 @@ release workflow publishes that section as the GitHub release body.
 
 ## [0.4.1-rc2] - 2026-12-08
 
-_No changes recorded._
-
-## [0.4.1-rc1] - 2026-12-08
-
 ### Removed
 
 - Removed the C browser popup. Browser download confirmation requires a matching `cdm-gui`.
@@ -122,6 +118,5 @@ _No changes recorded._
 
 [Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.4.1-rc2...HEAD
 [0.4.1-rc2]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2
-[0.4.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc1
 [0.4.0-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.0-rc1
 [0.3.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.3.1-rc1
