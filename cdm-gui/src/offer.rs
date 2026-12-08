@@ -127,6 +127,9 @@ impl OfferModel {
                 .unwrap_or(&self.filename)
                 .to_string();
         }
+        if progress.status.eq_ignore_ascii_case("CANCELED") {
+            self.rich_progress = None;
+        }
         self.progress = progress;
     }
 
@@ -148,8 +151,15 @@ impl OfferModel {
     }
 
     pub fn is_stopped(&self) -> bool {
+        self.is_failed() || self.is_canceled()
+    }
+
+    pub fn is_failed(&self) -> bool {
         self.status().eq_ignore_ascii_case("ERROR")
-            || self.status().eq_ignore_ascii_case("CANCELED")
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.status().eq_ignore_ascii_case("CANCELED")
     }
 
     pub fn is_finishing(&self) -> bool {

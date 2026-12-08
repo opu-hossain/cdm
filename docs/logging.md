@@ -200,7 +200,6 @@ edits:
 | `src/persistence/` | `db` |
 | `src/platform/` | `platform` |
 | `src/native_host/` | `host` |
-| `src/gui/` | `popup` |
 | `src/utils/` | `utils` |
 | `src/main.c` | `main` |
 | anything else | `app` |
@@ -478,8 +477,7 @@ Add `cdm_path_state_file(name, out, size)` next to `cdm_path_data_file`, then:
 | `cdm daemon` | `<state>/daemon.log` | stderr when `CDM_FOREGROUND=1` or a TTY |
 | `cdm cli` | no file | stderr |
 | `cdm native-host` | `<state>/native-host.log` | stderr if present |
-| `cdm browser-popup` | `<state>/browser-popup.log` at `WARN` | stderr if present |
-| `cdm-gui` | `<state>/gui.log` | stderr in debug builds |
+| `cdm-gui` (desktop and browser offer windows) | `<state>/gui.log` | stderr in debug builds |
 | Rust tests / C tests | no file | stderr |
 | browser extensions | browser console | n/a |
 
@@ -854,7 +852,6 @@ Acceptance:
 
 - C native host: file sink at `<state>/native-host.log`, stderr copy when
   available, `WARN` default.
-- Browser popup: file sink at `<state>/browser-popup.log`, `WARN` default.
 - Rust GUI: add `tracing` + `CdmFormat` + `RotatingWriter` (not
   `tracing-appender`), `gui.log` with the same `.1`..`.5` names and byte
   limit, a panic hook that bypasses the dispatcher, env/category filters,

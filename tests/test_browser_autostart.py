@@ -19,34 +19,58 @@ def main(native_host: str) -> None:
     with tempfile.TemporaryDirectory(prefix="cdm-browser-autostart-") as root:
         runtime = Path(root) / "runtime"
         runtime.mkdir(mode=0o700)
+        header = Path(__file__).resolve().parents[1] / "src/platform/ipc_protocol.h"
+        protocol = re.search(r"^#define IPC_PROTOCOL_VERSION (\d+)$",
+                             header.read_text(), re.MULTILINE).group(1)
+        gui = Path(root) / "cdm-gui"
+        gui.write_text(f'''#!{sys.executable}
+import os
+from pathlib import Path
+import sys
+
+if sys.argv[1:] == ["--ipc-version"]:
+    print({protocol})
+else:
+    assert len(sys.argv) == 3 and sys.argv[1] == "--offer"
+    with (Path.home() / "popup-offers").open("a") as log:
+        print(int(sys.argv[2]), file=log)
+    os.write(int(os.environ["CDM_BROWSER_READY_FD"]), b"R")
+''')
+        gui.chmod(0o755)
         environment = os.environ.copy()
         environment.update({
             "HOME": root,
             "XDG_RUNTIME_DIR": str(runtime),
             "DOWNLOADMGR_ROOT": root,
-            "SDL_VIDEODRIVER": "dummy",
+            "CDM_GUI_BINARY": str(gui),
         })
         host = subprocess.Popen([native_host], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=environment)
         daemon_pid = None
         try:
+            offer_ids = []
             for request_id in ("autostart-test-1", "autostart-test-2"):
                 payload = json.dumps({
                     "type": "download_offer", "request_id": request_id,
-                    "url": "https://example.org/file.bin", "filename": "file.bin",
+                    "url": f"https://example.org/{request_id}.bin", "filename": "file.bin",
                 }).encode()
                 host.stdin.write(struct.pack("=I", len(payload)) + payload)
                 host.stdin.flush()
-                deadline = time.monotonic() + 10
-                while True:
-                    reply = native_reply(host, deadline)
-                    if (reply["type"] == "error" and
-                            reply.get("error") == "could not launch cdm popup"):
-                        continue  # SDL's dummy driver has no popup window.
-                    break
+                reply = native_reply(host, time.monotonic() + 10)
                 assert reply["type"] == "offer_registered", reply
                 assert reply["request_id"] == request_id, reply
+                offer_ids.append(str(reply["offer_id"]))
+            offers_log = Path(root) / "popup-offers"
+            deadline = time.monotonic() + 5
+            launched = []
+            while time.monotonic() < deadline:
+                if offers_log.exists():
+                    launched = offers_log.read_text().splitlines()
+                    if len(launched) >= len(offer_ids):
+                        break
+                time.sleep(0.05)
+            assert launched == offer_ids, launched
             assert (runtime / "cdm.sock").exists()
             log = Path(root) / ".local/state/cdm/daemon.log"
             startup_lines = [line for line in log.read_text().splitlines()

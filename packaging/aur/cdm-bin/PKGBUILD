@@ -9,8 +9,6 @@ url="https://github.com/opu-hossain/cdm"
 license=('MIT')
 depends=(
   'libnotify'
-  'sdl2'
-  'libepoxy'
   'mesa'
   'curl'
   'sqlite'

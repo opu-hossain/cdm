@@ -18,24 +18,6 @@ finish-args:
   - --talk-name=org.freedesktop.secrets
 
 modules:
-  - name: libepoxy
-    buildsystem: meson
-    sources:
-      - type: git
-        url: https://github.com/anholt/libepoxy.git
-        tag: v1.5.10
-
-  - name: SDL2
-    buildsystem: cmake-ninja
-    config-opts:
-      - -DSDL_TESTS=OFF
-      - -DSDL_SHARED=ON
-      - -DSDL_STATIC=OFF
-    sources:
-      - type: git
-        url: https://github.com/libsdl-org/SDL.git
-        tag: release-2.30.9
-
   - name: libnotify
     buildsystem: meson
     config-opts:

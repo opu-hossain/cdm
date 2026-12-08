@@ -22,14 +22,15 @@ marker makes affected downloads require a fresh confirmed browser offer after
 daemon restart. Captured context is not forwarded through redirects; re-offer
 the final URL. The GPUI offer window reports header presence without exposing
 values and provides filename/folder editing, media selection, duplicate state,
-progress/speed/ETA, refresh, cancel, and open actions. The legacy SDL popup is
-used only as a core-only compatibility fallback. See
+progress/speed/ETA, refresh, cancel, and open actions. The native host requires
+a matching `cdm-gui` for browser offer windows. See
 [browser-context.md](browser-context.md).
 
 ## Install Chrome or Chromium
 
 1. Install cdm from a DEB, RPM, Arch package, or CMake install. Both `cdm` and
-   `cdm_native_host` must be executable in the same binary directory.
+   `cdm_native_host` must be executable in the same binary directory. Install
+   a matching `cdm-gui` for download confirmation.
 2. Open `chrome://extensions` or `chromium://extensions`, enable Developer mode,
    and choose **Load unpacked**. Select the installed
    `share/cdm/browser/chromium` directory (`/usr/share/cdm/browser/chromium`
@@ -190,12 +191,12 @@ installation never edits a browser profile automatically.
 - **Host not found or access denied:** rerun `cdm browser install` with the
   correct browser flag and ID. Restart the browser after registering the host.
 - **Popup cannot open:** cdm needs a graphical desktop session and a matching
-  `cdm-gui` beside `cdm_native_host` (or `CDM_GUI_BINARY`). Wayland/Hyprland
+  `cdm-gui` beside `cdm_native_host`, on `PATH`, or set through `CDM_GUI_BINARY`. Wayland/Hyprland
   should treat the offer as a normal resizable utility window; float it with a
-  window rule if desired. The legacy SDL fallback requires SDL2. Run the daemon
+  window rule if desired. Run the daemon
   and browser as the same user and check
   `~/.local/state/cdm/daemon.log`, `native-host.log`, and
-  `browser-popup.log` for IPC or download errors.
+  `gui.log` for IPC or download errors.
 - **Browser still has a partial file:** the browser may start writing before
   cancellation completes. Remove that partial browser file if it remains;
   cdm's chosen destination is separate.

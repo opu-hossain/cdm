@@ -39,8 +39,7 @@ pub const MAX_SPEED_LIMIT: u64 = 1_000_000_000;
 // Status
 // ---------------------------------------------------------------------------
 
-/// Canonical download status. The daemon emits uppercase strings; parsing is
-/// case-insensitive so mixed-case scheduler text cannot break filtering.
+/// Canonical download status shared by list snapshots and scheduler events.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Status {
     Queued,
@@ -57,7 +56,7 @@ impl Status {
     pub fn parse(value: &str) -> Self {
         match value.to_ascii_uppercase().as_str() {
             "QUEUED" => Status::Queued,
-            "ACTIVE" => Status::Active,
+            "ACTIVE" | "DOWNLOADING" => Status::Active,
             "PAUSED" => Status::Paused,
             "DONE" => Status::Done,
             "ERROR" => Status::Error,

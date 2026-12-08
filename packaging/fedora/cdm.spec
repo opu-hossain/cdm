@@ -16,9 +16,6 @@ BuildRequires:  python3
 BuildRequires:  rust
 BuildRequires:  cargo
 BuildRequires:  libnotify-devel
-BuildRequires:  SDL2-devel
-BuildRequires:  libepoxy-devel
-BuildRequires:  mesa-libGL-devel
 BuildRequires:  glib2-devel
 BuildRequires:  libcurl-devel
 BuildRequires:  sqlite-devel
@@ -34,9 +31,6 @@ BuildRequires:  fontconfig-devel
 BuildRequires:  freetype-devel
 
 Requires:       libnotify
-Requires:       SDL2
-Requires:       libepoxy
-Requires:       mesa-libGL
 Requires:       glib2
 Requires:       libcurl
 Requires:       sqlite-libs

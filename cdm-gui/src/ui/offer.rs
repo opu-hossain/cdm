@@ -715,6 +715,7 @@ impl OfferView {
 
     fn render_transfer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let canceled = self.model.is_canceled();
         let received = self.model.bytes_received();
         let total = self.model.total_bytes();
         let amount = if total > 0 {
@@ -729,6 +730,8 @@ impl OfferView {
         };
         let title = if self.model.is_done() {
             "Download complete"
+        } else if canceled {
+            "Download canceled"
         } else if self.model.is_finishing() {
             "Finishing file"
         } else if self.model.is_stopped() {
@@ -739,8 +742,13 @@ impl OfferView {
         let eta = self.model.eta_seconds();
         let mut body = v_flex()
             .gap_3()
-            .child(Label::new(title).text_xl().font_semibold())
-            .when(self.model.duplicate, |this| {
+            .child(
+                Label::new(title)
+                    .id("offer-transfer-title")
+                    .text_xl()
+                    .font_semibold(),
+            )
+            .when(self.model.duplicate && !canceled, |this| {
                 this.child(
                     Label::new(format!(
                         "Already downloading · ID {}",
@@ -751,40 +759,45 @@ impl OfferView {
                 )
             })
             .child(Label::new(self.model.filename.clone()))
-            .child(Label::new(amount).text_sm().text_color(muted))
-            .child(
-                Progress::new("offer-progress")
-                    .xsmall()
-                    .value(self.model.progress_fraction().clamp(0.0, 1.0) * 100.0)
-                    .loading(total == 0 && !self.model.is_done())
-                    .accessibility_label("Download progress"),
-            )
-            .child(
-                h_flex()
-                    .gap_4()
+            .when(!canceled, |this| {
+                this.child(Label::new(amount).text_sm().text_color(muted))
                     .child(
-                        Label::new(format!(
-                            "Speed · {}/s",
-                            format_bytes(self.model.speed_bps())
-                        ))
-                        .text_sm()
-                        .text_color(muted),
+                        Progress::new("offer-progress")
+                            .xsmall()
+                            .value(self.model.progress_fraction().clamp(0.0, 1.0) * 100.0)
+                            .loading(
+                                total == 0 && !self.model.is_done() && !self.model.is_stopped(),
+                            )
+                            .accessibility_label("Download progress"),
                     )
                     .child(
-                        Label::new(if eta == UNKNOWN_ETA {
-                            "Time remaining · unknown".into()
-                        } else {
-                            format!("Time remaining · {}", format_eta(eta))
-                        })
-                        .text_sm()
-                        .text_color(muted),
-                    ),
-            );
-        if let Some(error) = self
-            .model
-            .daemon_error()
-            .map(str::to_string)
-            .or_else(|| self.model.error.clone())
+                        h_flex()
+                            .gap_4()
+                            .child(
+                                Label::new(format!(
+                                    "Speed · {}/s",
+                                    format_bytes(self.model.speed_bps())
+                                ))
+                                .text_sm()
+                                .text_color(muted),
+                            )
+                            .child(
+                                Label::new(if eta == UNKNOWN_ETA {
+                                    "Time remaining · unknown".into()
+                                } else {
+                                    format!("Time remaining · {}", format_eta(eta))
+                                })
+                                .text_sm()
+                                .text_color(muted),
+                            ),
+                    )
+            });
+        if !canceled
+            && let Some(error) = self
+                .model
+                .daemon_error()
+                .map(str::to_string)
+                .or_else(|| self.model.error.clone())
         {
             body = body.child(Label::new(error).text_sm().text_color(cx.theme().danger));
         }
@@ -802,14 +815,14 @@ impl OfferView {
                         .label("Open folder")
                         .on_click(cx.listener(|this, _, _, cx| this.open_destination(true, cx))),
                 );
-        } else if self.model.is_stopped() {
+        } else if self.model.is_failed() {
             actions = actions.child(
                 Button::new("offer-refresh")
                     .label("Refresh URL")
                     .loading(self.model.submitting)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_url(cx))),
             );
-        } else {
+        } else if !canceled {
             actions = actions.child(
                 Button::new("offer-cancel-download")
                     .label("Cancel download")
@@ -895,7 +908,8 @@ fn progress_loop(download_id: u32, sender: mpsc::Sender<OfferEvent>, stop: Arc<A
             thread::sleep(RECONNECT_DELAY);
             continue;
         };
-        if sender.send(OfferEvent::Initial(initial)).is_err() {
+        let canceled = initial.status.eq_ignore_ascii_case("CANCELED");
+        if sender.send(OfferEvent::Initial(initial)).is_err() || canceled {
             return;
         }
         loop {
@@ -904,7 +918,8 @@ fn progress_loop(download_id: u32, sender: mpsc::Sender<OfferEvent>, stop: Arc<A
             }
             match client.next_browser_event() {
                 Ok(BrowserEvent::Legacy(progress)) => {
-                    if sender.send(OfferEvent::Legacy(progress)).is_err() {
+                    let canceled = progress.status.eq_ignore_ascii_case("CANCELED");
+                    if sender.send(OfferEvent::Legacy(progress)).is_err() || canceled {
                         return;
                     }
                 }
@@ -1074,6 +1089,49 @@ mod tests {
         draw(cx);
         cx.update(|window, cx| window.click("offer-cancel", cx));
         view.read_with(cx, |view, _| assert_eq!(view.model.offer.offer_id, 0));
+    }
+
+    #[gpui_kit::test]
+    fn canceled_download_shows_close_without_progress_or_refresh(cx: &mut TestAppContext) {
+        let (view, cx) = add_window(cx);
+        view.update(cx, |view, cx| {
+            view.model.download_id = 1;
+            view.model.phase = OfferPhase::Progress;
+            view.model.apply_rich_progress(crate::ipc::EventProgressV2 {
+                download_id: 1,
+                status: "Downloading".into(),
+                progress: -1.0,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, cx| {
+            assert!(window.find("offer-progress").visible());
+            window.click("offer-cancel-download", cx);
+        });
+        view.update(cx, |view, cx| {
+            view.sender
+                .send(OfferEvent::Legacy(BrowserProgress {
+                    download_id: 1,
+                    status: "CANCELED".into(),
+                    ..BrowserProgress::default()
+                }))
+                .unwrap();
+            view.pump_events();
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("offer-transfer-title").value(),
+                Some("Download canceled")
+            );
+            assert!(window.find("offer-close").visible());
+            for id in ["offer-progress", "offer-cancel-download", "offer-refresh"] {
+                assert!(window.try_find(id).is_none(), "{id} is still visible");
+            }
+        });
     }
 
     #[gpui_kit::test]

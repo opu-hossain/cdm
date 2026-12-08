@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`cdm` is a Linux-only C11 download manager (macOS/Windows are roadmap, not implemented). One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, `browser-popup`, and `browser install` from `src/main.c`; `gui`/`ui` exec the separate Rust/GPUI client `cdm-gui`. `cdm_native_host` is a separate browser-messaging binary. The C desktop GUI has been removed; `src/gui/` now contains only the browser confirmation popup and its SDL backend.
+`cdm` is a Linux-only C11 download manager (macOS/Windows are roadmap, not implemented). One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, and `browser install` from `src/main.c`. The separate Rust/GPUI client `cdm-gui` provides the desktop and browser offer windows. `cdm_native_host` handles browser messaging and launches `cdm-gui --offer <id>`.
 
 ## Build and verify
 
@@ -13,7 +13,7 @@ ctest --test-dir build --output-on-failure
 - `BUILD_TESTING=ON` requires Criterion. A fresh configure builds tests by default; an existing `build/` may have it cached `OFF`, so reconfigure or use a new directory.
 - Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. ffmpeg and yt-dlp are optional runtime tools, never bundled.
 - `scripts/version.py` is the only reader of `.release.toml`; it generates `cdm_version.h` and emits the C/Rust/JSON/package encodings. Use `python3 scripts/version.py check` to verify checked-in version references.
-- The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB, RPM, and Arch packages enable it and install `cdm-gui`. Without it, `cdm gui` reports that `cdm-gui` is missing. There is no C GUI fallback. `cmake --preset dev` enables the GUI, tests, and debug symbols; `cmake --preset core` builds without Rust.
+- The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB, RPM, and Arch packages enable it and install `cdm-gui`. Both `cdm gui` and browser offers require a matching `cdm-gui` at runtime. `cmake --preset dev` enables the GUI, tests, and debug symbols; `cmake --preset core` builds without Rust.
 - Single test: `ctest --test-dir build -R test_db --output-on-failure`. For Criterion filtering, run the binary directly: `build/tests/test_db --filter 'pattern'` (note `test_dash`/`test_hls` are built at `build/`, not `build/tests/`).
 - Run one Python integration test directly with the binary: `python3 tests/test_cli_list.py build/cdm`.
 - Sanitizers: `-DDOWNLOADMGR_SANITIZER=address|undefined|thread` (GCC/Clang only).
@@ -33,7 +33,7 @@ ctest --test-dir build --output-on-failure
 - IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag; check `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
 - Schema changes live in `src/persistence/db.c` migrations; bump `PRAGMA user_version` and handle existing installs.
 - `browser/chromium` and `browser/firefox` are parallel implementations. Keep shared behavior in sync; CMake validates both MV3 manifests and required scripts on every build.
-- Vendored libraries are in `src/vendor/` (cJSON, tomlc17, tinyfiledialogs, and Nuklear for the browser popup). Avoid adding new third-party dependencies.
+- Vendored libraries are in `src/vendor/` (cJSON and tomlc17). Avoid adding new third-party dependencies.
 
 ## Runtime state
 
@@ -56,10 +56,10 @@ ctest --test-dir build --output-on-failure
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
 
 ## Rust GPUI Frontend (`cdm-gui/`)
-- **Scope Boundary:** The Rust client is the desktop UI. Do NOT bypass IPC to mutate daemon state, and keep the C daemon, engine, CLI, browser popup, and native host working. Keep `cmake --build build && ctest --test-dir build` intact.
+- **Scope Boundary:** The Rust client provides the desktop UI and browser offer window. Do NOT bypass IPC to mutate daemon state. Keep the C daemon, engine, CLI, and native host working. Keep `cmake --build build && ctest --test-dir build` intact.
 - **Reference Sources:**
   - IPC wire format & socket protocol: `docs/ipc.md`, `src/platform/ipc_protocol.h`, `src/platform/ipc_socket.c`.
-  - Browser popup behavior and remaining C widgets: `src/gui/browser_popup.c`, `docs/ui/mockup.html`, and `docs/ui/verification/*.png`.
+  - Browser popup behavior: `cdm-gui/src/offer.rs` and `cdm-gui/src/ui/offer.rs`.
   - Fonts: Use the bundled Inter and JetBrains Mono faces in `assets/fonts/`; do not add host font discovery.
 - **Verification Loop:** After every change in `cdm-gui/`, run `cargo fmt --check`, `cargo clippy`, and `cargo test` inside `cdm-gui/`. Fix all compiler warnings before finishing a turn.
 - **Blind-UI Rules:**

@@ -14,8 +14,3 @@ embedded in the binaries at build time.
 Inter is copyright the Inter Project Authors and JetBrains Mono is copyright
 the JetBrains Mono Project Authors. Both are licensed under the SIL Open Font
 License 1.1; see `LICENSE-Inter.txt` and `LICENSE-JetBrainsMono.txt`.
-
-## Browser confirmation popup (C)
-
-- Liberation Sans Regular and Bold, embedded by `cmake/EmbedFont.cmake`.
-- Licensed under the SIL Open Font License 1.1; see `LICENSE`.

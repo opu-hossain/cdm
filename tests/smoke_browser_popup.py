@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual display smoke test for the standalone SDL/Nuklear popup."""
+"""Manual display smoke test for the standalone GPUI offer window."""
 
 import json
 import ctypes
@@ -97,16 +97,18 @@ def check_popup_progress_stream(socket_path: Path, root: str, url: str) -> None:
         raise AssertionError("popup subscription received no v2 progress")
 
 
-def main(cdm: str) -> None:
+def main(cdm: str, gui: str) -> None:
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        raise SystemExit("Run this smoke test in an X11 or Wayland session.")
     with tempfile.TemporaryDirectory(prefix="cdm-popup-smoke-") as root:
         runtime = Path(root) / "runtime"
         runtime.mkdir(mode=0o700)
         environment = os.environ.copy()
         environment.update({"HOME": root, "XDG_RUNTIME_DIR": str(runtime),
                             "DOWNLOADMGR_ROOT": root})
-        if not environment.get("DISPLAY") and not environment.get("WAYLAND_DISPLAY"):
-            environment.setdefault("SDL_VIDEODRIVER", "offscreen")
-            environment.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        if display := environment.get("WAYLAND_DISPLAY"):
+            if not os.path.isabs(display) and os.environ.get("XDG_RUNTIME_DIR"):
+                environment["WAYLAND_DISPLAY"] = str(Path(os.environ["XDG_RUNTIME_DIR"]) / display)
         class SlowFailure(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
@@ -138,7 +140,7 @@ def main(cdm: str) -> None:
             assert offer_id > 0
             ready_read, ready_write = os.pipe()
             environment["CDM_BROWSER_READY_FD"] = str(ready_write)
-            popup = subprocess.Popen([cdm, "browser-popup", "--offer", str(offer_id)],
+            popup = subprocess.Popen([gui, "--offer", str(offer_id)],
                                      stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE,
@@ -165,4 +167,6 @@ def main(cdm: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    cdm = sys.argv[1]
+    gui = sys.argv[2] if len(sys.argv) > 2 else str(Path(cdm).resolve().with_name("cdm-gui"))
+    main(cdm, gui)

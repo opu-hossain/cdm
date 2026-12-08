@@ -71,7 +71,7 @@ pub(crate) struct BrowserConfirmState {
 }
 
 impl BrowserConfirmState {
-    #[allow(dead_code)] // Used by the browser-popup entry point once offers are wired.
+    #[allow(dead_code)]
     pub(crate) fn new(offer: BrowserOffer, default_folder: impl Into<String>) -> Self {
         Self {
             offer,
@@ -81,7 +81,7 @@ impl BrowserConfirmState {
         }
     }
 
-    /// `filename_valid()` from `browser_popup.c`.
+    /// Checks whether the proposed filename is valid.
     pub(crate) fn filename_valid(&self) -> bool {
         filename_valid(&self.offer.filename)
     }
@@ -245,7 +245,7 @@ impl RootView {
     }
 
     /// Opens the browser confirmation dialog with a pending offer.
-    #[allow(dead_code)] // Called by the browser-popup entry point once offers are wired.
+    #[allow(dead_code)]
     pub(crate) fn open_browser_confirm(
         &mut self,
         offer: BrowserOffer,

@@ -1,8 +1,7 @@
 //! Live daemon connection: a command socket plus a reconnecting listener.
 //!
-//! This mirrors the C GUI client in `src/gui/gui_client.c`: one connection is
-//! used synchronously for commands, and a second, subscribed connection runs
-//! on a background thread and forwards [`DaemonEvent`]s to the UI. The module
+//! One connection is used synchronously for commands. A subscribed connection
+//! runs on a background thread and forwards [`DaemonEvent`]s to the UI. The module
 //! is pure Rust with no GPUI types so it can be exercised in unit tests.
 //!
 //! The listener reconnects every [`RECONNECT_DELAY`] after a transport

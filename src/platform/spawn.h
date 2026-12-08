@@ -48,8 +48,7 @@ int spawn_query_ipc_protocol(const char *path, int timeout_ms);
 int spawn_daemon_detached(const char *exe_path);
 
 /** Launch a browser offer in the Rust GPUI client, or the legacy C fallback. */
-int spawn_rust_browser_popup_detached(const char *gui_path, unsigned int offer_id);
-int spawn_browser_popup_detached(const char *exe_path, unsigned int offer_id);
+int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id);
 
 /* Cache the ffmpeg executable path once, before daemon workers start. */
 void spawn_media_tools_init(void);

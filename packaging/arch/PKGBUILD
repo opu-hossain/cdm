@@ -8,8 +8,6 @@ url="https://github.com/opu-hossain/cdm"
 license=('MIT')
 depends=(
   'libnotify'
-  'sdl2'
-  'libepoxy'
   'mesa'
   'curl'
   'sqlite'
@@ -34,8 +32,6 @@ makedepends=(
   'pkgconf'
   'rust'
   'libnotify'
-  'sdl2'
-  'libepoxy'
   'mesa'
   'glib2'
 )

@@ -6,20 +6,17 @@
 #include "platform/daemon_autostart.h"
 #include "platform/thread.h"
 #include "cdm_version.h"
-#include "gui/browser_popup.h"
 #include "native_host/browser_install.h"
 #include "update/helper.h"
 #include "utils/config.h"
 #include "utils/log.h"
 
 #include <stdio.h>
-#include <errno.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-/* Forward declarations for the three entry points */
+/* Forward declarations for the daemon and CLI entry points. */
 int run_daemon(void);
 int run_cli(int argc, char **argv);
 
@@ -206,16 +203,6 @@ int main(int argc, char **argv) {
     if (ensure_daemon_running() != 0)
       return 1;
     return run_cli(argc, argv);
-  }
-
-  if (strcmp(mode, "browser-popup") == 0 && argc == 4 &&
-      strcmp(argv[2], "--offer") == 0) {
-    errno = 0;
-    char *end = NULL;
-    unsigned long id = strtoul(argv[3], &end, 10);
-    if (errno || !end || *end || id == 0 || id > UINT32_MAX)
-      return 1;
-    return run_browser_popup((uint32_t)id);
   }
 
   if (strcmp(mode, "browser") == 0)

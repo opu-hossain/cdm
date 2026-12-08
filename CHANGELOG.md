@@ -9,6 +9,10 @@ release workflow publishes that section as the GitHub release body.
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the C browser popup. Browser download confirmation requires a matching `cdm-gui`.
+
 ## [0.4.0-rc1] - 2026-12-04
 
 ### Added

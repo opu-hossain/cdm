@@ -806,16 +806,10 @@ static bool handle_message_impl(const char *json) {
     return false;
   if (launch) {
     char popup_path[1024];
-    if (rust_gui_executable(popup_path, sizeof(popup_path))) {
-      if (spawn_rust_browser_popup_detached(popup_path,
-                                            registered.offer_id) != 0)
-        return send_error(offered.request_id, tr("host.error.popup_launch"));
-    } else {
-      if (!cdm_executable(popup_path, sizeof(popup_path)))
-        return send_error(offered.request_id, tr("host.error.popup_missing"));
-      if (spawn_browser_popup_detached(popup_path, registered.offer_id) != 0)
-        return send_error(offered.request_id, tr("host.error.popup_launch"));
-    }
+    if (!rust_gui_executable(popup_path, sizeof(popup_path)))
+      return send_error(offered.request_id, tr("host.error.popup_missing"));
+    if (spawn_browser_popup_detached(popup_path, registered.offer_id) != 0)
+      return send_error(offered.request_id, tr("host.error.popup_launch"));
   }
   return true;
 }

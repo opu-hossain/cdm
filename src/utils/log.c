@@ -302,7 +302,7 @@ static const char *component_category(const char *component, size_t length) {
       {"daemon", "daemon"},     {"cli", "cli"},
       {"core", "core"},         {"engine", "engine"},
       {"persistence", "db"},    {"platform", "platform"},
-      {"native_host", "host"},  {"gui", "popup"},
+      {"native_host", "host"},
       {"utils", "utils"},       {"main.c", "main"},
   };
   for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {

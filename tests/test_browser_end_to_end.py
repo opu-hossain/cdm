@@ -99,6 +99,13 @@ def native_reply(host: subprocess.Popen, deadline: float) -> dict:
     return json.loads(read_exact(fd, length, deadline))
 
 
+def expect_missing_popup(host: subprocess.Popen, request_id: str) -> None:
+    reply = native_reply(host, time.monotonic() + 5)
+    assert reply["type"] == "error", reply
+    assert reply["request_id"] == request_id, reply
+    assert reply["error"] == "cannot locate a compatible cdm-gui", reply
+
+
 def main(cdm: str, native_host: str) -> None:
     with tempfile.TemporaryDirectory(prefix="cdm-browser-flow-") as root:
         root_path = Path(root)
@@ -109,7 +116,7 @@ def main(cdm: str, native_host: str) -> None:
             "HOME": root,
             "XDG_RUNTIME_DIR": str(runtime),
             "DOWNLOADMGR_ROOT": root,
-            "SDL_VIDEODRIVER": "dummy",  # Popup exits without a display.
+            "CDM_GUI_BINARY": str(root_path / "missing-cdm-gui"),
         })
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -151,6 +158,7 @@ def main(cdm: str, native_host: str) -> None:
             reply = native_reply(host, time.monotonic() + 10)
             assert reply["type"] == "offer_registered", reply
             offer_id = reply["offer_id"]
+            expect_missing_popup(host, "flow-test-1")
 
             destination = root_path / "sample.bin"
             raw_path = str(destination).encode()
@@ -166,9 +174,6 @@ def main(cdm: str, native_host: str) -> None:
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 event = native_reply(host, deadline)
-                if event["type"] == "error":
-                    assert event["error"] == "could not launch cdm popup", event
-                    continue  # The test intentionally has no graphical display.
                 if event["type"] == "offer_state":
                     states.append(event["state"])
                     if event["state"] == "complete":
@@ -188,6 +193,7 @@ def main(cdm: str, native_host: str) -> None:
             host.stdin.flush()
             reply = native_reply(host, time.monotonic() + 10)
             assert reply["type"] == "offer_registered", reply
+            expect_missing_popup(host, "cancel-flow")
             cancel_path = str(root_path / "cancel.bin").encode()
             payload = struct.pack("=II", reply["offer_id"], len(cancel_path)) + cancel_path
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -201,9 +207,6 @@ def main(cdm: str, native_host: str) -> None:
             deadline = time.monotonic() + 20
             while True:
                 event = native_reply(host, deadline)
-                if event["type"] == "error":
-                    assert event["error"] == "could not launch cdm popup", event
-                    continue
                 if event.get("request_id") == "cancel-flow" and event.get("state") in (
                     "canceled", "error", "complete"
                 ):
@@ -221,6 +224,7 @@ def main(cdm: str, native_host: str) -> None:
             reply = native_reply(host, time.monotonic() + 10)
             assert reply["type"] == "offer_registered", reply
             offer_id = reply["offer_id"]
+            expect_missing_popup(host, "context-flow")
             protected = root_path / "protected.bin"
             raw_path = str(protected).encode()
             payload = struct.pack("=II", offer_id, len(raw_path)) + raw_path
@@ -233,9 +237,6 @@ def main(cdm: str, native_host: str) -> None:
             deadline = time.monotonic() + 20
             while True:
                 event = native_reply(host, deadline)
-                if event["type"] == "error":
-                    assert event["error"] == "could not launch cdm popup", event
-                    continue
                 if event.get("state") in ("complete", "error"):
                     assert event["state"] == "complete", event
                     break
