@@ -16,7 +16,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FocusHandle, FontWeight, IntoElement, ParentElement, Role, SharedString, Styled,
+    Context, FocusHandle, FontWeight, IntoElement, ParentElement, Role, Styled,
     TestSupportExt as _, Window, div, prelude::*, px,
 };
 
@@ -59,8 +59,7 @@ pub(super) fn sidebar(
             SidebarTarget::Status(Tab::All),
             "All downloads",
             IconName::Inbox,
-            Some(model.tab_count(Tab::All)),
-            "all",
+            None,
             filter.tab() == Tab::All,
             cx,
         ),
@@ -70,7 +69,6 @@ pub(super) fn sidebar(
             "Downloading",
             IconName::Download,
             Some(model.tab_count(Tab::Downloading)),
-            "downloading",
             filter.tab() == Tab::Downloading,
             cx,
         ),
@@ -79,8 +77,7 @@ pub(super) fn sidebar(
             SidebarTarget::Status(Tab::Completed),
             "Completed",
             IconName::CircleCheck,
-            Some(model.tab_count(Tab::Completed)),
-            "completed",
+            None,
             filter.tab() == Tab::Completed,
             cx,
         ),
@@ -90,7 +87,6 @@ pub(super) fn sidebar(
             "Settings",
             IconName::Settings,
             None,
-            "settings",
             false,
             cx,
         ),
@@ -127,16 +123,13 @@ fn brand() -> impl IntoElement {
         )
 }
 
-/// One destination row. `key` is stable per destination and drives the count
-/// element's test selector, so tests never depend on list position.
-#[allow(clippy::too_many_arguments)]
+/// One destination row with an optional count badge.
 fn nav_item(
     state: &NavState,
     target: SidebarTarget,
     label: &str,
     icon: IconName,
     count: Option<usize>,
-    key: &str,
     active: bool,
     cx: &mut Context<RootView>,
 ) -> SidebarMenuItem {
@@ -147,7 +140,6 @@ fn nav_item(
     } else {
         cx.theme().border.opacity(0.)
     };
-    let count_key = key.to_string();
     let label = label.to_string();
 
     SidebarMenuItem::new(label.clone())
@@ -160,14 +152,9 @@ fn nav_item(
         }))
         .when_some(count.filter(|count| *count > 0), |item, count| {
             item.suffix(move |_, app| {
-                let selector = format!("sidebar-count-{count_key}");
                 let tint = tokens::Tint::neutral(app);
                 div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
+                    .id("sidebar-count")
                     .role(Role::Label)
                     .aria_label(format!("{label}: {count}"))
                     .child(
@@ -343,34 +330,42 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn counts_follow_the_model(cx: &mut TestAppContext) {
+    fn only_the_downloading_badge_follows_the_model(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
 
-        let expected = view.read_with(cx, |view, _| {
-            [
-                ("All downloads", view.model.tab_count(Tab::All)),
-                ("Downloading", view.model.tab_count(Tab::Downloading)),
-                ("Completed", view.model.tab_count(Tab::Completed)),
-            ]
+        let (all, downloading, completed) = view.read_with(cx, |view, _| {
+            (
+                view.model.tab_count(Tab::All),
+                view.model.tab_count(Tab::Downloading),
+                view.model.tab_count(Tab::Completed),
+            )
         });
-        for (name, count) in expected {
-            let label = format!("{name}: {count}");
+        cx.update(|window, _| {
+            let sidebar = window.within("sidebar");
             assert!(
-                cx.update(|window, _| window.within("sidebar").try_find_by_label(&label).is_some()),
-                "count badge for {label}"
+                sidebar
+                    .try_find_by_label(&format!("All downloads: {all}"))
+                    .is_none()
             );
-        }
+            assert!(
+                sidebar
+                    .try_find_by_label(&format!("Completed: {completed}"))
+                    .is_none()
+            );
+            assert!(
+                sidebar
+                    .try_find_by_label(&format!("Downloading: {downloading}"))
+                    .is_some()
+            );
+        });
 
-        // A model update re-renders the counts instead of freezing the first
-        // snapshot.
-        let remaining = view.read_with(cx, |view, _| view.model.tab_count(Tab::All)) - 1;
         view.update(cx, |view, cx| {
-            view.model.downloads.remove_row(1);
+            view.model.downloads.remove_row(2);
             cx.notify();
         });
         draw(cx);
-        let label = format!("All downloads: {remaining}");
+        let label = format!("Downloading: {}", downloading - 1);
         assert!(
             cx.update(|window, _| window.within("sidebar").try_find_by_label(&label).is_some()),
             "updated count badge for {label}"

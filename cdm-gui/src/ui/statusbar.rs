@@ -1,4 +1,4 @@
-//! Bottom status bar: daemon connection, collection summary, and version.
+//! Bottom status bar for the daemon connection and build version.
 //!
 //! The bar spans the window below both the sidebar and the main pane, so the
 //! connection state and build identity stay visible everywhere.
@@ -21,11 +21,6 @@ pub(super) fn status_bar(model: &AppModel, cx: &Context<RootView>) -> impl IntoE
     } else {
         "Disconnected"
     };
-    let summary = format!(
-        "{} downloads · {} active",
-        model.total_count(),
-        model.active_count()
-    );
     let version = format!("cdm {}", env!("CDM_VERSION"));
 
     div()
@@ -44,7 +39,6 @@ pub(super) fn status_bar(model: &AppModel, cx: &Context<RootView>) -> impl IntoE
                         .child(div().size_2().rounded_full().bg(dot).flex_shrink_0())
                         .child(div().line_height(relative(1.0)).child(state)),
                 )
-                .right(summary)
                 .right(version),
         )
 }

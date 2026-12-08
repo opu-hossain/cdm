@@ -292,12 +292,8 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.model.selected_row().cloned() else {
-            return;
-        };
-        if command_enabled(Some(&row), RowCommand::DeleteFile) {
-            self.open_delete_confirm(row.id, window, cx);
-            cx.notify();
+        if let Some(id) = self.model.downloads.selected_id() {
+            self.run_row_command(id, RowCommand::DeleteFile, window, cx);
         }
     }
 

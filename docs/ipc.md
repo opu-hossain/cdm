@@ -41,7 +41,7 @@ Types 1–17 are legacy. Type 7 exists in the enum but has no producer or reques
 | 41 | `MSG_HELLO` | Empty → raw `uint16_t` daemon protocol version. |
 | 42 | `MSG_ADD_DOWNLOAD_V2` | Type 1 strings, with optional `auto_filename` boolean and `queue_id` JSON integer → raw `IpcAddResponse` (`uint32_t result`, `uint32_t id`). Queue 0/absent means default. |
 | 43 | `MSG_BROWSER_CONFIRM_V2` | Type 14 request → raw `IpcAddResponse`. |
-| 44 | `MSG_REMOVE_DOWNLOAD` | `uint32_t id`, `uint8_t delete_file` → `uint8_t IpcResult`. |
+| 44 | `MSG_REMOVE_DOWNLOAD` | `uint32_t id`, `uint8_t delete_file` → `uint8_t IpcResult`. File deletion requires `DONE`. If the file is already missing, the daemon removes the download record. |
 | 45 | `MSG_QUEUE_LIST` | Empty → `uint32_t count`, then `count` raw `Queue` records. `UINT32_MAX` count means database error. |
 | 46 | `MSG_QUEUE_CREATE` | Raw `Queue` (ID 0) → `uint8_t IpcResult`, `uint32_t new_id` (0 on failure). |
 | 47 | `MSG_QUEUE_UPDATE` | Raw `Queue` with existing ID → `uint8_t IpcResult`. |

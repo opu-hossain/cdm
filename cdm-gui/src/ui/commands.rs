@@ -118,15 +118,12 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
         IconName::ListX,
         removable,
     ));
-    items.push(RowCommandSpec {
-        danger: true,
-        ..command(
-            RowCommand::DeleteFile,
-            "Delete file",
-            IconName::Trash,
-            removable,
-        )
-    });
+    if done {
+        items.push(RowCommandSpec {
+            danger: true,
+            ..command(RowCommand::DeleteFile, "Delete file", IconName::Trash, true)
+        });
+    }
     if let Some(item) = items
         .iter_mut()
         .find(|item| matches!(item.command, RowCommand::Cancel | RowCommand::Remove))
@@ -308,6 +305,7 @@ mod tests {
             ]
         );
         assert!(items[5].separator_before);
+        assert!(items[6].danger, "delete file is destructive");
     }
 
     #[test]
@@ -319,8 +317,6 @@ mod tests {
         assert_eq!(items[4].label, "Cancel");
         assert!(items[4].separator_before);
         assert!(!items[5].enabled, "remove is disabled while active");
-        assert!(!items[6].enabled, "delete is disabled while active");
-        assert!(items[6].danger, "delete file is destructive");
     }
 
     #[test]
@@ -329,7 +325,6 @@ mod tests {
         assert_eq!(items[0].label, "Resume");
         assert_eq!(items[4].label, "Cancel");
         assert!(items[5].enabled);
-        assert!(items[6].enabled);
     }
 
     #[test]
@@ -361,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn only_completed_rows_offer_open_folder() {
+    fn only_completed_rows_offer_open_folder_and_delete_file() {
         for status in [
             Status::Active,
             Status::Queued,
@@ -369,7 +364,9 @@ mod tests {
             Status::Canceled,
             Status::Error,
         ] {
-            assert!(command_spec(&row(status), RowCommand::OpenFolder).is_none());
+            let row = row(status);
+            assert!(command_spec(&row, RowCommand::OpenFolder).is_none());
+            assert!(command_spec(&row, RowCommand::DeleteFile).is_none());
         }
         assert!(command_enabled(
             Some(&row(Status::Done)),

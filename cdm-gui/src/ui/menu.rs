@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn escape_closes_details_and_delete_dialogs(cx: &mut TestAppContext) {
+    fn row_delete_requires_confirmation(cx: &mut TestAppContext) {
         use crate::model::Dialog;
 
         let (view, cx) = crate::ui::add_root_window(cx);
@@ -204,9 +204,7 @@ mod tests {
         let more = cx.debug_bounds("more-1").expect("more button is rendered");
         cx.simulate_click(more.center(), Modifiers::none());
         draw(cx);
-        // The main toolbar and the row menu both offer "Delete file"; the
-        // open menu's item is the last match in the tree.
-        click_last_label(cx, "Delete file");
+        click_label(cx, "Delete file");
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
@@ -216,6 +214,14 @@ mod tests {
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
+        assert!(view.read_with(cx, |view, _| view.model.downloads.row(1).is_some()));
+
+        let more = cx.debug_bounds("more-1").expect("more button is rendered");
+        cx.simulate_click(more.center(), Modifiers::none());
+        draw(cx);
+        click_label(cx, "Delete file");
+        click_label(cx, "Delete file");
+        assert!(view.read_with(cx, |view, _| view.model.downloads.row(1).is_none()));
     }
 
     #[gpui_kit::test]
