@@ -19,7 +19,7 @@ use gpui_kit::{
     Subscription, Window, div, prelude::*,
 };
 
-use super::commands::{self, RowCommand, command_enabled};
+use super::commands::{RowCommand, command_enabled};
 use super::sidebar::SidebarTarget;
 use super::{actions, dialogs, sidebar, statusbar, table, theme_bridge, toolbar};
 
@@ -420,7 +420,7 @@ impl RootView {
         };
         if row.status.is_done() {
             if self.live {
-                commands::open_path(&row.dest_path, false);
+                crate::platform::open_path(&row.dest_path);
             }
         } else {
             self.show_details(row.id, window, cx);

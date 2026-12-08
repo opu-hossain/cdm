@@ -236,6 +236,7 @@ mod tests {
         draw(cx);
         draw(cx);
         assert!(find_label(cx, "Show details").is_some());
+        assert!(find_label(cx, "Open folder").is_none());
         view.read_with(cx, |view, _| {
             assert_eq!(view.model.downloads.selected_id(), Some(2));
         });
@@ -258,6 +259,7 @@ mod tests {
         cx.simulate_click(more.center(), Modifiers::none());
         draw(cx);
 
+        assert!(find_label(cx, "Open folder").is_some());
         click_label(cx, "Show details");
         view.read_with(cx, |view, _| {
             assert!(view.model.downloads.dialogs.is_open(Dialog::Details));

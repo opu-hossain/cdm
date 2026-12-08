@@ -539,6 +539,9 @@ set(CPACK_PACKAGE_RELOCATABLE OFF)
 # libcurl4t64 on Ubuntu 24.04+; libcurl4 on older. SHLIBDEPS picks the right
 # one automatically.
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "libnotify4, libglib2.0-0 | libglib2.0-0t64")
+if(DOWNLOADMGR_BUILD_RUST_GUI)
+    string(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS ", libglib2.0-bin")
+endif()
 set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)

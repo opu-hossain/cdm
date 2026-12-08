@@ -9,6 +9,7 @@
 //! desktop handler; Windows keeps the action inert until an
 //! explorer/ShellExecute backend is added.
 
+use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 
@@ -37,6 +38,122 @@ pub(crate) fn display_backend() -> &'static str {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn open_path(path: &str) -> bool {
     !path.is_empty() && spawn(path_opener(), path)
+}
+
+/// Select a completed download in the desktop file manager, or open its folder.
+#[cfg(target_os = "linux")]
+pub(crate) fn reveal_download(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    let uri = file_uri(path);
+    let items = format!("['{uri}']");
+    let show_items = desktop_command("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout=2",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+            &items,
+            "''",
+        ])
+        .status();
+    let selected = match show_items {
+        Ok(status) => status.success(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => desktop_command("dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--reply-timeout=2000",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("array:string:{uri}"),
+                "string:",
+            ])
+            .status()
+            .is_ok_and(|status| status.success()),
+        Err(_) => false,
+    };
+    selected
+        || desktop_command("xdg-open")
+            .arg(folder)
+            .status()
+            .is_ok_and(|status| status.success())
+        || desktop_command("gio")
+            .arg("open")
+            .arg(folder)
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn file_uri(path: &Path) -> String {
+    use std::{fmt::Write as _, os::unix::ffi::OsStrExt as _};
+
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    uri
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Host tools must use host libraries and desktop registrations from an AppImage.
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|path| !path.is_empty()) {
+        for key in [
+            "PATH",
+            "LD_LIBRARY_PATH",
+            "XDG_DATA_DIRS",
+            "GIO_EXTRA_MODULES",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                let host_paths = std::env::split_paths(&value)
+                    .filter(|path| !path.starts_with(&appdir))
+                    .collect::<Vec<_>>();
+                if host_paths.is_empty() {
+                    command.env_remove(key);
+                } else if let Ok(paths) = std::env::join_paths(host_paths) {
+                    command.env(key, paths);
+                }
+            }
+        }
+    }
+    command
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reveal_download(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn reveal_download(_path: &Path) -> bool {
+    false
 }
 
 /// Open an HTTP(S) URL in the user's browser. Other schemes are ignored.
@@ -112,6 +229,18 @@ pub(crate) fn report_browser_ready() {}
 #[cfg(test)]
 mod tests {
     use super::is_web_url;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_uri_escapes_file_manager_arguments() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::Path};
+
+        let path = Path::new(OsStr::from_bytes(b"/tmp/a b,#'[%]\xc3\xa9\xff"));
+        assert_eq!(
+            super::file_uri(path),
+            "file:///tmp/a%20b%2C%23%27%5B%25%5D%C3%A9%FF"
+        );
+    }
 
     #[test]
     fn url_scheme_guard_accepts_only_http() {

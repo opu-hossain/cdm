@@ -8,15 +8,12 @@
 use crate::ipc::AddOptions;
 use crate::model::{DownloadRow, Status};
 use gpui_kit::assets::IconName;
-use gpui_kit::{Context, Window};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::{AppContext as _, Context, Window};
+use std::path::Path;
 
 use super::RootView;
 use super::root::command_applies;
-
-/// Index of the first row-mutation command in [`row_commands`]. The menu keeps
-/// the C UI's grouping: inspection commands come first, then a separator
-/// before cancel/remove/delete.
-const MENU_SEPARATOR_INDEX: usize = 5;
 
 /// Actions offered by the row command policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +59,12 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
             IconName::ExternalLink,
             true,
         ));
+        items.push(command(
+            RowCommand::OpenFolder,
+            "Open folder",
+            IconName::FolderOpen,
+            true,
+        ));
     } else if row.can_pause() {
         items.push(command(RowCommand::Pause, "Pause", IconName::Pause, true));
     } else if paused {
@@ -74,12 +77,6 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
             true,
         ));
     }
-    items.push(command(
-        RowCommand::OpenFolder,
-        "Open folder",
-        IconName::FolderOpen,
-        true,
-    ));
     if done {
         items.push(command(
             RowCommand::Redownload,
@@ -130,7 +127,10 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
             removable,
         )
     });
-    if let Some(item) = items.get_mut(MENU_SEPARATOR_INDEX) {
+    if let Some(item) = items
+        .iter_mut()
+        .find(|item| matches!(item.command, RowCommand::Cancel | RowCommand::Remove))
+    {
         item.separator_before = true;
     }
     items
@@ -191,8 +191,26 @@ impl RootView {
             return;
         }
         match command {
-            RowCommand::Open => open_path(&row.dest_path, false),
-            RowCommand::OpenFolder => open_path(&row.dest_path, true),
+            RowCommand::Open => {
+                crate::platform::open_path(&row.dest_path);
+            }
+            RowCommand::OpenFolder if self.live => {
+                let reveal = cx.background_spawn(async move {
+                    crate::platform::reveal_download(Path::new(&row.dest_path))
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    if !reveal.await {
+                        let _ = cx.update(|window, cx| {
+                            window.push_notification(
+                                Notification::error("Could not show the downloaded file."),
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
+            }
+            RowCommand::OpenFolder => {}
             RowCommand::CopyUrl => {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(row.url.clone()))
             }
@@ -260,32 +278,6 @@ impl RootView {
     }
 }
 
-/// Launch the desktop opener on `path`, or on its parent when `folder`.
-pub(super) fn open_path(path: &str, folder: bool) {
-    let target = if folder {
-        match parent_dir(path) {
-            Some(parent) => parent,
-            None => return,
-        }
-    } else {
-        path
-    };
-    if target.is_empty() {
-        return;
-    }
-    crate::platform::open_path(target);
-}
-
-/// Destination folder of an absolute path. Relative paths have no folder to
-/// open, matching the C UI's rejection of a missing separator.
-fn parent_dir(path: &str) -> Option<&str> {
-    match path.rsplit_once('/') {
-        Some(("", _)) => Some("/"),
-        Some((parent, _)) if !parent.is_empty() => Some(parent),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,30 +314,29 @@ mod tests {
     fn active_rows_pause_and_cannot_be_removed() {
         let items = row_commands(&row(Status::Active));
         assert_eq!(items[0].label, "Pause");
-        assert_eq!(items[1].label, "Open folder");
-        assert_eq!(items[2].label, "Copy URL");
-        assert!(!items[4].enabled, "refresh URL is disabled while active");
-        assert_eq!(items[5].label, "Cancel");
-        assert!(items[5].separator_before);
-        assert!(!items[6].enabled, "remove is disabled while active");
-        assert!(!items[7].enabled, "delete is disabled while active");
-        assert!(items[7].danger, "delete file is destructive");
+        assert_eq!(items[1].label, "Copy URL");
+        assert!(!items[3].enabled, "refresh URL is disabled while active");
+        assert_eq!(items[4].label, "Cancel");
+        assert!(items[4].separator_before);
+        assert!(!items[5].enabled, "remove is disabled while active");
+        assert!(!items[6].enabled, "delete is disabled while active");
+        assert!(items[6].danger, "delete file is destructive");
     }
 
     #[test]
     fn paused_rows_resume_and_cancel() {
         let items = row_commands(&row(Status::Paused));
         assert_eq!(items[0].label, "Resume");
-        assert_eq!(items[5].label, "Cancel");
+        assert_eq!(items[4].label, "Cancel");
+        assert!(items[5].enabled);
         assert!(items[6].enabled);
-        assert!(items[7].enabled);
     }
 
     #[test]
     fn error_rows_can_redownload() {
         let items = row_commands(&row(Status::Error));
         assert_eq!(items[0].label, "Re-download");
-        assert_eq!(items[2].label, "Copy URL");
+        assert_eq!(items[1].label, "Copy URL");
         assert!(!items.iter().any(|item| item.label == "Cancel"));
     }
 
@@ -370,10 +361,20 @@ mod tests {
     }
 
     #[test]
-    fn open_folder_uses_the_parent_directory() {
-        assert_eq!(parent_dir("/tmp/a.zip"), Some("/tmp"));
-        assert_eq!(parent_dir("/a.zip"), Some("/"));
-        assert_eq!(parent_dir("a.zip"), None);
+    fn only_completed_rows_offer_open_folder() {
+        for status in [
+            Status::Active,
+            Status::Queued,
+            Status::Paused,
+            Status::Canceled,
+            Status::Error,
+        ] {
+            assert!(command_spec(&row(status), RowCommand::OpenFolder).is_none());
+        }
+        assert!(command_enabled(
+            Some(&row(Status::Done)),
+            RowCommand::OpenFolder
+        ));
     }
 
     #[gpui_kit::test]

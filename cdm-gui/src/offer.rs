@@ -127,7 +127,9 @@ impl OfferModel {
                 .unwrap_or(&self.filename)
                 .to_string();
         }
-        if progress.status.eq_ignore_ascii_case("CANCELED") {
+        if progress.status.eq_ignore_ascii_case("CANCELED")
+            || (progress.status.eq_ignore_ascii_case("DONE") && !self.is_done())
+        {
             self.rich_progress = None;
         }
         self.progress = progress;
@@ -150,6 +152,12 @@ impl OfferModel {
         self.status().eq_ignore_ascii_case("DONE")
     }
 
+    /// The browser progress snapshot carries the final destination path.
+    pub fn completed_destination(&self) -> Option<&str> {
+        (self.progress.status.eq_ignore_ascii_case("DONE") && !self.progress.dest_path.is_empty())
+            .then_some(self.progress.dest_path.as_str())
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.is_failed() || self.is_canceled()
     }
@@ -167,6 +175,9 @@ impl OfferModel {
     }
 
     pub fn progress_fraction(&self) -> f32 {
+        if self.is_done() {
+            return 1.0;
+        }
         self.rich_progress
             .as_ref()
             .map(|progress| progress.progress)

@@ -1,5 +1,6 @@
 //! Standalone browser-offer utility window.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -599,17 +600,26 @@ impl OfferView {
     }
 
     fn open_destination(&mut self, folder: bool, cx: &mut Context<Self>) {
-        let path = if folder {
-            parent_folder(&self.model.destination)
-        } else {
-            self.model.destination.clone()
+        let Some(path) = self.model.completed_destination().map(str::to_owned) else {
+            return;
         };
-        if !crate::platform::open_path(&path) {
-            self.model.error = Some(if folder {
-                "Could not open the destination folder.".into()
-            } else {
-                "Could not open the downloaded file.".into()
-            });
+        self.model.error = None;
+        if folder {
+            let reveal =
+                cx.background_spawn(
+                    async move { crate::platform::reveal_download(Path::new(&path)) },
+                );
+            cx.spawn(async move |view, cx| {
+                if !reveal.await {
+                    let _ = view.update(cx, |this, cx| {
+                        this.model.error = Some("Could not show the downloaded file.".into());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        } else if !crate::platform::open_path(&path) {
+            self.model.error = Some("Could not open the downloaded file.".into());
         }
         cx.notify();
     }
@@ -829,7 +839,7 @@ impl OfferView {
             body = body.child(Label::new(error).text_sm().text_color(cx.theme().danger));
         }
         let mut actions = h_flex().w_full().justify_end().gap_2();
-        if self.model.is_done() {
+        if self.model.completed_destination().is_some() {
             actions = actions
                 .child(
                     Button::new("offer-open-file")
@@ -849,7 +859,7 @@ impl OfferView {
                     .loading(self.model.submitting)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_url(cx))),
             );
-        } else if !canceled {
+        } else if !canceled && !self.model.is_done() {
             actions = actions.child(
                 Button::new("offer-cancel-download")
                     .label("Cancel download")
@@ -899,14 +909,6 @@ enum OfferTrackKind {
     Subtitle,
 }
 
-fn parent_folder(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some(("", _)) | Some(("/", _)) => "/".into(),
-        Some((parent, _)) if !parent.is_empty() => parent.to_string(),
-        _ => "/".into(),
-    }
-}
-
 fn context_lines(flags: u32) -> Vec<&'static str> {
     use crate::ipc::browser::*;
     let mut lines = Vec::new();
@@ -936,8 +938,8 @@ fn progress_loop(download_id: u32, sender: mpsc::Sender<OfferEvent>, stop: Arc<A
             thread::sleep(RECONNECT_DELAY);
             continue;
         };
-        let canceled = initial.status.eq_ignore_ascii_case("CANCELED");
-        if sender.send(OfferEvent::Initial(initial)).is_err() || canceled {
+        let terminal = matches!(initial.status.as_str(), "DONE" | "CANCELED");
+        if sender.send(OfferEvent::Initial(initial)).is_err() || terminal {
             return;
         }
         loop {
@@ -946,14 +948,13 @@ fn progress_loop(download_id: u32, sender: mpsc::Sender<OfferEvent>, stop: Arc<A
             }
             match client.next_browser_event() {
                 Ok(BrowserEvent::Legacy(progress)) => {
-                    let canceled = progress.status.eq_ignore_ascii_case("CANCELED");
-                    if sender.send(OfferEvent::Legacy(progress)).is_err() || canceled {
+                    let terminal = matches!(progress.status.as_str(), "DONE" | "CANCELED");
+                    if sender.send(OfferEvent::Legacy(progress)).is_err() || terminal {
                         return;
                     }
                 }
                 Ok(BrowserEvent::Rich(progress)) => {
-                    let terminal =
-                        matches!(progress.status.as_str(), "DONE" | "ERROR" | "CANCELED");
+                    let terminal = matches!(progress.status.as_str(), "ERROR" | "CANCELED");
                     if sender.send(OfferEvent::Rich(progress)).is_err() || terminal {
                         return;
                     }
@@ -1156,22 +1157,54 @@ mod tests {
                 Some("Download canceled")
             );
             assert!(window.find("offer-close").visible());
-            for id in ["offer-progress", "offer-cancel-download", "offer-refresh"] {
+            for id in [
+                "offer-progress",
+                "offer-cancel-download",
+                "offer-refresh",
+                "offer-open-folder",
+            ] {
                 assert!(window.try_find(id).is_none(), "{id} is still visible");
             }
         });
     }
 
     #[gpui_kit::test]
-    fn terminal_progress_exposes_open_actions(cx: &mut TestAppContext) {
+    fn open_actions_wait_for_completed_destination(cx: &mut TestAppContext) {
         let (view, cx) = add_window(cx);
         view.update(cx, |view, _| {
             view.model.download_id = 1;
             view.model.phase = OfferPhase::Progress;
-            view.model.progress.status = "DONE".into();
+            view.model.progress.status = "FINISHING".into();
             view.model.progress.total_bytes = 100;
             view.model.progress.bytes_received = 100;
             view.model.progress.progress = 1.0;
+        });
+        draw(cx);
+        cx.update(|window, _| assert!(window.try_find("offer-open-folder").is_none()));
+        view.update(cx, |view, cx| {
+            view.model.apply_rich_progress(crate::ipc::EventProgressV2 {
+                download_id: 1,
+                status: "Done".into(),
+                progress: 1.0,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| assert!(window.try_find("offer-open-folder").is_none()));
+        view.update(cx, |view, cx| {
+            view.model.apply_legacy_progress(BrowserProgress {
+                download_id: 1,
+                status: "DONE".into(),
+                progress: 1.0,
+                dest_path: "/tmp/final-file.ts".into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                view.model.completed_destination(),
+                Some("/tmp/final-file.ts")
+            );
+            cx.notify();
         });
         draw(cx);
         assert!(
