@@ -8,6 +8,7 @@
 #include "../utils/i18n.h"
 #include "../utils/log.h"
 #include "../vendor/cJSON.h"
+#include "cdm_version.h"
 
 #include <errno.h>
 #include <ctype.h>
@@ -16,7 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NATIVE_MAX_MESSAGE (1024 * 1024)
@@ -31,6 +34,12 @@ typedef struct {
   char cookie[4097];
   char user_agent[257];
   char referer[2049];
+  char origin[2049];
+  char accept[1025];
+  char authorization[4097];
+  char media_video[32];
+  char media_audio[16];
+  char media_subtitle[16];
   char youtube_sabr_url[2048];
   char youtube_request_b64[22000];
   uint32_t youtube_height;
@@ -45,6 +54,13 @@ typedef struct {
 
 static HostOffer g_offers[HOST_MAX_OFFERS];
 
+static int g_event_daemon = -1;
+static bool g_events_enabled;
+static uint16_t g_event_daemon_version;
+static time_t g_event_retry_at;
+static unsigned char g_event_bytes[65536];
+static size_t g_event_used;
+
 static bool cdm_executable(char *out, size_t capacity) {
   get_self_exe_path(out, capacity);
   char *base = strrchr(out, '/');
@@ -53,6 +69,26 @@ static bool cdm_executable(char *out, size_t capacity) {
     return false;
   strcpy(base, "cdm");
   return access(out, X_OK) == 0;
+}
+
+static bool rust_gui_executable(char *out, size_t capacity) {
+  const char *override = getenv("CDM_GUI_BINARY");
+  if (override && *override) {
+    return strlen(override) < capacity &&
+           spawn_query_ipc_protocol(override, 1500) == IPC_PROTOCOL_VERSION &&
+           snprintf(out, capacity, "%s", override) >= 0;
+  }
+  get_self_exe_path(out, capacity);
+  char *base = strrchr(out, '/');
+  base = base ? base + 1 : out;
+  if (strcmp(base, "cdm_native_host") == 0) {
+    strcpy(base, "cdm-gui");
+    if (access(out, X_OK) == 0 &&
+        spawn_query_ipc_protocol(out, 1500) == IPC_PROTOCOL_VERSION)
+      return true;
+  }
+  return spawn_find_in_path("cdm-gui", out, capacity) &&
+         spawn_query_ipc_protocol(out, 1500) == IPC_PROTOCOL_VERSION;
 }
 
 static bool ensure_daemon_running(void) {
@@ -160,6 +196,55 @@ static bool copy_context_field(const cJSON *root, const char *key, char *out,
   return true;
 }
 
+static bool media_selection_id(const char *value, char kind, bool video) {
+  if (!value || value[0] != kind) return false;
+  const unsigned char *p = (const unsigned char *)value + 1;
+  const unsigned char *digits = p;
+  while (*p >= '0' && *p <= '9') {
+    if (p - digits >= 4) return false;
+    p++;
+  }
+  if (p == digits) return false;
+  if (video) {
+    if (*p++ != '.') return false;
+    digits = p;
+    while (*p >= '0' && *p <= '9') {
+      if (p - digits >= 20) return false;
+      p++;
+    }
+    if (p == digits) return false;
+  }
+  return *p == '\0';
+}
+
+static bool parse_media_selection(const cJSON *root,
+                                  HostRequestContext *context) {
+  const cJSON *selection = cJSON_GetObjectItemCaseSensitive(root, "selection");
+  if (!selection) return true;
+  if (!cJSON_IsObject(selection)) return false;
+  unsigned int seen = 0;
+  for (const cJSON *field = selection->child; field; field = field->next) {
+    int index = field->string && strcmp(field->string, "video") == 0 ? 0 :
+                field->string && strcmp(field->string, "audio") == 0 ? 1 :
+                field->string && strcmp(field->string, "subtitle") == 0 ? 2 : -1;
+    if (index < 0 || (seen & (1u << index))) return false;
+    seen |= 1u << index;
+  }
+  if (!copy_context_field(selection, "video", context->media_video,
+                          sizeof(context->media_video)) ||
+      !copy_context_field(selection, "audio", context->media_audio,
+                          sizeof(context->media_audio)) ||
+      !copy_context_field(selection, "subtitle", context->media_subtitle,
+                          sizeof(context->media_subtitle)))
+    return false;
+  return (!context->media_video[0] ||
+          media_selection_id(context->media_video, 'v', true)) &&
+         (!context->media_audio[0] ||
+          media_selection_id(context->media_audio, 'a', false)) &&
+         (!context->media_subtitle[0] ||
+          media_selection_id(context->media_subtitle, 's', false));
+}
+
 static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
                         HostRequestContext *context, uint32_t *media_kind,
                         uint32_t *youtube_itag) {
@@ -193,6 +278,13 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
                           sizeof(context->user_agent)) ||
       !copy_context_field(root, "referer", context->referer,
                           sizeof(context->referer)) ||
+      !copy_context_field(root, "origin", context->origin,
+                          sizeof(context->origin)) ||
+      !copy_context_field(root, "accept", context->accept,
+                          sizeof(context->accept)) ||
+      !copy_context_field(root, "authorization", context->authorization,
+                          sizeof(context->authorization)) ||
+      !parse_media_selection(root, context) ||
       !copy_context_field(root, "youtube_sabr_url", context->youtube_sabr_url,
                           sizeof(context->youtube_sabr_url)) ||
       !copy_context_field(root, "youtube_request", context->youtube_request_b64,
@@ -234,6 +326,11 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
   if (strncmp(offer->url, "https://", 8) != 0 &&
       strncmp(offer->url, "http://", 7) != 0)
     return false;
+  if ((context->media_video[0] || context->media_audio[0] ||
+       context->media_subtitle[0]) &&
+      *media_kind != IPC_BROWSER_MEDIA_HLS &&
+      *media_kind != IPC_BROWSER_MEDIA_DASH)
+    return false;
   return true;
 }
 
@@ -243,7 +340,8 @@ static void clear_context(HostRequestContext *context) {
 }
 
 static void clear_context_fields(cJSON *root) {
-  const char *keys[] = {"cookie", "user_agent", "referer",
+  const char *keys[] = {"cookie", "user_agent", "referer", "referrer",
+                        "origin", "accept", "authorization",
                         "youtube_sabr_url", "youtube_request"};
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
     cJSON *field = cJSON_GetObjectItemCaseSensitive(root, keys[i]);
@@ -269,7 +367,11 @@ static char *context_offer_json(const IpcBrowserOffer *offer,
             cJSON_AddNumberToObject(root, "total_bytes", (double)offer->total_bytes) &&
             cJSON_AddStringToObject(root, "cookie", context->cookie) &&
             cJSON_AddStringToObject(root, "user_agent", context->user_agent) &&
-            cJSON_AddStringToObject(root, "referer", context->referer);
+            cJSON_AddStringToObject(root, "referer", context->referer) &&
+            cJSON_AddStringToObject(root, "origin", context->origin) &&
+            cJSON_AddStringToObject(root, "accept", context->accept) &&
+            cJSON_AddStringToObject(root, "authorization",
+                                    context->authorization);
   if (media_kind) {
     const char *kind = media_kind == IPC_BROWSER_MEDIA_HLS ? "hls" :
                        media_kind == IPC_BROWSER_MEDIA_DASH ? "dash" : "video";
@@ -285,6 +387,16 @@ static char *context_offer_json(const IpcBrowserOffer *offer,
                                  context->youtube_sabr_url) &&
          cJSON_AddStringToObject(root, "youtube_request",
                                  context->youtube_request_b64);
+  if (context->media_video[0] || context->media_audio[0] ||
+      context->media_subtitle[0]) {
+    cJSON *selection = cJSON_CreateObject();
+    ok = ok && selection &&
+         cJSON_AddStringToObject(selection, "video", context->media_video) &&
+         cJSON_AddStringToObject(selection, "audio", context->media_audio) &&
+         cJSON_AddStringToObject(selection, "subtitle", context->media_subtitle) &&
+         cJSON_AddItemToObject(root, "selection", selection);
+    if (!ok) cJSON_Delete(selection);
+  }
   char *json = ok ? cJSON_PrintUnformatted(root) : NULL;
   clear_context_fields(root);
   cJSON_Delete(root);
@@ -443,29 +555,38 @@ static const char *state_name(IpcBrowserOfferState state) {
 }
 
 static bool send_state(const IpcBrowserOffer *offer,
-                       const IpcBrowserProgress *progress) {
+                       const IpcBrowserProgress *progress,
+                       const IpcProgressV2 *rich) {
   cJSON *reply = cJSON_CreateObject();
   if (!reply)
     return false;
   const char *state = state_name(offer->state);
-  if (progress) {
-    if (strcmp(progress->status, "DONE") == 0) state = "complete";
-    else if (strcmp(progress->status, "ERROR") == 0) state = "error";
-    else if (strcmp(progress->status, "CANCELED") == 0) state = "canceled";
-    else if (strcmp(progress->status, "ACTIVE") == 0) state = "started";
-  }
+  const char *status = rich ? rich->status : progress ? progress->status : "";
+  if (strcasecmp(status, "DONE") == 0) state = "complete";
+  else if (strcasecmp(status, "ERROR") == 0) state = "error";
+  else if (strcasecmp(status, "CANCELED") == 0) state = "canceled";
+  else if (strcasecmp(status, "ACTIVE") == 0 ||
+           strcasecmp(status, "FINISHING") == 0) state = "started";
   cJSON_AddStringToObject(reply, "type", "offer_state");
   cJSON_AddStringToObject(reply, "request_id", offer->request_id);
   cJSON_AddStringToObject(reply, "state", state);
   cJSON_AddNumberToObject(reply, "offer_id", offer->offer_id);
   cJSON_AddNumberToObject(reply, "download_id", offer->download_id);
-  if (progress) {
-    cJSON_AddNumberToObject(reply, "progress", progress->progress);
+  if (progress || rich) {
+    cJSON_AddNumberToObject(reply, "progress",
+                            rich ? rich->progress : progress->progress);
     cJSON_AddNumberToObject(reply, "bytes_received",
-                            (double)progress->bytes_received);
-    cJSON_AddNumberToObject(reply, "total_bytes", (double)progress->total_bytes);
-    if (progress->error[0])
-      cJSON_AddStringToObject(reply, "error", progress->error);
+        (double)(rich ? rich->bytes_received : progress->bytes_received));
+    cJSON_AddNumberToObject(reply, "total_bytes",
+        (double)(rich ? rich->total_bytes : progress->total_bytes));
+    const char *error = rich ? rich->error : progress->error;
+    if (status[0]) cJSON_AddStringToObject(reply, "status", status);
+    if (error[0]) cJSON_AddStringToObject(reply, "error", error);
+  }
+  if (rich) {
+    cJSON_AddNumberToObject(reply, "speed_bps", (double)rich->speed_bps);
+    if (rich->eta_seconds != UINT64_MAX)
+      cJSON_AddNumberToObject(reply, "eta_seconds", (double)rich->eta_seconds);
   }
   bool ok = native_send(reply);
   cJSON_Delete(reply);
@@ -483,6 +604,49 @@ static HostOffer *find_offer_slot(const char *request_id) {
   return NULL;
 }
 
+static bool handle_hello(const cJSON *root) {
+  const cJSON *protocol = cJSON_GetObjectItemCaseSensitive(root, "protocol");
+  const cJSON *browser = cJSON_GetObjectItemCaseSensitive(root, "browser");
+  char request_id[128] = {0};
+  if (!cJSON_IsNumber(protocol) || protocol->valuedouble != 1 ||
+      !copy_field(root, "request_id", request_id, sizeof(request_id), false) ||
+      (browser && (!cJSON_IsString(browser) ||
+       (strcmp(browser->valuestring, "chromium") != 0 &&
+        strcmp(browser->valuestring, "firefox") != 0))))
+    return send_error(request_id[0] ? request_id : NULL,
+                      "unsupported native messaging protocol");
+
+  g_events_enabled = true;
+  uint16_t daemon_version = 0;
+  if (ensure_daemon_running()) {
+    int daemon = ipc_client_connect_compatible(1000, &daemon_version);
+    if (daemon >= 0) ipc_client_disconnect(daemon);
+    else daemon_version = 0;
+  }
+  cJSON *reply = cJSON_CreateObject();
+  if (!reply) return false;
+  cJSON *capabilities = cJSON_AddArrayToObject(reply, "capabilities");
+  if (!capabilities) {
+    cJSON_Delete(reply);
+    return false;
+  }
+  cJSON_AddStringToObject(reply, "type", "hello");
+  cJSON_AddStringToObject(reply, "host_version", CDM_VERSION);
+  cJSON_AddNumberToObject(reply, "protocol", 1);
+  cJSON_AddNumberToObject(reply, "daemon_version", daemon_version);
+  if (request_id[0]) cJSON_AddStringToObject(reply, "request_id", request_id);
+  cJSON_AddItemToArray(capabilities, cJSON_CreateString("download_state"));
+  cJSON_AddItemToArray(capabilities, cJSON_CreateString("offer_state"));
+  cJSON_AddItemToArray(capabilities, cJSON_CreateString("rich_context"));
+  if (daemon_version >= 20) {
+    cJSON_AddItemToArray(capabilities, cJSON_CreateString("offer_events"));
+    cJSON_AddItemToArray(capabilities, cJSON_CreateString("media_selection"));
+  }
+  bool ok = native_send(reply);
+  cJSON_Delete(reply);
+  return ok;
+}
+
 static bool handle_message_impl(const char *json) {
   /* cJSON string values have no separate length; reject escaped NUL first. */
   for (const char *p = json; *p; p++) {
@@ -496,6 +660,11 @@ static bool handle_message_impl(const char *json) {
   if (!root)
     return send_error(NULL, tr("host.error.invalid_json"));
   const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+  if (cJSON_IsString(type) && strcmp(type->valuestring, "hello") == 0) {
+    bool ok = handle_hello(root);
+    cJSON_Delete(root);
+    return ok;
+  }
   if (cJSON_IsString(type) && strcmp(type->valuestring, "set_site_exclusions") == 0) {
     bool ok = configure_exclusions(root);
     cJSON_Delete(root);
@@ -549,7 +718,10 @@ static bool handle_message_impl(const char *json) {
   log_context_set("offer", offer_context);
 
   bool has_context = context.cookie[0] || context.user_agent[0] ||
-                     context.referer[0];
+                     context.referer[0] || context.origin[0] ||
+                     context.accept[0] || context.authorization[0];
+  bool has_selection = context.media_video[0] || context.media_audio[0] ||
+                       context.media_subtitle[0];
   bool has_youtube_session = context.youtube_height != 0;
   bool use_json = has_context || media_kind || youtube_itag;
   char *context_json = use_json
@@ -601,10 +773,20 @@ static bool handle_message_impl(const char *json) {
     clear_json(context_json);
     return send_error(offered.request_id, tr("host.error.context_unsupported"));
   }
+  if (has_selection && daemon_version < 20) {
+    ipc_client_disconnect(daemon);
+    clear_json(context_json);
+    return send_error(offered.request_id,
+                      "Update cdm daemon for media track selection");
+  }
+  bool media_v3 = daemon_version >= 20 &&
+      (media_kind == IPC_BROWSER_MEDIA_HLS ||
+       media_kind == IPC_BROWSER_MEDIA_DASH);
   IpcBrowserOffer registered = {0};
   int result = use_json ? forward_context_offer(daemon,
       has_youtube_session ? MSG_BROWSER_OFFER_YOUTUBE_V2 :
-      youtube_itag ? MSG_BROWSER_OFFER_YOUTUBE_V1 : MSG_BROWSER_OFFER_V2,
+      youtube_itag ? MSG_BROWSER_OFFER_YOUTUBE_V1 :
+      media_v3 ? MSG_BROWSER_OFFER_MEDIA_V3 : MSG_BROWSER_OFFER_V2,
       context_json, &registered)
                            : ipc_browser_offer(daemon, &offered, &registered);
   clear_json(context_json);
@@ -624,9 +806,8 @@ static bool handle_message_impl(const char *json) {
     return false;
   if (launch) {
     char popup_path[1024];
-    if (!cdm_executable(popup_path, sizeof(popup_path))) {
+    if (!rust_gui_executable(popup_path, sizeof(popup_path)))
       return send_error(offered.request_id, tr("host.error.popup_missing"));
-    }
     if (spawn_browser_popup_detached(popup_path, registered.offer_id) != 0)
       return send_error(offered.request_id, tr("host.error.popup_launch"));
   }
@@ -638,6 +819,201 @@ static bool handle_message(const char *json) {
   bool ok = handle_message_impl(json);
   log_context_clear();
   return ok;
+}
+
+static HostOffer *offer_by_download(uint32_t download_id) {
+  for (size_t i = 0; i < HOST_MAX_OFFERS; i++)
+    if (g_offers[i].offer.offer_id &&
+        g_offers[i].offer.download_id == download_id)
+      return &g_offers[i];
+  return NULL;
+}
+
+static bool send_download_state(const IpcProgressV2 *progress) {
+  cJSON *reply = cJSON_CreateObject();
+  if (!reply) return false;
+  cJSON_AddStringToObject(reply, "type", "download_state");
+  cJSON_AddNumberToObject(reply, "download_id", progress->download_id);
+  cJSON_AddStringToObject(reply, "status", progress->status);
+  cJSON_AddNumberToObject(reply, "progress", progress->progress);
+  cJSON_AddNumberToObject(reply, "bytes_received",
+                          (double)progress->bytes_received);
+  cJSON_AddNumberToObject(reply, "total_bytes", (double)progress->total_bytes);
+  cJSON_AddNumberToObject(reply, "speed_bps", (double)progress->speed_bps);
+  if (progress->eta_seconds != UINT64_MAX)
+    cJSON_AddNumberToObject(reply, "eta_seconds", (double)progress->eta_seconds);
+  if (progress->error[0]) cJSON_AddStringToObject(reply, "error", progress->error);
+  HostOffer *offer = offer_by_download(progress->download_id);
+  if (offer) cJSON_AddStringToObject(reply, "request_id", offer->offer.request_id);
+  bool ok = native_send(reply);
+  cJSON_Delete(reply);
+  return ok;
+}
+
+static void drop_event_daemon(void) {
+  if (g_event_daemon >= 0) ipc_client_disconnect(g_event_daemon);
+  g_event_daemon = -1;
+  g_event_used = 0;
+  g_event_retry_at = time(NULL) + 1;
+}
+
+static bool reconcile_offers(void) {
+  int daemon = ipc_client_connect_compatible(1000, NULL);
+  if (daemon < 0) return true; // The next rich event or retry will reconcile.
+  bool ok = true;
+  for (size_t i = 0; i < HOST_MAX_OFFERS && ok; i++) {
+    HostOffer *slot = &g_offers[i];
+    if (!slot->offer.offer_id) continue;
+    IpcBrowserOffer current = {0};
+    if (ipc_browser_get_offer(daemon, slot->offer.offer_id, &current) != 0 ||
+        !current.offer_id) {
+      ok = send_error(slot->offer.request_id, tr("host.error.offer_expired"));
+      memset(slot, 0, sizeof(*slot));
+      continue;
+    }
+    slot->offer = current;
+    ok = send_state(&current, NULL, NULL);
+    if (current.state == IPC_BROWSER_DISMISSED) {
+      memset(slot, 0, sizeof(*slot));
+      continue;
+    }
+    if (current.state == IPC_BROWSER_CONFIRMED && current.download_id) {
+      int progress_sock = ipc_client_connect_compatible(1000, NULL);
+      if (progress_sock >= 0) {
+        IpcBrowserProgress snapshot = {0};
+        if (ipc_browser_subscribe_progress(progress_sock, current.download_id,
+                                           &snapshot) == 0)
+          ok = send_state(&current, &snapshot, NULL);
+        ipc_client_disconnect(progress_sock);
+      }
+    }
+  }
+  ipc_client_disconnect(daemon);
+  return ok;
+}
+
+static bool connect_event_daemon(void) {
+  if (!ensure_daemon_running()) {
+    g_event_retry_at = time(NULL) + 1;
+    return true;
+  }
+  uint16_t version = 1;
+  int daemon = ipc_client_connect_compatible(-1, &version);
+  if (daemon < 0) {
+    g_event_retry_at = time(NULL) + 1;
+    return true;
+  }
+  bool subscribed = ipc_send_subscribe_v2(daemon) == 0;
+  if (subscribed && version >= 20) {
+    MsgHeader header = {.length = 0, .type = MSG_BROWSER_OFFER_SUBSCRIBE_V1};
+    subscribed = ipc_write_exact(daemon, &header, sizeof(header)) == 0;
+  }
+  if (!subscribed) {
+    ipc_client_disconnect(daemon);
+    g_event_retry_at = time(NULL) + 1;
+    return true;
+  }
+  g_event_daemon = daemon;
+  g_event_daemon_version = version;
+  g_event_used = 0;
+  g_event_retry_at = 0;
+  return reconcile_offers();
+}
+
+static bool handle_offer_event(const IpcBrowserOffer *event) {
+  for (size_t i = 0; i < HOST_MAX_OFFERS; i++) {
+    HostOffer *slot = &g_offers[i];
+    if (!slot->offer.offer_id || slot->offer.offer_id != event->offer_id)
+      continue;
+    slot->offer = *event;
+    bool ok = send_state(event, NULL, NULL);
+    if (event->state == IPC_BROWSER_DISMISSED) memset(slot, 0, sizeof(*slot));
+    return ok;
+  }
+  return true;
+}
+
+static bool handle_rich_event(const IpcProgressV2 *progress) {
+  if (!send_download_state(progress)) return false;
+  HostOffer *slot = offer_by_download(progress->download_id);
+  if (!slot) return true;
+  if (slot->reported_bytes == progress->bytes_received &&
+      strcmp(slot->reported_status, progress->status) == 0)
+    return true;
+  bool ok = send_state(&slot->offer, NULL, progress);
+  slot->reported_bytes = progress->bytes_received;
+  snprintf(slot->reported_status, sizeof(slot->reported_status), "%s",
+           progress->status);
+  if (strcasecmp(progress->status, "DONE") == 0 ||
+      strcasecmp(progress->status, "CANCELED") == 0 ||
+      strcasecmp(progress->status, "ERROR") == 0)
+    memset(slot, 0, sizeof(*slot));
+  return ok;
+}
+
+/* Returns false only when protocol stdout fails. Malformed/closed daemon
+ * streams are dropped and retried, never allowed to desynchronize the loop. */
+static bool consume_event_frames(void) {
+  for (;;) {
+    if (g_event_used < sizeof(MsgHeader)) return true;
+    MsgHeader header;
+    memcpy(&header, g_event_bytes, sizeof(header));
+    size_t total = sizeof(header) + (size_t)header.length;
+    bool known = (header.type == MSG_STATUS_EVENT_V2 &&
+                  header.length == sizeof(IpcProgressV2)) ||
+                 (header.type == MSG_BROWSER_OFFER_EVENT_V1 &&
+                  header.length == sizeof(IpcBrowserOffer)) ||
+                 (header.type == MSG_STATUS_EVENT &&
+                  header.length >= 12 && header.length <= IPC_MAX_FRAME_SIZE) ||
+                 ((header.type == MSG_CONFIG_CHANGED_V1 ||
+                   header.type == MSG_UPDATE_AVAILABLE_V1) &&
+                  header.length <= IPC_MAX_FRAME_SIZE);
+    if (!known || total > sizeof(g_event_bytes)) {
+      drop_event_daemon();
+      return true;
+    }
+    if (g_event_used < total) return true;
+    const unsigned char *payload = g_event_bytes + sizeof(header);
+    bool ok = true;
+    if (header.type == MSG_STATUS_EVENT_V2) {
+      IpcProgressV2 progress;
+      memcpy(&progress, payload, sizeof(progress));
+      ok = handle_rich_event(&progress);
+    } else if (header.type == MSG_BROWSER_OFFER_EVENT_V1) {
+      IpcBrowserOffer offer;
+      memcpy(&offer, payload, sizeof(offer));
+      ok = handle_offer_event(&offer);
+    }
+    if (!ok) return false;
+    g_event_used -= total;
+    memmove(g_event_bytes, g_event_bytes + total, g_event_used);
+  }
+}
+
+static bool poll_event_daemon(void) {
+  if (!g_events_enabled) return true;
+  if (g_event_daemon < 0) {
+    if (g_event_retry_at && time(NULL) < g_event_retry_at) return true;
+    return connect_event_daemon();
+  }
+  for (int iteration = 0; iteration < 16; iteration++) {
+    if (g_event_used == sizeof(g_event_bytes)) {
+      drop_event_daemon();
+      return true;
+    }
+    ssize_t received = recv(g_event_daemon, g_event_bytes + g_event_used,
+                            sizeof(g_event_bytes) - g_event_used, MSG_DONTWAIT);
+    if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                         errno == EINTR))
+      return consume_event_frames();
+    if (received <= 0) {
+      drop_event_daemon();
+      return true;
+    }
+    g_event_used += (size_t)received;
+    if (!consume_event_frames()) return false;
+  }
+  return true;
 }
 
 static bool poll_offers(void) {
@@ -670,7 +1046,7 @@ static bool poll_offers(void) {
       continue;
     }
     if (current.state != slot->reported_state) {
-      ok = send_state(&current, NULL);
+      ok = send_state(&current, NULL, NULL);
       slot->reported_state = current.state;
     }
     slot->offer = current;
@@ -691,7 +1067,7 @@ static bool poll_offers(void) {
       continue;
     if (snapshot.bytes_received != slot->reported_bytes ||
         strcmp(snapshot.status, slot->reported_status) != 0) {
-      ok = send_state(&current, &snapshot);
+      ok = send_state(&current, &snapshot, NULL);
       slot->reported_bytes = snapshot.bytes_received;
       snprintf(slot->reported_status, sizeof(slot->reported_status), "%s",
                snapshot.status);
@@ -719,8 +1095,15 @@ int main(void) {
     fd_set input;
     FD_ZERO(&input);
     FD_SET(STDIN_FILENO, &input);
-    struct timeval timeout = {.tv_sec = 0, .tv_usec = 250000};
-    int ready = select(STDIN_FILENO + 1, &input, NULL, NULL, &timeout);
+    int maximum_fd = STDIN_FILENO;
+    if (g_event_daemon >= 0) {
+      FD_SET(g_event_daemon, &input);
+      if (g_event_daemon > maximum_fd) maximum_fd = g_event_daemon;
+    }
+    struct timeval timeout = g_event_daemon_version >= 20
+        ? (struct timeval){.tv_sec = 1, .tv_usec = 0}
+        : (struct timeval){.tv_sec = 0, .tv_usec = 250000};
+    int ready = select(maximum_fd + 1, &input, NULL, NULL, &timeout);
     if (ready < 0) {
       if (errno == EINTR) continue;
       return 1;
@@ -740,6 +1123,8 @@ int main(void) {
       free(json);
       if (!ok) return 1;
     }
-    if (!poll_offers()) return 1;
+    if (!poll_event_daemon()) return 1;
+    if ((!g_events_enabled || g_event_daemon_version < 20) && !poll_offers())
+      return 1;
   }
 }

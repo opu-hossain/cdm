@@ -54,6 +54,7 @@
       "button:hover,button:focus{background:#155980}" +
       ".panel{box-sizing:border-box;width:100%;max-height:260px;overflow:auto;margin-top:4px;padding:8px;background:#20262c;color:#fff;border-radius:5px;box-shadow:0 2px 12px #0009;font:13px sans-serif}" +
       ".panel[hidden]{display:none}.title{overflow-wrap:anywhere;margin:0 0 6px}" +
+      ".panel select{box-sizing:border-box;width:100%;margin:3px 0;padding:6px;background:#111722;color:#fff;border:1px solid #657485;border-radius:4px;font:12px sans-serif}" +
       ".panel button{display:block;width:100%;margin:3px 0;text-align:left;overflow-wrap:anywhere}" +
       "button:first-of-type{display:block;margin-left:auto}";
     button = document.createElement("button");
@@ -126,16 +127,55 @@
       : pageTitle).slice(0, 120);
     panel.replaceChildren(title);
     for (const [index, item] of rows.entries()) {
+      const tracks = item.tracks || {video: [], audio: [], subtitle: []};
+      const hasVariants = tracks.video.length > 0;
       const choice = document.createElement("button");
       choice.type = "button";
       choice.textContent = item.quality
-        ? `${item.quality} · ${formatSize(item.totalBytes)} · ${item.filename}`
+        ? `${item.quality}${item.refreshRequired ? " · refresh required" : ""} · ${formatSize(item.totalBytes)} · ${item.filename}`
+        : hasVariants ? `Download selected quality · ${formatSize(item.totalBytes)}`
         : `Video${rows.length > 1 ? ` ${index + 1}` : ""} · ${item.kind === "video" ? "Original quality" : "Automatic quality"} · ${formatSize(item.totalBytes)}`;
+      let videoSelect, audioSelect;
+      if (hasVariants) {
+        videoSelect = document.createElement("select");
+        videoSelect.setAttribute("aria-label", "Video quality");
+        const automatic = document.createElement("option");
+        automatic.value = "";
+        automatic.textContent = "Automatic quality";
+        videoSelect.appendChild(automatic);
+        for (const track of tracks.video) {
+          const option = document.createElement("option");
+          option.value = track.id;
+          option.textContent = track.quality || (track.bandwidth ? `${Math.round(track.bandwidth / 1000)} kbps` : track.id);
+          videoSelect.appendChild(option);
+        }
+        panel.appendChild(videoSelect);
+        // DASH audio selection is implemented by the native engine. HLS
+        // alternate audio and subtitle output remain explicit non-choices.
+        const audio = item.kind === "dash" ? tracks.audio : [];
+        if (audio.length) {
+          audioSelect = document.createElement("select");
+          audioSelect.setAttribute("aria-label", "Audio track");
+          const automaticAudio = document.createElement("option");
+          automaticAudio.value = "";
+          automaticAudio.textContent = "Automatic audio";
+          audioSelect.appendChild(automaticAudio);
+          for (const track of audio) {
+            const option = document.createElement("option");
+            option.value = track.id;
+            option.textContent = track.name || track.language || track.id;
+            audioSelect.appendChild(option);
+          }
+          panel.appendChild(audioSelect);
+        }
+      }
       choice.addEventListener("click", async () => {
         choice.disabled = true;
         try {
-          const result = await api.runtime.sendMessage({type: "cdm_media_offer_tab", id: item.id});
-          button.textContent = result?.ok ? "Offered to cdm" : "Could not offer media";
+          const result = await api.runtime.sendMessage({type: "cdm_media_offer_tab", id: item.id,
+            selection: {video: videoSelect?.value || "", audio: audioSelect?.value || "", subtitle: ""}});
+          button.textContent = result?.ok ? "Offered to cdm" : result?.refreshRequired
+            ? "Keep the video playing and retry" : "Could not offer media";
           if (result?.ok) panel.hidden = true;
         } catch (_) {
           button.textContent = "Could not offer media";
@@ -143,7 +183,8 @@
       });
       panel.appendChild(choice);
     }
-    if (rows.some(item => item.kind === "hls" || item.kind === "dash")) {
+    if (rows.some(item => (item.tracks?.video?.length || 0) === 0 &&
+        (item.kind === "hls" || item.kind === "dash"))) {
       const note = document.createElement("p");
       note.textContent = "Streaming video: cdm selects the available quality automatically and prepares the video file.";
       panel.appendChild(note);

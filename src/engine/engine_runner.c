@@ -98,12 +98,10 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   char resolved[sizeof(d->dest_path)];
   memcpy(resolved, old_path, sizeof(resolved));
   char from_header[512];
-  char from_url[512];
-  path_filename_from_url(d->url, from_url, sizeof(from_url));
   bool header_name = path_filename_from_disposition(
       info->content_disposition, from_header, sizeof(from_header));
 
-  if (header_name && strcmp(from_header, from_url) != 0) {
+  if (header_name) {
     const char *slash = strrchr(old_path, '/');
     if (slash) {
       char directory[sizeof(old_path)];
@@ -115,11 +113,12 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
           strcmp(requested, old_path) != 0) {
         bool linked = !d->reserved_file;
         for (int attempt = 0; attempt < 1000000; attempt++) {
-          if (!path_make_unique(requested, resolved, sizeof(resolved)))
+          if (!path_make_unique_except(requested, d->reserved_file ? old_path : NULL,
+                                       resolved, sizeof(resolved)))
             return -1;
           if (!d->reserved_file)
             break;
-          if (link(old_path, resolved) == 0) {
+          if (strcmp(resolved, old_path) == 0 || link(old_path, resolved) == 0) {
             linked = true;
             break;
           }
@@ -278,8 +277,10 @@ static int engine_run_download_impl(struct Download *d) {
   };
 
   FileInfo info;
-  if (curl_client_head(d->url, &req_ctx, &info) != 0) {
-    LOG_ERROR("Metadata probe failed for download %u", d->id);
+  if (curl_client_head_interruptible(d->url, &req_ctx, &info,
+                                    &d->cancel_requested, &d->pause_requested) != 0) {
+    if (!atomic_load(&d->cancel_requested) && !atomic_load(&d->pause_requested))
+      LOG_ERROR("Metadata probe failed for download %u", d->id);
     return -1;
   }
 

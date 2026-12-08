@@ -7,6 +7,10 @@
 #define DASH_URL_MAX 2048
 #define DASH_MAX_SEGMENTS 4096
 #define DASH_MAX_MANIFEST_BYTES (1024 * 1024)
+#define DASH_MAX_VIDEO_REPRESENTATIONS 32
+#define DASH_MAX_AUDIO_REPRESENTATIONS 16
+#define DASH_MAX_TEXT_REPRESENTATIONS 16
+#define DASH_SELECTION_MAX 64 /* includes the terminating NUL */
 typedef enum {
   DASH_OK,
   DASH_INVALID,
@@ -22,22 +26,64 @@ typedef struct {
   bool present;
   char representation_id[256];
   uint64_t bandwidth; /* bits/second */
+  size_t catalog_ordinal; /* ordinal among representations of this media kind */
+  size_t adaptation_ordinal, representation_ordinal;
   uint64_t timescale, presentation_time_offset;
   char initialization_url[DASH_URL_MAX]; /* empty when no initialization */
   DashSegment *segments;
   size_t segment_count;
 } DashTrack;
+
+/* Lightweight metadata for every recognized representation. Only the selected
+ * representations materialize DashSegment arrays in DashManifest.video/audio.
+ * catalog_ordinal is implicit in each media array's index; the adaptation and
+ * representation ordinals additionally disambiguate duplicate XML id values. */
+typedef struct {
+  char representation_id[256];
+  uint64_t bandwidth, width, height;
+  size_t adaptation_ordinal, representation_ordinal;
+  char codecs[256], language[64], mime_type[128];
+} DashRepresentation;
+
 typedef struct {
   double
       duration; /* finite period duration in seconds, or zero if unspecified */
-  DashTrack video, audio; /* highest bandwidth of each, first wins ties */
+  DashTrack video, audio; /* selected tracks; automatic is highest, first tie */
+  DashRepresentation video_catalog[DASH_MAX_VIDEO_REPRESENTATIONS];
+  size_t video_catalog_count;
+  DashRepresentation audio_catalog[DASH_MAX_AUDIO_REPRESENTATIONS];
+  size_t audio_catalog_count;
+  DashRepresentation text_catalog[DASH_MAX_TEXT_REPRESENTATIONS];
+  size_t text_catalog_count;
+  /* Canonical descriptor for the tracks actually selected, including automatic
+   * choices: v<ordinal>.<bandwidth>|a<ordinal>. It is mixed into resume state.
+   */
+  char selection[DASH_SELECTION_MAX];
 } DashManifest;
+
+/* Parse with an optional compact selection descriptor. Video IDs are
+ * "v<zero-based-video-ordinal>.<bandwidth>", audio IDs are "a<ordinal>", and
+ * subtitle IDs are "s<ordinal>". Components use canonical v|a|s order, with no
+ * repeats; empty/NULL selects highest bandwidth independently for video/audio.
+ * Both ordinal and bandwidth must match an explicit video ID. Audio matches its
+ * ordinal. Unknown/stale IDs fail without falling back to another track.
+ * Explicit subtitle selection returns DASH_UNSUPPORTED until output/mux support
+ * exists; text metadata remains available in text_catalog for diagnostics.
+ * Selection descriptors are metadata only and are never treated as URLs.
+ */
+DashResult dash_parse_selected(const char *text, size_t length,
+                               const char *base_url, const char *selection,
+                               DashManifest *out, char *error,
+                               size_t error_size);
+
 /* Pure bounded UTF-8 XML parser, HTTP(S) URLs only, no entity/network loading.
  * Static single-period MPDs; inherited BaseURL/SegmentTemplate/SegmentList.
  * Supports Number/Time/RepresentationID/Bandwidth substitutions and timelines.
  * Dynamic, DRM, SegmentBase, byte ranges and multi-period layouts return a
  * clear unsupported error. Initialize out to zero/free before reuse; failure
- * zeros it.
+ * zeros it. dash_parse() is the automatic-selection wrapper. Catalogs retain at
+ * most 32 video, 16 audio and 16 text representations and return DASH_LIMIT on
+ * overflow. Unselected representations never allocate segment arrays.
  */
 DashResult dash_parse(const char *text, size_t length, const char *base_url,
                       DashManifest *out, char *error, size_t error_size);

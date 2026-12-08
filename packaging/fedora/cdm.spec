@@ -1,11 +1,11 @@
 Name:           cdm
-Version:        0.4.0
-Release:        0.1.rc1%{?dist}
+Version:        0.4.1
+Release:        0.1.rc2%{?dist}
 Summary:        Core Download Manager with optional browser integration
 
 License:        MIT
 URL:            https://github.com/opu-hossain/cdm
-Source0:        %{url}/archive/refs/tags/v0.4.0-rc1.tar.gz#/cdm-0.4.0-rc1.tar.gz
+Source0:        %{url}/archive/refs/tags/v0.4.1-rc2.tar.gz#/cdm-0.4.1-rc2.tar.gz
 
 BuildRequires:  cmake
 BuildRequires:  gcc
@@ -16,9 +16,6 @@ BuildRequires:  python3
 BuildRequires:  rust
 BuildRequires:  cargo
 BuildRequires:  libnotify-devel
-BuildRequires:  SDL2-devel
-BuildRequires:  libepoxy-devel
-BuildRequires:  mesa-libGL-devel
 BuildRequires:  glib2-devel
 BuildRequires:  libcurl-devel
 BuildRequires:  sqlite-devel
@@ -34,9 +31,6 @@ BuildRequires:  fontconfig-devel
 BuildRequires:  freetype-devel
 
 Requires:       libnotify
-Requires:       SDL2
-Requires:       libepoxy
-Requires:       mesa-libGL
 Requires:       glib2
 Requires:       libcurl
 Requires:       sqlite-libs
@@ -57,7 +51,7 @@ desktop client, a CLI, a resident daemon, and optional Chromium/Firefox browser
 integration.
 
 %prep
-%autosetup -n cdm-0.4.0-rc1
+%autosetup -n cdm-0.4.1-rc2
 
 %build
 %cmake \

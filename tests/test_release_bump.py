@@ -133,6 +133,23 @@ def next_version(base, kind):
     raise ValueError(kind)
 
 
+def next_free_rc(root, base):
+    """Return the first RC number that has no changelog section for `base`.
+
+    A bump to an RC that already has a section is a deliberate no-op, so the
+    snapshot assertions must target a version the fixture does not ship yet.
+    Reading the highest existing RC keeps this working after every bump.
+    """
+    text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    used = [
+        int(match)
+        for match in re.findall(
+            rf"^## \[{re.escape(base)}-rc(\d+)\]", text, re.MULTILINE
+        )
+    ]
+    return (max(used) if used else 1) + 1
+
+
 def expect_failure(root, name, old, new):
     path = root / name
     original = path.read_text(encoding="utf-8")
@@ -280,14 +297,16 @@ def main():
         before_release = changelog_section(before_changelog, current["product"])
         before_notes = (root / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8")
 
-        bump(root, "rc", "2")
-        check_versions(root, f"{base}-rc2", f"{base}~rc2", f"{base}rc2",
-                       f"{base}.2")
+        first_rc = next_free_rc(root, base)
+        second_rc = first_rc + 1
+        bump(root, "rc", str(first_rc))
+        check_versions(root, f"{base}-rc{first_rc}", f"{base}~rc{first_rc}",
+                       f"{base}rc{first_rc}", f"{base}.{first_rc}")
         after_changelog = changelog_path.read_text(encoding="utf-8")
         assert changelog_section(after_changelog, current["product"]) == before_release
-        assert after_changelog.count(f"## [{base}-rc2]") == 1
+        assert after_changelog.count(f"## [{base}-rc{first_rc}]") == 1
         assert "Snapshot this unreleased entry." in changelog_section(
-            after_changelog, f"{base}-rc2"
+            after_changelog, f"{base}-rc{first_rc}"
         )
         assert "Snapshot this unreleased entry." not in changelog_section(
             after_changelog, "Unreleased"
@@ -295,8 +314,8 @@ def main():
         assert (root / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8") == before_notes
         assert "- [x]" not in (root / "docs/RELEASE_CHECKLIST.md").read_text()
         bump(root, "rc")
-        check_versions(root, f"{base}-rc3", f"{base}~rc3", f"{base}rc3",
-                       f"{base}.3")
+        check_versions(root, f"{base}-rc{second_rc}", f"{base}~rc{second_rc}",
+                       f"{base}rc{second_rc}", f"{base}.{second_rc}")
         bump(root, "stable")
         check_versions(root, base, base, base, f"{base}.0")
         bump(root, "rcreset")

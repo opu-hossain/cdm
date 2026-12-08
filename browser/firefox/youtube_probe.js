@@ -118,5 +118,58 @@ globalThis.CdmYouTubeProbe = {
     formats.sort((a, b) => (parseInt(b.quality, 10) || 0) -
       (parseInt(a.quality, 10) || 0));
     return {videoId, title, formats};
+  },
+  // Serialized on demand after an explicit refresh/selection. The page event
+  // waiter only nudges playback; the background separately waits for a fresh
+  // SABR request. Both sides validate the current watch ID to reject SPA races.
+  playbackNudge: async function playbackNudge(expectedVideoId) {
+    function currentVideoId() {
+      try {
+        const page = new URL(location.href);
+        if (!["www.youtube.com", "m.youtube.com", "www.youtube-nocookie.com"]
+            .includes(page.hostname)) return "";
+        return page.pathname === "/watch" ? page.searchParams.get("v") || "" :
+          page.pathname.startsWith("/embed/") ? page.pathname.slice(7).split("/")[0] : "";
+      } catch (_) { return ""; }
+    }
+    if (typeof expectedVideoId !== "string" ||
+        !/^[A-Za-z0-9_-]{1,32}$/.test(expectedVideoId) ||
+        currentVideoId() !== expectedVideoId)
+      return {videoId: currentVideoId(), nudged: false, eventSeen: false};
+    const video = document.querySelector("video");
+    if (!video) return {videoId: expectedVideoId, nudged: false, eventSeen: false};
+    return new Promise(resolve => {
+      let timer, settled = false;
+      const events = ["seeked", "timeupdate", "loadeddata", "playing"];
+      const cleanup = () => {
+        clearTimeout(timer);
+        for (const name of events) video.removeEventListener(name, changed, true);
+        window.removeEventListener("yt-navigate-start", navigated, true);
+      };
+      const finish = eventSeen => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({videoId: currentVideoId(), nudged: true,
+          eventSeen: eventSeen && currentVideoId() === expectedVideoId});
+      };
+      const changed = () => finish(currentVideoId() === expectedVideoId);
+      const navigated = () => finish(false);
+      for (const name of events) video.addEventListener(name, changed, true);
+      window.addEventListener("yt-navigate-start", navigated, true);
+      timer = setTimeout(() => finish(false), 3000);
+      try {
+        if (video.paused) {
+          // Do not start playback merely to obtain authorization. The overlay
+          // asks the user to keep the video playing and retry.
+          finish(false);
+        } else if (Number.isFinite(video.currentTime)) {
+          // A minimal seek prompts the player to issue a fresh playback request
+          // without changing quality or reusing an expired authorization token.
+          const target = Math.max(0, video.currentTime - 0.05);
+          video.currentTime = target;
+        } else finish(false);
+      } catch (_) { finish(false); }
+    });
   }
 };

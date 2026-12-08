@@ -14,6 +14,90 @@ typedef struct {
   DashResult result;
   const char *message;
 } Parse;
+static bool fail(Parse *p, DashResult result, const char *message);
+typedef struct {
+  bool has_video, has_audio, has_subtitles;
+  uint64_t video_ordinal, video_bandwidth, audio_ordinal, subtitle_ordinal;
+} DashSelection;
+static bool selection_number(const char *text, size_t *position, size_t end,
+                             uint64_t *out) {
+  size_t start = *position;
+  if (start == end || (text[start] == '0' && start + 1 < end))
+    return false;
+  uint64_t value = 0;
+  while (*position < end) {
+    char c = text[*position];
+    if (c < '0' || c > '9')
+      return false;
+    unsigned int digit = (unsigned int)(c - '0');
+    if (value > (UINT64_MAX - digit) / 10)
+      return false;
+    value = value * 10 + digit;
+    (*position)++;
+  }
+  *out = value;
+  return true;
+}
+static bool parse_selection(Parse *p, const char *text, DashSelection *out) {
+  memset(out, 0, sizeof(*out));
+  if (!text || !*text)
+    return true;
+  size_t length = 0;
+  while (length < DASH_SELECTION_MAX && text[length])
+    length++;
+  if (length == DASH_SELECTION_MAX)
+    return fail(p, DASH_LIMIT, "DASH selection descriptor is too long");
+  size_t position = 0;
+  unsigned int previous_kind = 0;
+  while (position < length) {
+    size_t end = position;
+    while (end < length && text[end] != '|')
+      end++;
+    char kind = text[position++];
+    unsigned int rank = kind == 'v' ? 1 : kind == 'a' ? 2 : kind == 's' ? 3 : 0;
+    if (!rank || rank <= previous_kind)
+      return fail(
+          p, DASH_INVALID,
+          "DASH selection must use canonical v|a|s order without repeats");
+    previous_kind = rank;
+    size_t number_end = end;
+    if (kind == 'v') {
+      size_t dot = position;
+      while (dot < end && text[dot] != '.')
+        dot++;
+      if (dot == end)
+        return fail(p, DASH_INVALID, "malformed DASH video selection ID");
+      number_end = dot;
+    }
+    uint64_t ordinal = 0;
+    if (!selection_number(text, &position, number_end, &ordinal))
+      return fail(p, DASH_INVALID, "malformed DASH selection ordinal");
+    if (kind == 'v') {
+      position++;
+      if (!selection_number(text, &position, end, &out->video_bandwidth) ||
+          !out->video_bandwidth)
+        return fail(p, DASH_INVALID,
+                    "malformed DASH video selection bandwidth");
+      out->has_video = true;
+      out->video_ordinal = ordinal;
+    } else if (kind == 'a') {
+      out->has_audio = true;
+      out->audio_ordinal = ordinal;
+    } else {
+      out->has_subtitles = true;
+      out->subtitle_ordinal = ordinal;
+    }
+    if (position != end)
+      return fail(p, DASH_INVALID, "malformed DASH selection descriptor");
+    if (end < length)
+      position = end + 1;
+    else
+      position = end;
+    if (end + 1 == length && text[end] == '|')
+      return fail(p, DASH_INVALID, "malformed DASH selection descriptor");
+  }
+  return true;
+}
 static bool fail(Parse *p, DashResult result, const char *message) {
   if (p->result == DASH_OK) {
     p->result = result;
@@ -545,6 +629,51 @@ static bool validate_tree(Parse *p, xmlNode *n, unsigned depth, size_t *count) {
   }
   return true;
 }
+static bool catalog_string(Parse *p, xmlNode **nodes, size_t count,
+                           const char *name, char *out, size_t capacity) {
+  char *value = inherited(nodes, count, name);
+  if (!value) {
+    out[0] = 0;
+    return true;
+  }
+  size_t length = strlen(value);
+  bool ok = length < capacity;
+  if (ok)
+    memcpy(out, value, length + 1);
+  xmlFree(value);
+  return ok || fail(p, DASH_LIMIT, "DASH catalog metadata value is too long");
+}
+static bool catalog_entry(Parse *p, xmlNode *set, xmlNode *rep,
+                          size_t adaptation_ordinal,
+                          size_t representation_ordinal,
+                          DashRepresentation *entry) {
+  xmlNode *nodes[] = {rep, set};
+  char *bandwidth = property(rep, "bandwidth");
+  bool ok = uint_value(p, bandwidth, &entry->bandwidth) && entry->bandwidth;
+  xmlFree(bandwidth);
+  if (!ok)
+    return fail(p, DASH_INVALID, "invalid representation bandwidth");
+  char *id = property(rep, "id");
+  if (id) {
+    size_t length = strlen(id);
+    ok = length < sizeof(entry->representation_id);
+    if (ok)
+      memcpy(entry->representation_id, id, length + 1);
+    xmlFree(id);
+    if (!ok)
+      return fail(p, DASH_LIMIT, "representation ID too long");
+  }
+  entry->adaptation_ordinal = adaptation_ordinal;
+  entry->representation_ordinal = representation_ordinal;
+  return catalog_string(p, nodes, 2, "codecs", entry->codecs,
+                        sizeof(entry->codecs)) &&
+         catalog_string(p, nodes, 2, "lang", entry->language,
+                        sizeof(entry->language)) &&
+         catalog_string(p, nodes, 2, "mimeType", entry->mime_type,
+                        sizeof(entry->mime_type)) &&
+         number(p, nodes, 2, "width", 0, &entry->width) &&
+         number(p, nodes, 2, "height", 0, &entry->height);
+}
 void dash_manifest_free(DashManifest *m) {
   if (!m)
     return;
@@ -552,9 +681,11 @@ void dash_manifest_free(DashManifest *m) {
   free(m->audio.segments);
   memset(m, 0, sizeof(*m));
 }
-DashResult dash_parse(const char *text, size_t length, const char *base,
+DashResult dash_parse_selected(const char *text, size_t length,
+                               const char *base, const char *selection,
                       DashManifest *out, char *error, size_t error_size) {
   Parse p = {DASH_OK, NULL};
+  DashSelection requested = {0};
   DashManifest m = {0};
   xmlDoc *doc = NULL;
   if (out)
@@ -563,6 +694,13 @@ DashResult dash_parse(const char *text, size_t length, const char *base,
     error[0] = 0;
   if (!out || !text || !base || !length || memchr(text, 0, length)) {
     fail(&p, DASH_INVALID, "invalid parser arguments or embedded NUL");
+    goto done;
+  }
+  if (!parse_selection(&p, selection, &requested))
+    goto done;
+  if (requested.has_subtitles) {
+    fail(&p, DASH_UNSUPPORTED,
+         "DASH subtitle selection is unsupported without output/mux support");
     goto done;
   }
   if (length > DASH_MAX_MANIFEST_BYTES) {
@@ -627,42 +765,110 @@ DashResult dash_parse(const char *text, size_t length, const char *base,
   }
   xmlNode *chosen_video = NULL, *chosen_audio = NULL, *video_set = NULL,
           *audio_set = NULL;
-  uint64_t video_bw = 0, audio_bw = 0;
+  size_t chosen_video_ordinal = SIZE_MAX, chosen_audio_ordinal = SIZE_MAX;
+  bool video_ordinal_found = false, audio_ordinal_found = false;
+  size_t adaptation_ordinal = 0;
   for (xmlNode *set = period->children; set; set = set->next)
     if (named(set, "AdaptationSet")) {
+      size_t representation_ordinal = 0;
       for (xmlNode *rep = set->children; rep; rep = rep->next)
         if (named(rep, "Representation")) {
           xmlNode *anc[] = {rep, set};
           char *kind = inherited(anc, 2, "contentType"),
                *mime = inherited(anc, 2, "mimeType");
           bool video = kind ? !strcmp(kind, "video")
-                            : mime && !strncmp(mime, "video/", 6),
-               audio = kind ? !strcmp(kind, "audio")
+                            : mime && !strncmp(mime, "video/", 6);
+          bool audio = kind ? !strcmp(kind, "audio")
                             : mime && !strncmp(mime, "audio/", 6);
+          bool text =
+              kind ? !strcmp(kind, "text")
+                   : mime && (!strncmp(mime, "text/", 5) ||
+                              !strcmp(mime, "application/ttml+xml") ||
+                              !strcmp(mime, "application/x-srt"));
           xmlFree(kind);
           xmlFree(mime);
-          if (!video && !audio)
-            continue;
-          char *b = property(rep, "bandwidth");
-          uint64_t bw = 0;
-          bool ok = uint_value(&p, b, &bw) && bw;
-          xmlFree(b);
-          if (!ok) {
-            fail(&p, DASH_INVALID, "invalid representation bandwidth");
-            goto done;
+          DashRepresentation *entry = NULL;
+          size_t ordinal = 0;
+          if (video) {
+            if (m.video_catalog_count == DASH_MAX_VIDEO_REPRESENTATIONS) {
+              fail(&p, DASH_LIMIT, "DASH video catalog limit exceeded");
+              goto done;
+            }
+            ordinal = m.video_catalog_count;
+            entry = &m.video_catalog[ordinal];
+          } else if (audio) {
+            if (m.audio_catalog_count == DASH_MAX_AUDIO_REPRESENTATIONS) {
+              fail(&p, DASH_LIMIT, "DASH audio catalog limit exceeded");
+              goto done;
+            }
+            ordinal = m.audio_catalog_count;
+            entry = &m.audio_catalog[ordinal];
+          } else if (text) {
+            if (m.text_catalog_count == DASH_MAX_TEXT_REPRESENTATIONS) {
+              fail(&p, DASH_LIMIT, "DASH text catalog limit exceeded");
+              goto done;
+            }
+            ordinal = m.text_catalog_count;
+            entry = &m.text_catalog[ordinal];
           }
-          if (video && (!chosen_video || bw > video_bw)) {
-            chosen_video = rep;
-            video_set = set;
-            video_bw = bw;
+          if (entry) {
+            if (!catalog_entry(&p, set, rep, adaptation_ordinal,
+                               representation_ordinal, entry))
+              goto done;
+            if (video) {
+              m.video_catalog_count++;
+              if (requested.has_video) {
+                if (requested.video_ordinal == ordinal) {
+                  video_ordinal_found = true;
+                  if (requested.video_bandwidth == entry->bandwidth) {
+                    chosen_video = rep;
+                    video_set = set;
+                    chosen_video_ordinal = ordinal;
+                  }
+                }
+              } else if (!chosen_video ||
+                         entry->bandwidth >
+                             m.video_catalog[chosen_video_ordinal].bandwidth) {
+                chosen_video = rep;
+                video_set = set;
+                chosen_video_ordinal = ordinal;
+              }
+            } else if (audio) {
+              m.audio_catalog_count++;
+              if (requested.has_audio) {
+                if (requested.audio_ordinal == ordinal) {
+                  audio_ordinal_found = true;
+                  chosen_audio = rep;
+                  audio_set = set;
+                  chosen_audio_ordinal = ordinal;
+                }
+              } else if (!chosen_audio ||
+                         entry->bandwidth >
+                             m.audio_catalog[chosen_audio_ordinal].bandwidth) {
+                chosen_audio = rep;
+                audio_set = set;
+                chosen_audio_ordinal = ordinal;
+              }
+            } else
+              m.text_catalog_count++;
           }
-          if (audio && (!chosen_audio || bw > audio_bw)) {
-            chosen_audio = rep;
-            audio_set = set;
-            audio_bw = bw;
-          }
+          representation_ordinal++;
         }
+      adaptation_ordinal++;
     }
+  if (requested.has_video && !video_ordinal_found) {
+    fail(&p, DASH_INVALID, "unknown DASH video selection ID");
+    goto done;
+  }
+  if (requested.has_video && !chosen_video) {
+    fail(&p, DASH_INVALID,
+         "DASH video selection bandwidth is stale or incorrect");
+    goto done;
+  }
+  if (requested.has_audio && !audio_ordinal_found) {
+    fail(&p, DASH_INVALID, "unknown DASH audio selection ID");
+    goto done;
+  }
   if (!chosen_video && !chosen_audio) {
     fail(&p, DASH_UNSUPPORTED, "no audio/video representation");
     goto done;
@@ -670,24 +876,47 @@ DashResult dash_parse(const char *text, size_t length, const char *base,
   xmlNode *chosen[] = {chosen_video, chosen_audio},
           *sets[] = {video_set, audio_set};
   DashTrack *tracks[] = {&m.video, &m.audio};
-  uint64_t bws[] = {video_bw, audio_bw};
+  DashRepresentation *catalogs[] = {m.video_catalog, m.audio_catalog};
+  size_t ordinals[] = {chosen_video_ordinal, chosen_audio_ordinal};
   for (size_t i = 0; i < 2; i++)
     if (chosen[i]) {
-      tracks[i]->bandwidth = bws[i];
-      char *id = property(chosen[i], "id");
-      if (id) {
-        if (strlen(id) >= sizeof(tracks[i]->representation_id)) {
-          xmlFree(id);
-          fail(&p, DASH_LIMIT, "representation ID too long");
-          goto done;
-        }
-        strcpy(tracks[i]->representation_id, id);
-        xmlFree(id);
-      }
+      DashRepresentation *entry = &catalogs[i][ordinals[i]];
+      tracks[i]->bandwidth = entry->bandwidth;
+      tracks[i]->catalog_ordinal = ordinals[i];
+      tracks[i]->adaptation_ordinal = entry->adaptation_ordinal;
+      tracks[i]->representation_ordinal = entry->representation_ordinal;
+      strcpy(tracks[i]->representation_id, entry->representation_id);
       xmlNode *levels[] = {root, period, sets[i], chosen[i]};
       if (!fill_track(&p, levels, base, m.duration, tracks[i]))
         goto done;
     }
+  char video_id[40] = "", audio_id[24] = "";
+  if (m.video.present) {
+    int count = snprintf(video_id, sizeof(video_id), "v%llu.%llu",
+                         (unsigned long long)m.video.catalog_ordinal,
+                         (unsigned long long)m.video.bandwidth);
+    if (count < 0 || (size_t)count >= sizeof(video_id)) {
+      fail(&p, DASH_LIMIT, "canonical DASH video selection is too long");
+      goto done;
+    }
+  }
+  if (m.audio.present) {
+    int count = snprintf(audio_id, sizeof(audio_id), "a%llu",
+                         (unsigned long long)m.audio.catalog_ordinal);
+    if (count < 0 || (size_t)count >= sizeof(audio_id)) {
+      fail(&p, DASH_LIMIT, "canonical DASH audio selection is too long");
+      goto done;
+    }
+  }
+  int selection_length = snprintf(m.selection, sizeof(m.selection), "%s%s%s",
+                                  video_id,
+                                  m.video.present && m.audio.present ? "|" : "",
+                                  audio_id);
+  if (selection_length < 0 ||
+      (size_t)selection_length >= sizeof(m.selection)) {
+    fail(&p, DASH_LIMIT, "canonical DASH selection is too long");
+    goto done;
+  }
 done:
   xmlFreeDoc(doc);
   if (p.result == DASH_OK)
@@ -705,6 +934,11 @@ done:
   return p.result;
 }
 
+DashResult dash_parse(const char *text, size_t length, const char *base,
+                      DashManifest *out, char *error, size_t error_size) {
+  return dash_parse_selected(text, length, base, NULL, out, error, error_size);
+}
+
 /* DASH shares the HLS whole-file asset pool, hashed resume state, validator
  * checks and ordered assembly; only manifest interpretation and final mux
  * differ. */
@@ -717,6 +951,7 @@ done:
 #include "../utils/path.h"
 #include "finalize.h"
 #include "hls.h"
+#include <openssl/evp.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -772,6 +1007,27 @@ static bool reserve_track(const char *path) {
     close(fd);
   return ok;
 }
+static bool selected_fingerprint(const char root[65], const char *selection,
+                                 char output[65]) {
+  char identity[192];
+  int count = snprintf(identity, sizeof(identity), "%s|%s", root,
+                       selection ? selection : "");
+  if (count < 0 || (size_t)count >= sizeof(identity))
+    return false;
+  unsigned char digest[32];
+  unsigned int size = 0;
+  if (EVP_Digest(identity, (size_t)count, digest, &size, EVP_sha256(), NULL) != 1 ||
+      size != 32)
+    return false;
+  const char digits[] = "0123456789abcdef";
+  for (size_t i = 0; i < 32; i++) {
+    output[i * 2] = digits[digest[i] >> 4];
+    output[i * 2 + 1] = digits[digest[i] & 15];
+  }
+  output[64] = '\0';
+  return true;
+}
+
 static int download_track(Download *d, const DashTrack *track, const char *path,
                           const char *fingerprint, uint64_t *bytes) {
   HlsPlaylist p = {.end_list = true, .segment_count = track->segment_count};
@@ -875,8 +1131,10 @@ int dash_run_download(Download *d) {
   if (rc != 0)
     goto finish;
   rc = -1;
-  DashResult parse_result = dash_parse((char *)buffer, length, base, &manifest,
-                                       error, sizeof(error));
+  DashResult parse_result = dash_parse_selected(
+      (char *)buffer, length, base,
+      d->site_format_id[0] ? d->site_format_id : NULL, &manifest, error,
+      sizeof(error));
   if (parse_result != DASH_OK) {
     LOG_WARN("DASH download %u: %s", d->id, error);
     if (parse_result != DASH_NO_MEMORY) {
@@ -885,13 +1143,16 @@ int dash_run_download(Download *d) {
     }
     goto finish;
   }
+  char track_identity[65];
+  if (!selected_fingerprint(fingerprint, manifest.selection, track_identity))
+    goto finish;
   atomic_store(&d->bytes_downloaded, 0);
   if (manifest.video.present &&
-      (rc = download_track(d, &manifest.video, video, fingerprint, &vbytes)) !=
+      (rc = download_track(d, &manifest.video, video, track_identity, &vbytes)) !=
           0)
     goto finish;
   if (manifest.audio.present &&
-      (rc = download_track(d, &manifest.audio, audio, fingerprint, &abytes)) !=
+      (rc = download_track(d, &manifest.audio, audio, track_identity, &abytes)) !=
           0)
     goto finish;
   if (dash_stopped(d)) {

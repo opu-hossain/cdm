@@ -18,17 +18,17 @@ use super::{RootView, actions};
 /// Search and download actions. This bar belongs to the main content pane;
 /// settings and the theme preference remain in the sidebar's Settings view.
 pub(super) fn topbar(
-    model: &AppModel,
+    view: &RootView,
     search_input: &Entity<InputState>,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    let selected = model.selected_row();
+    let selected = view
+        .model
+        .selected_row()
+        .filter(|row| view.pending_control(row.id).is_none());
     let can_pause = command_enabled(selected, RowCommand::Pause);
-    let can_delete = command_enabled(selected, RowCommand::DeleteFile);
     let background = cx.theme().background;
     let border = cx.theme().border;
-    let soft_danger = cx.theme().red_light;
-    let danger_text = cx.theme().danger;
 
     div()
         .id("topbar")
@@ -81,22 +81,6 @@ pub(super) fn topbar(
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(id) = this.model.downloads.selected_id() {
                                 this.run_row_command(id, RowCommand::Pause, window, cx);
-                            }
-                        })),
-                ))
-                .child(toolbar_slot(
-                    "action-delete",
-                    Button::new("action-delete")
-                        .icon(IconName::Trash)
-                        .label("Delete file")
-                        .small()
-                        .tooltip("Delete the selected file")
-                        .disabled(!can_delete)
-                        .bg(soft_danger)
-                        .text_color(danger_text)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(id) = this.model.downloads.selected_id() {
-                                this.open_delete_confirm(id, window, cx);
                             }
                         })),
                 )),
@@ -372,20 +356,6 @@ mod tests {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
 
-        let row = cx.debug_bounds("download-1").expect("completed row");
-        cx.simulate_click(row.center(), Modifiers::none());
-        draw(cx);
-        cx.update(|window, cx| window.click("action-delete", cx));
-        draw(cx);
-        assert!(view.read_with(cx, |view, _| {
-            view.model
-                .downloads
-                .dialogs
-                .is_open(crate::model::Dialog::DeleteConfirm)
-        }));
-
-        cx.simulate_keystrokes("escape");
-        draw(cx);
         let row = cx.debug_bounds("download-2").expect("active row");
         cx.simulate_click(row.center(), Modifiers::none());
         draw(cx);
@@ -408,16 +378,17 @@ mod tests {
         let (_view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
 
-        for selector in ["action-add", "action-pause", "action-delete"] {
+        for selector in ["action-add", "action-pause"] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
+        assert!(cx.update(|window, _| window.try_find("action-delete").is_none()));
         assert!(cx.update(|window, _| window.try_find("action-settings").is_none()));
         assert!(cx.update(|window, _| window.try_find("theme-toggle").is_none()));
         let topbar = cx.debug_bounds("topbar").expect("topbar is rendered");
-        let delete = cx
-            .debug_bounds("action-delete")
-            .expect("delete action is rendered");
-        assert!(delete.right() <= topbar.right());
+        let pause = cx
+            .debug_bounds("action-pause")
+            .expect("pause action is rendered");
+        assert!(pause.right() <= topbar.right());
     }
 
     #[gpui_kit::test]

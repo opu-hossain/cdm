@@ -554,11 +554,8 @@ Phase 1 removes the split-brain class of bugs; Phase 2 prevents future drift.
 
 Settings are a symptom of a few broader issues worth fixing in the same arc.
 
-1. **Keep the C GUI removed.** The main Nuklear/SDL client has been deleted;
-   `src/gui/` now contains only the browser confirmation popup and its SDL
-   backend. Port that popup to Rust as the next UI step, then remove the
-   remaining SDL/Nuklear/tinyfiledialogs stack so there is no second UI
-   implementation to drift. Do not port new features twice.
+1. **Keep the UI in Rust.** The desktop client and browser offer window both
+   live in `cdm-gui` and use the daemon's IPC interface.
 2. **Generate or verify the IPC contract.** Hand-written encoders in C and
    decoders in Rust drift (`MSG_GET_DETAILS_V2` was added without a version
    bump and is now gated on daemon `version >= 2`). Add golden byte fixtures for

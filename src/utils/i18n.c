@@ -31,7 +31,7 @@ static const struct { const char *key, *value; } builtin[] = {
   {"host.error.media_unsupported", "daemon does not support media offers"},
   {"host.error.context_unsupported", "daemon does not support browser context"},
   {"host.error.offer_rejected", "daemon rejected download offer"},
-  {"host.error.popup_missing", "cannot locate cdm popup binary"},
+  {"host.error.popup_missing", "cannot locate a compatible cdm-gui"},
   {"host.error.popup_launch", "could not launch cdm popup"},
   {"host.error.daemon_disconnected", "cdm daemon disconnected"},
   {"host.error.offer_expired", "download offer expired"},

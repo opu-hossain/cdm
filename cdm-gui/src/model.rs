@@ -39,8 +39,7 @@ pub const MAX_SPEED_LIMIT: u64 = 1_000_000_000;
 // Status
 // ---------------------------------------------------------------------------
 
-/// Canonical download status. The daemon emits uppercase strings; parsing is
-/// case-insensitive so mixed-case scheduler text cannot break filtering.
+/// Canonical download status shared by list snapshots and scheduler events.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Status {
     Queued,
@@ -57,7 +56,7 @@ impl Status {
     pub fn parse(value: &str) -> Self {
         match value.to_ascii_uppercase().as_str() {
             "QUEUED" => Status::Queued,
-            "ACTIVE" => Status::Active,
+            "ACTIVE" | "DOWNLOADING" => Status::Active,
             "PAUSED" => Status::Paused,
             "DONE" => Status::Done,
             "ERROR" => Status::Error,
@@ -91,6 +90,39 @@ impl Status {
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferControl {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl TransferControl {
+    pub fn pending_label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pausing…",
+            Self::Resume => "Resuming…",
+            Self::Cancel => "Canceling…",
+        }
+    }
+
+    pub fn failure_message(self) -> &'static str {
+        match self {
+            Self::Pause => "Could not pause the download.",
+            Self::Resume => "Could not resume the download.",
+            Self::Cancel => "Could not cancel the download.",
+        }
+    }
+
+    pub fn awaiting_status(self, status: &Status) -> bool {
+        match self {
+            Self::Pause => matches!(status, Status::Active | Status::Queued),
+            Self::Resume => *status == Status::Paused,
+            Self::Cancel => matches!(status, Status::Active | Status::Queued | Status::Paused),
+        }
     }
 }
 
@@ -1447,17 +1479,84 @@ impl Model {
 // App model and mock data
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StorageUsage {
+    total: u64,
+    used: u64,
+    available: u64,
+}
+
+impl StorageUsage {
+    pub(crate) fn new(total: u64, used: u64, available: u64) -> Self {
+        Self {
+            total,
+            used,
+            available,
+        }
+    }
+
+    pub(crate) fn total(self) -> u64 {
+        self.total
+    }
+    pub(crate) fn used(self) -> u64 {
+        self.used
+    }
+    pub(crate) fn available(self) -> u64 {
+        self.available
+    }
+
+    pub(crate) fn used_percent(self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            100.0 * (self.used as f64 / self.total as f64) as f32
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StorageVolume {
+    mount_point: String,
+    source: String,
+    usage: StorageUsage,
+}
+
+impl StorageVolume {
+    pub(crate) fn new(mount_point: String, source: String, usage: StorageUsage) -> Self {
+        Self {
+            mount_point,
+            source,
+            usage,
+        }
+    }
+
+    pub(crate) fn mount_point(&self) -> &str {
+        &self.mount_point
+    }
+    pub(crate) fn source(&self) -> &str {
+        &self.source
+    }
+    pub(crate) fn usage(&self) -> StorageUsage {
+        self.usage
+    }
+}
+
+pub(crate) fn total_storage(volumes: &[StorageVolume]) -> StorageUsage {
+    volumes
+        .iter()
+        .fold(StorageUsage::default(), |total, volume| StorageUsage {
+            total: total.total.saturating_add(volume.usage.total),
+            used: total.used.saturating_add(volume.usage.used),
+            available: total.available.saturating_add(volume.usage.available),
+        })
+}
+
 /// The root client-side state used by the GPUI window.
-///
-/// `downloads` is the pure model; the remaining fields are presentation state
-/// that will later be fed by the daemon and disk-space probes. Until the IPC
-/// wiring lands, [`AppModel::mock`] supplies a representative snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppModel {
     pub downloads: Model,
     pub connected: bool,
-    pub storage_used_percent: f32,
-    pub storage_free: String,
+    pub(crate) storage: Option<Vec<StorageVolume>>,
     pub default_folder: String,
     /// Daemon-owned update status; `None` until the first successful query.
     pub update: Option<UpdateStatus>,
@@ -1468,8 +1567,7 @@ impl Default for AppModel {
         Self {
             downloads: Model::new(),
             connected: false,
-            storage_used_percent: 0.0,
-            storage_free: String::new(),
+            storage: None,
             default_folder: String::new(),
             update: None,
         }
@@ -1611,8 +1709,18 @@ impl AppModel {
         Self {
             downloads,
             connected: true,
-            storage_used_percent: 62.0,
-            storage_free: "128 GB".to_string(),
+            storage: Some(vec![
+                StorageVolume::new(
+                    "/".into(),
+                    "/dev/nvme0n1p2".into(),
+                    StorageUsage::new(256 << 30, 112 << 30, 128 << 30),
+                ),
+                StorageVolume::new(
+                    "/home".into(),
+                    "/dev/nvme0n1p3".into(),
+                    StorageUsage::new(512 << 30, 224 << 30, 256 << 30),
+                ),
+            ]),
             default_folder: "/home/walarch/Downloads".to_string(),
             update: None,
         }

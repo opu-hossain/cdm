@@ -267,10 +267,15 @@ static bool path_exists(const char *path) {
 }
 
 bool path_make_unique(const char *path, char *out, size_t out_size) {
+  return path_make_unique_except(path, NULL, out, out_size);
+}
+
+bool path_make_unique_except(const char *path, const char *reserved,
+                             char *out, size_t out_size) {
   if (!path || !out || out_size == 0)
     return false;
 
-  if (!path_exists(path)) {
+  if ((reserved && strcmp(path, reserved) == 0) || !path_exists(path)) {
     if (strlen(path) >= out_size)
       return false;
     strcpy(out, path);
@@ -308,7 +313,7 @@ bool path_make_unique(const char *path, char *out, size_t out_size) {
                            (int)extension_len, extension);
     if (written < 0 || (size_t)written >= out_size)
       return false;
-    if (!path_exists(out))
+    if ((reserved && strcmp(out, reserved) == 0) || !path_exists(out))
       return true;
   }
 

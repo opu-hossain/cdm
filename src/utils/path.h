@@ -20,6 +20,9 @@ bool path_join(const char *dir, const char *filename, char *out,
 
 /** Choose an unused filesystem path, inserting "(n)" before the last extension. */
 bool path_make_unique(const char *path, char *out, size_t out_size);
+/* Treat the caller's own reserved destination as available. */
+bool path_make_unique_except(const char *path, const char *reserved,
+                             char *out, size_t out_size);
 
 /* Exact case-insensitive match against comma-separated lowercase extensions. */
 bool path_extension_in_list(const char *filename, const char *extensions);

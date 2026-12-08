@@ -79,10 +79,7 @@ include(FetchContent)
 # System dependencies (pkg-config)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBNOTIFY REQUIRED IMPORTED_TARGET libnotify)
-pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
-pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
     pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
 endif()
 pkg_check_modules(LIBXML2 REQUIRED IMPORTED_TARGET libxml-2.0>=2.9)
@@ -91,7 +88,6 @@ if(DOWNLOADMGR_ENABLE_TRAY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     pkg_check_modules(TRAY_GIO QUIET IMPORTED_TARGET gio-2.0)
     pkg_check_modules(TRAY_MENU QUIET IMPORTED_TARGET dbusmenu-glib-0.4)
 endif()
-find_package(OpenGL REQUIRED)
 
 if(BUILD_TESTING)
     pkg_check_modules(CRITERION REQUIRED IMPORTED_TARGET criterion)
@@ -151,7 +147,6 @@ target_link_libraries(cdm_sqlite INTERFACE ${SQLite3_LIBRARIES})
 # Vendor (third‑party) static library
 add_library(cdm_vendor STATIC
     src/vendor/cJSON.c
-    src/vendor/tinyfiledialogs.c
     src/vendor/tomlc17.c
 )
 target_include_directories(cdm_vendor PUBLIC src/vendor)
@@ -297,34 +292,15 @@ elseif(UNIX)
     target_link_libraries(downloadmgr_core PUBLIC pthread)
 endif()
 
-# Portable font embedding: no shell, xxd, Python, or runtime file lookup.
-set(GUI_FONT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/gui_font_data.h")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 # The update service reads the generated product version, so the core library
 # needs the generated include directory in addition to the cdm executable.
 target_include_directories(downloadmgr_core PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
-add_custom_command(
-    OUTPUT "${GUI_FONT_HEADER}"
-    COMMAND "${CMAKE_COMMAND}"
-        "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/LiberationSans-Regular.ttf"
-        "-DOUTPUT=${GUI_FONT_HEADER}"
-        "-DINPUT_BOLD=${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/LiberationSans-Bold.ttf"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFont.cmake"
-    DEPENDS assets/fonts/LiberationSans-Regular.ttf
-            assets/fonts/LiberationSans-Bold.ttf cmake/EmbedFont.cmake
-    VERBATIM
-)
-
-# Main executable (CLI / daemon / browser popup).
-# The desktop UI lives in cdm-gui; the remaining SDL/Nuklear code renders only
-# the browser download confirmation popup.
+# Main executable for the CLI, daemon, and desktop launcher.
 add_executable(cdm
-    "${GUI_FONT_HEADER}"
     src/main.c
     src/cli/cli.c
-    src/gui/gui_backend_sdl.c
-    src/gui/browser_popup.c
     src/native_host/browser_install.c
     src/daemon/daemon.c
 )
@@ -337,18 +313,7 @@ target_include_directories(cdm PRIVATE
     src/vendor
 )
 
-target_link_libraries(cdm PRIVATE
-    downloadmgr_core
-    PkgConfig::SDL2
-    PkgConfig::EPOXY
-    OpenGL::GL
-)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(cdm PRIVATE PkgConfig::GIO)
-endif()
-if(UNIX)
-    target_link_libraries(cdm PRIVATE m)
-endif()
+target_link_libraries(cdm PRIVATE downloadmgr_core)
 
 # Rust/GPUI frontend. `cdm gui` execs a sibling `cdm-gui` binary; there is no
 # C desktop fallback. Keep this opt-in so the daemon/CLI-only build still works
@@ -378,6 +343,8 @@ add_executable(cdm_native_host
 )
 downloadmgr_enable_warnings(cdm_native_host)
 downloadmgr_enable_sanitizer(cdm_native_host)
+target_include_directories(cdm_native_host PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 target_link_libraries(cdm_native_host PRIVATE downloadmgr_core)
 
@@ -392,6 +359,11 @@ add_custom_target(browser_extension_validate ALL
             browser/chromium/youtube_probe.js browser/firefox/youtube_probe.js
             browser/chromium/youtube_sabr_capture.js
             browser/firefox/youtube_sabr_capture.js
+            browser/chromium/background.js browser/firefox/background.js
+            browser/chromium/media_manifest.js browser/firefox/media_manifest.js
+            browser/chromium/popup.html browser/firefox/popup.html
+            browser/chromium/popup.js browser/firefox/popup.js
+            browser/chromium/popup.css browser/firefox/popup.css
     VERBATIM
 )
 
@@ -418,6 +390,11 @@ foreach(_browser IN ITEMS chromium firefox)
                 browser/${_browser}/media_overlay.js
                 browser/${_browser}/youtube_probe.js
                 browser/${_browser}/youtube_sabr_capture.js
+                browser/${_browser}/background.js
+                browser/${_browser}/media_manifest.js
+                browser/${_browser}/popup.html
+                browser/${_browser}/popup.js
+                browser/${_browser}/popup.css
                 cmake/BundleBrowserExtension.py
         VERBATIM
     )
@@ -560,8 +537,11 @@ set(CPACK_PACKAGE_RELOCATABLE OFF)
 
 # Debian.
 # libcurl4t64 on Ubuntu 24.04+; libcurl4 on older. SHLIBDEPS picks the right
-# one automatically, so we only list the GUI libs here as a floor.
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libnotify4, libsdl2-2.0-0, libepoxy0, libgl1, libglib2.0-0 | libglib2.0-0t64")
+# one automatically.
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libnotify4, libglib2.0-0 | libglib2.0-0t64")
+if(DOWNLOADMGR_BUILD_RUST_GUI)
+    string(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS ", libglib2.0-bin")
+endif()
 set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
@@ -588,7 +568,7 @@ set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
 # RPM.
 set(CPACK_RPM_PACKAGE_LICENSE "MIT")
 set(CPACK_RPM_PACKAGE_GROUP "Applications/Internet")
-set(CPACK_RPM_PACKAGE_REQUIRES "libnotify, SDL2, libepoxy, mesa-libGL, glib2")
+set(CPACK_RPM_PACKAGE_REQUIRES "libnotify, glib2")
 set(CPACK_RPM_PACKAGE_RELEASE 1)
 set(CPACK_RPM_PACKAGE_AUTOREQ ON)
 set(CPACK_RPM_PACKAGE_SUMMARY "Core Download Manager")

@@ -21,7 +21,10 @@ import time
 CONTENT = b"cdm-browser-integration\n" * 4096
 CONTEXT = {"cookie": "sid=browser-context-fixture",
            "user_agent": "cdm-browser-context-fixture-UA",
-           "referer": "https://example.invalid/browser-context-fixture"}
+           "referer": "https://example.invalid/browser-context-fixture",
+           "authorization": "Bearer browser-context-fixture",
+           "origin": "https://example.invalid",
+           "accept": "application/octet-stream"}
 OBSERVED = []
 
 
@@ -34,7 +37,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         fields = {"cookie": self.headers.get("Cookie"),
                   "user_agent": self.headers.get("User-Agent"),
-                  "referer": self.headers.get("Referer")}
+                  "referer": self.headers.get("Referer"),
+                  "authorization": self.headers.get("Authorization"),
+                  "origin": self.headers.get("Origin"),
+                  "accept": self.headers.get("Accept")}
         OBSERVED.append((self.command, fields))
         if fields != CONTEXT:
             self.send_response(403)
@@ -48,6 +54,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(CONTENT)))
         self.send_header("Accept-Ranges", "bytes")
+        if self.path.startswith("/file-name.png?"):
+            self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
         self.end_headers()
 
     def do_GET(self):
@@ -93,6 +101,61 @@ def native_reply(host: subprocess.Popen, deadline: float) -> dict:
     return json.loads(read_exact(fd, length, deadline))
 
 
+def expect_missing_popup(host: subprocess.Popen, request_id: str) -> None:
+    reply = native_reply(host, time.monotonic() + 5)
+    assert reply["type"] == "error", reply
+    assert reply["request_id"] == request_id, reply
+    assert reply["error"] == "cannot locate a compatible cdm-gui", reply
+
+
+def check_browser_filenames(host, socket_path, root, base_url):
+    for name in ["file-name.png", "file-name(1).png"]:
+        (root / name).write_bytes(b"existing file")
+
+    cases = [
+        (82, "browser-suggestion.png", "file-name(2).png"),
+        (82, "file-name.png", "file-name(3).png"),
+        (43, "my-filename.png", "my-filename.png"),
+    ]
+    for index, (message, requested, saved) in enumerate(cases):
+        request_id = f"filename-{index}"
+        offer = json.dumps({
+            "type": "download_offer", "request_id": request_id,
+            "url": f"{base_url}/file-name.png?id={index}", "filename": "browser-suggestion.png",
+        }).encode()
+        host.stdin.write(struct.pack("=I", len(offer)) + offer)
+        host.stdin.flush()
+        registered = native_reply(host, time.monotonic() + 5)
+        assert registered["type"] == "offer_registered", registered
+        expect_missing_popup(host, request_id)
+        offer_id = registered["offer_id"]
+
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(socket_path))
+            client.sendall(struct.pack("=III", 4, 79, offer_id))
+            deadline = time.monotonic() + 5
+            length = struct.unpack("=I", read_exact(client.fileno(), 4, deadline))[0]
+            metadata = json.loads(read_exact(client.fileno(), length, deadline))
+            assert metadata["filename"] == "file-name.png", metadata
+            destination = str(root / requested).encode()
+            payload = struct.pack("=II", offer_id, len(destination)) + destination
+            client.sendall(struct.pack("=II", len(payload), message) + payload)
+            result, download_id = struct.unpack("=II", read_exact(client.fileno(), 8, deadline))
+            assert result == 0 and download_id > 0, (result, download_id)
+
+        deadline = time.monotonic() + 10
+        while True:
+            event = native_reply(host, deadline)
+            if event.get("request_id") == request_id and event.get("state") in ("complete", "error"):
+                assert event["state"] == "complete", event
+                break
+        assert (root / saved).read_bytes() == CONTENT, saved
+
+    assert (root / "file-name.png").read_bytes() == b"existing file"
+    assert (root / "file-name(1).png").read_bytes() == b"existing file"
+    assert not (root / "browser-suggestion.png").exists()
+
+
 def main(cdm: str, native_host: str) -> None:
     with tempfile.TemporaryDirectory(prefix="cdm-browser-flow-") as root:
         root_path = Path(root)
@@ -103,7 +166,7 @@ def main(cdm: str, native_host: str) -> None:
             "HOME": root,
             "XDG_RUNTIME_DIR": str(runtime),
             "DOWNLOADMGR_ROOT": root,
-            "SDL_VIDEODRIVER": "dummy",  # Popup exits without a display.
+            "CDM_GUI_BINARY": str(root_path / "missing-cdm-gui"),
         })
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -126,6 +189,14 @@ def main(cdm: str, native_host: str) -> None:
             host = subprocess.Popen([native_host], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=environment)
+            hello = json.dumps({"type": "hello", "protocol": 1,
+                                "browser": "chromium", "request_id": "flow-hello"}).encode()
+            host.stdin.write(struct.pack("=I", len(hello)) + hello)
+            host.stdin.flush()
+            reply = native_reply(host, time.monotonic() + 10)
+            assert reply["type"] == "hello", reply
+            assert "offer_events" in reply["capabilities"], reply
+            assert "media_selection" in reply["capabilities"], reply
             url = f"http://127.0.0.1:{server.server_port}/sample.bin"
             offer = json.dumps({
                 "type": "download_offer", "request_id": "flow-test-1",
@@ -137,6 +208,7 @@ def main(cdm: str, native_host: str) -> None:
             reply = native_reply(host, time.monotonic() + 10)
             assert reply["type"] == "offer_registered", reply
             offer_id = reply["offer_id"]
+            expect_missing_popup(host, "flow-test-1")
 
             destination = root_path / "sample.bin"
             raw_path = str(destination).encode()
@@ -152,11 +224,11 @@ def main(cdm: str, native_host: str) -> None:
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 event = native_reply(host, deadline)
-                if event["type"] == "error":
-                    assert event["error"] == "could not launch cdm popup", event
-                    continue  # The test intentionally has no graphical display.
                 if event["type"] == "offer_state":
                     states.append(event["state"])
+                    if event["state"] == "complete":
+                        assert "speed_bps" in event, event
+                        assert "eta_seconds" in event, event
                     if event["state"] in ("complete", "error"):
                         break
             assert "complete" in states, states
@@ -171,6 +243,7 @@ def main(cdm: str, native_host: str) -> None:
             host.stdin.flush()
             reply = native_reply(host, time.monotonic() + 10)
             assert reply["type"] == "offer_registered", reply
+            expect_missing_popup(host, "cancel-flow")
             cancel_path = str(root_path / "cancel.bin").encode()
             payload = struct.pack("=II", reply["offer_id"], len(cancel_path)) + cancel_path
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -184,9 +257,6 @@ def main(cdm: str, native_host: str) -> None:
             deadline = time.monotonic() + 20
             while True:
                 event = native_reply(host, deadline)
-                if event["type"] == "error":
-                    assert event["error"] == "could not launch cdm popup", event
-                    continue
                 if event.get("request_id") == "cancel-flow" and event.get("state") in (
                     "canceled", "error", "complete"
                 ):
@@ -204,6 +274,7 @@ def main(cdm: str, native_host: str) -> None:
             reply = native_reply(host, time.monotonic() + 10)
             assert reply["type"] == "offer_registered", reply
             offer_id = reply["offer_id"]
+            expect_missing_popup(host, "context-flow")
             protected = root_path / "protected.bin"
             raw_path = str(protected).encode()
             payload = struct.pack("=II", offer_id, len(raw_path)) + raw_path
@@ -216,9 +287,6 @@ def main(cdm: str, native_host: str) -> None:
             deadline = time.monotonic() + 20
             while True:
                 event = native_reply(host, deadline)
-                if event["type"] == "error":
-                    assert event["error"] == "could not launch cdm popup", event
-                    continue
                 if event.get("state") in ("complete", "error"):
                     assert event["state"] == "complete", event
                     break
@@ -236,6 +304,8 @@ def main(cdm: str, native_host: str) -> None:
                 if artifact.is_file():
                     data = artifact.read_bytes()
                     assert all(value.encode() not in data for value in CONTEXT.values()), artifact
+            check_browser_filenames(host, socket_path, root_path,
+                                    f"http://127.0.0.1:{server.server_port}")
         finally:
             if host:
                 host.stdin.close()

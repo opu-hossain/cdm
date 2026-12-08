@@ -75,6 +75,7 @@ pub(super) fn download_list(
                     let row = this.model.downloads.row(id)?;
                     Some(row_view(
                         row,
+                        this.pending_control(id),
                         selected == Some(id),
                         surface_height,
                         &view,
@@ -124,6 +125,7 @@ pub(super) fn download_list(
 
 fn row_view(
     row: &DownloadRow,
+    pending: Option<crate::model::TransferControl>,
     selected: bool,
     row_height: Pixels,
     view: &WeakEntity<RootView>,
@@ -134,7 +136,6 @@ fn row_view(
     let name = row.filename().to_string();
     let meta = meta_line(row);
     let extension = file_extension(row);
-    let progress = row.progress.clamp(0.0, 1.0);
     let selected_background = cx.theme().list_active;
     let selected_border = cx.theme().list_active_border;
     let transparent_border = cx.theme().border.opacity(0.0);
@@ -204,7 +205,7 @@ fn row_view(
                         .truncate(),
                 )
                 .when(shows_progress(row), |element| {
-                    element.child(progress_lane(row, progress, cx))
+                    element.child(progress_lane(row, cx))
                 }),
         )
         .child(
@@ -220,7 +221,7 @@ fn row_view(
                         .flex()
                         .justify_end()
                         .flex_shrink_0()
-                        .child(status_tag(row, cx)),
+                        .child(status_tag(row, pending, cx)),
                 )
                 .child(
                     div()
@@ -347,13 +348,14 @@ fn shows_progress(row: &DownloadRow) -> bool {
     matches!(row.status, Status::Active | Status::Paused | Status::Queued)
 }
 
-fn progress_lane(row: &DownloadRow, progress: f32, cx: &Context<RootView>) -> impl IntoElement {
+fn progress_lane(row: &DownloadRow, cx: &Context<RootView>) -> impl IntoElement {
     let id = row.id;
     let label = format!("Download progress for {}", row.filename());
     let tint = tokens::status_tint(&row.status, cx);
     let progress = Progress::new(("download-progress", id))
         .xsmall()
-        .value(progress * 100.0)
+        .loading(row.status == Status::Active && row.progress < 0.0)
+        .value(row.progress.clamp(0.0, 1.0) * 100.0)
         .color(tint.foreground)
         .accessibility_label(label);
 
@@ -365,7 +367,11 @@ fn progress_lane(row: &DownloadRow, progress: f32, cx: &Context<RootView>) -> im
         .child(progress)
 }
 
-fn status_tag(row: &DownloadRow, cx: &Context<RootView>) -> Tag {
+fn status_tag(
+    row: &DownloadRow,
+    pending: Option<crate::model::TransferControl>,
+    cx: &Context<RootView>,
+) -> Tag {
     let tint = tokens::status_tint(&row.status, cx);
     let label = match &row.status {
         Status::Active => "Downloading".to_string(),
@@ -383,7 +389,7 @@ fn status_tag(row: &DownloadRow, cx: &Context<RootView>) -> Tag {
         .py_0p5()
         .rounded_full()
         .flex_shrink_0()
-        .child(label)
+        .child(pending.map_or(label, |control| control.pending_label().to_string()))
 }
 
 fn empty_state(connected: bool, cx: &Context<RootView>) -> impl IntoElement {
@@ -578,6 +584,45 @@ mod tests {
                 cx.debug_bounds(progress_selector(id)).is_none(),
                 "finished, failed, or canceled row {id} has no progress element"
             );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_progress_keeps_the_download_visible_across_refreshes(cx: &mut TestAppContext) {
+        use crate::model::{ProgressV2, StatusFilter};
+
+        let (view, cx) = crate::ui::add_root_window(cx);
+        let snapshot = view.read_with(cx, |view, _| view.model.downloads.row(2).unwrap().clone());
+        view.update(cx, |view, cx| {
+            view.model
+                .downloads
+                .filter
+                .set_status(StatusFilter::Downloading);
+            cx.notify();
+        });
+
+        for (progress, bytes_received) in [(-1.0, 10), (0.25, 25), (0.5, 50)] {
+            view.update(cx, |view, cx| {
+                view.model.downloads.apply_progress_v2(&ProgressV2 {
+                    download_id: snapshot.id,
+                    status: "Downloading".into(),
+                    progress,
+                    bytes_received,
+                    total_bytes: if progress < 0.0 { 0 } else { 100 },
+                    ..ProgressV2::default()
+                });
+                cx.notify();
+            });
+            draw(cx);
+            assert!(cx.debug_bounds("download-progress-2").is_some());
+
+            view.update(cx, |view, cx| {
+                view.model.downloads.apply_snapshot([snapshot.clone()]);
+                assert_eq!(view.model.downloads.row(2).unwrap().progress, progress);
+                cx.notify();
+            });
+            draw(cx);
+            assert!(cx.debug_bounds("download-progress-2").is_some());
         }
     }
 

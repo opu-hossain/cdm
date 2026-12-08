@@ -45,7 +45,7 @@ Implement in this dependency order:
 
 | Linux/POSIX assumption and evidence | Windows decision | macOS decision | Acceptance gate |
 |---|---|---|---|
-| `CMakeLists.txt:59-72` requires pkg-config `libnotify`, SDL2, epoxy; `CMakeLists.txt:270-290` links OpenGL and Linux GIO. `cdm-gui` is a separate Rust/GPUI client with X11/Wayland dependencies. | Split daemon/CLI, browser-popup, and Rust GUI dependencies by OS; keep SDL2/OpenGL for the popup and replace Linux epoxy/portal integration as needed. | Use the native window backend for the Rust GUI and a macOS GL loader; replace Linux portal integration. | Configure and link CLI, daemon, browser popup, GUI, and host without Linux-only pkg-config modules. |
+| `CMakeLists.txt` requires pkg-config `libnotify` and detects GIO for the Linux tray backend. `cdm-gui` uses GPUI's X11/Wayland backends for the desktop and browser offer windows. | Split daemon, CLI, and GUI dependencies by OS. | Use GPUI's native window backend and replace Linux desktop integrations. | Configure and link the CLI, daemon, GUI, and host without Linux-only pkg-config modules. |
 | `src/platform/ipc_socket.c:19-33`, `:67-163`, `:1455-1640` use Unix sockets, `flock`, UID, and `XDG_RUNTIME_DIR`. | Same-user named pipe with explicit user SID ACL, independent singleton mutex, bounded nonblocking reads/writes. | Unix-domain socket under a private per-user directory plus `flock` or a launchd-owned socket. | Two users cannot control each other's daemon; stale endpoint recovery and slow clients work. |
 | `src/daemon/daemon.c:97-147`, `:190`, `:250-253` use HOME/XDG, double fork, `isatty`, POSIX signals. | Foreground worker process launched detached through `CreateProcess`; process handle or named mutex for singleton; console-control/shutdown handler. | Foreground process supervised by per-user launchd agent, avoiding double fork under launchd; signal handling retained. | GUI/CLI auto-start, second-daemon rejection, graceful shutdown and database close. |
 | `src/platform/file_io.c:11-133`, `src/engine/finalize.c:110-151`, `src/platform/diskspace.c:3-34` use `open`, `pwrite`, `link`, `statvfs`, POSIX modes. | Use wide path APIs, exclusive creation, positioned `WriteFile`, volume free-space query, and atomic no-replace quarantine publication. | Existing POSIX calls mostly apply; validate APFS permissions, file naming and durability. | Paths with spaces/non-ASCII, collision safety, resume writes and quarantine all pass. |
@@ -55,7 +55,7 @@ Implement in this dependency order:
 | `src/platform/tray.c:7-11`, `:190-280` use StatusNotifier/GLib D-Bus; `src/daemon/daemon.c:35-84` owns action requests. | OS tray adapter behind `src/platform/tray.h`; callbacks post atomic requests to daemon owner. | macOS menu-bar adapter behind same header; daemon/GUI process ownership must be settled. | Pause/resume/quit work without cross-thread queue mutations. |
 | `src/utils/notify.c:7-59` uses libnotify or a silent stub. | Add native toast adapter with app identity and permission/activation handling. | Add native user-notification adapter with authorization handling. | Complete/error notifications work and degrade quietly when denied. |
 | `src/native_host/browser_install.c:14-93`, `:174`; `src/native_host/main_host.c:19-20`, `:46-90` assume Linux manifest dirs, `/` and `select`. | Resolve per-browser Windows manifest registration and absolute `.exe` paths; set stdin/stdout binary mode; replace `select` polling. | Resolve per-browser macOS manifest dirs and app-bundle executable path; `select` may remain. | Chromium-family/Firefox host handshake and popup handoff pass with real browsers. |
-| `src/utils/config.c:95-118`, `src/gui/theme.c:73-104` use Linux config/data paths and XDG portal. | `%APPDATA%`/local app data policy, OS theme query. | `~/Library/Application Support` policy, OS theme query. | Config survives restart; theme auto follows desktop preference. |
+| `src/utils/config.c` uses Linux config/data paths. The Rust GUI reads the window appearance through GPUI. | `%APPDATA%`/local app data policy, OS theme query. | `~/Library/Application Support` policy, OS theme query. | Config survives restart and the theme follows desktop preference. |
 
 The Windows named-pipe design must supply its own security descriptor: the
 documented default pipe ACL can grant read access beyond the owner
@@ -130,11 +130,10 @@ MSIX. On macOS, a user LaunchAgent is appropriate for a user-owned daemon;
 Apple documents per-user LaunchAgents and their launchd ownership
 ([Apple LaunchAgents](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)).
 
-The current CMake file unconditionally requires libnotify and libepoxy
-(`CMakeLists.txt:60-70`) and installs XDG desktop files plus DEB/RPM metadata
-(`CMakeLists.txt:345-405`). Split runtime target dependencies and install rules
-by OS. Preserve SQLite >=3.24, libcurl >=7.60, libxml2 >=2.9, OpenSSL Crypto,
-SDL2 and Criterion where available (`CMakeLists.txt:60-119`, `:325-341`).
+The current CMake file requires libnotify and installs XDG desktop files and
+DEB/RPM metadata. Split runtime target dependencies and install rules by OS.
+Preserve SQLite >=3.24, libcurl >=7.60, libxml2 >=2.9, OpenSSL Crypto, and
+Criterion where available.
 `DOWNLOADMGR_ENABLE_TRAY` is Linux-only already (`CMakeLists.txt:68-72`,
 `:206-212`); a new OS tray backend should be an independent feature option.
 Do not call DEB/RPM/Arch scripts on other OSes. Decide Windows installer and

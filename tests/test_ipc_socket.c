@@ -721,7 +721,7 @@ Test(ipc, client_connect_send_receive, .disabled = true) {
 static int browser_server_thread(void *unused) {
   (void)unused;
   while (atomic_load(&browser_server_running))
-    ipc_server_poll();
+    ipc_server_poll(20);
   return 0;
 }
 
@@ -857,7 +857,7 @@ Test(ipc, duplicate_v2_add_returns_existing_id_without_second_row) {
   unsetenv("DOWNLOADMGR_ROOT");
 }
 
-Test(ipc, remove_download_preserves_or_deletes_file_and_rejects_active) {
+Test(ipc, remove_download_only_deletes_files_for_completed_rows) {
   char dir[] = "/tmp/cdm-remove-ipc-XXXXXX";
   cr_assert_not_null(mkdtemp(dir));
   setenv("DOWNLOADMGR_ROOT", dir, 1);
@@ -906,6 +906,11 @@ Test(ipc, remove_download_preserves_or_deletes_file_and_rejects_active) {
   cr_assert_eq(db_count_downloads_total(), 1);
   queue_manager_update_status(second, DOWNLOAD_PAUSED);
   cr_assert_eq(db_update_status(second, "PAUSED"), 0);
+  cr_assert_eq(ipc_send_remove_download(client, second, true, &result), 0);
+  cr_assert_eq(result, IPC_RESULT_REJECTED);
+  cr_assert_eq(access(remove_path, F_OK), 0);
+  queue_manager_update_status(second, DOWNLOAD_DONE);
+  cr_assert_eq(db_update_status(second, "DONE"), 0);
   cr_assert_eq(ipc_send_remove_download(client, second, true, &result), 0);
   cr_assert_eq(result, IPC_RESULT_OK);
   cr_assert_eq(ipc_read_exact(client, &removed_event,

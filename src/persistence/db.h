@@ -73,8 +73,8 @@ int db_insert_reserved_download(uint32_t id, const char *url,
 int db_insert_reserved_download_auto(uint32_t id, const char *url,
                                      const char *dest_path,
                                      const RequestOptions *opts);
-/* 0 = deleted, 1 = ACTIVE (refused), 2 = not found, -1 = database error.
- * File deletion happens after the database transaction commits. */
+/* 0 = deleted, 1 = refused by status, 2 = not found, -1 = database or file error.
+ * Only DONE downloads may delete files. A missing file allows history removal. */
 int db_delete_download(uint32_t id, int delete_file);
 int db_complete_media_outputs(uint32_t id, const char *path, const char *companion, uint64_t size);
 int db_get_companion_path(uint32_t id, char *out, size_t out_size);

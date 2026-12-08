@@ -37,13 +37,13 @@ static void fill_file(const char *path, char value, uint64_t length) {
 /* Keep this coordinator unit test isolated from the real HLS/curl backend.
  * The process-restart HTTP fixture tests the full HLS implementation. */
 static int hls_calls;
-int hls_run_download(Download *d) {
+int __wrap_hls_run_download(Download *d) {
   cr_assert_eq(d->media_kind, DOWNLOAD_MEDIA_HLS);
   hls_calls++;
   return hls_result;
 }
-void hls_discard_state(const char *destination) { (void)destination; }
-void dash_discard_state(const char *destination) { (void)destination; }
+void __wrap_hls_discard_state(const char *destination) { (void)destination; }
+void __wrap_dash_discard_state(const char *destination) { (void)destination; }
 
 Test(engine_runner, hls_dispatch_preserves_lost_context_guard) {
   Download d = {.media_kind = DOWNLOAD_MEDIA_HLS};
@@ -60,17 +60,22 @@ Test(engine_runner, retired_site_jobs_do_not_start_an_external_tool) {
   cr_assert_eq(engine_run_download(&d), -8);
 }
 
-int dash_run_download(Download *d) { cr_assert_eq(d->media_kind, DOWNLOAD_MEDIA_DASH); return -7; }
+int __wrap_dash_run_download(Download *d) { cr_assert_eq(d->media_kind, DOWNLOAD_MEDIA_DASH); return -7; }
 Test(engine_runner, dash_dispatch_preserves_lost_context_guard) {
  Download d = {.media_kind = DOWNLOAD_MEDIA_DASH};
  cr_assert_eq(engine_run_download(&d), -7); d.requires_browser_context = true;
  cr_assert_eq(engine_run_download(&d), -5);
 }
 /* Mocks for external dependencies */
-int __wrap_curl_client_head(const char *url, const RequestContext *ctx,
-                            FileInfo *out) {
+int __wrap_curl_client_head_interruptible(const char *url,
+                                          const RequestContext *ctx,
+                                          FileInfo *out,
+                                          const _Atomic bool *cancel,
+                                          const _Atomic bool *pause) {
   (void)url;
   (void)ctx;
+  if (atomic_load(cancel) || atomic_load(pause))
+    return -1;
   memset(out, 0, sizeof(*out));
   out->total_size = fallback_scenario ? fallback_size : 1000;
   out->supports_ranges = true;

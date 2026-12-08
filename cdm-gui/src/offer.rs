@@ -1,0 +1,404 @@
+//! Pure state for the standalone browser-offer window.
+
+use crate::ipc::browser::{
+    BrowserMediaInfo, BrowserMediaKind, BrowserOffer, BrowserProgress, MediaSelection, OfferTrack,
+};
+use crate::ipc::{AddOutcome, EventProgressV2};
+use crate::model::{UNKNOWN_ETA, is_http_url};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OfferPhase {
+    #[default]
+    Review,
+    Progress,
+}
+
+#[derive(Clone, Debug)]
+pub struct OfferModel {
+    pub offer: BrowserOffer,
+    pub context_flags: u32,
+    pub media_kind: BrowserMediaKind,
+    pub media_info: Option<BrowserMediaInfo>,
+    pub filename: String,
+    filename_edited: bool,
+    pub folder: String,
+    pub selection: MediaSelection,
+    pub phase: OfferPhase,
+    pub duplicate: bool,
+    pub download_id: u32,
+    pub destination: String,
+    pub progress: BrowserProgress,
+    pub rich_progress: Option<EventProgressV2>,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub media_pending: bool,
+    pub media_failed: bool,
+}
+
+impl OfferModel {
+    pub fn new(
+        offer: BrowserOffer,
+        context_flags: u32,
+        media_kind: BrowserMediaKind,
+        media_info: Option<BrowserMediaInfo>,
+        default_folder: String,
+    ) -> Self {
+        let filename = normalized_filename(&offer.filename, media_kind);
+        Self {
+            offer,
+            context_flags,
+            media_kind,
+            media_info,
+            filename,
+            filename_edited: false,
+            folder: default_folder,
+            selection: MediaSelection::default(),
+            phase: OfferPhase::Review,
+            duplicate: false,
+            download_id: 0,
+            destination: String::new(),
+            progress: BrowserProgress::default(),
+            rich_progress: None,
+            error: None,
+            submitting: false,
+            media_pending: false,
+            media_failed: false,
+        }
+    }
+
+    pub fn is_v3(&self) -> bool {
+        self.media_info
+            .as_ref()
+            .is_some_and(|info| info.offer_version == 3)
+    }
+
+    pub fn edit_filename(&mut self, filename: String) {
+        if filename != self.filename {
+            self.filename_edited = true;
+            self.filename = filename;
+        }
+    }
+
+    pub fn auto_filename(&self) -> bool {
+        !self.filename_edited
+            && matches!(
+                self.media_kind,
+                BrowserMediaKind::None | BrowserMediaKind::Video
+            )
+    }
+
+    pub fn apply_suggested_filename(&mut self, filename: &str) {
+        if self.phase == OfferPhase::Review && self.auto_filename() && filename_valid(filename) {
+            self.filename = filename.into();
+        }
+    }
+
+    pub fn should_dismiss_on_close(&self) -> bool {
+        self.phase == OfferPhase::Review && self.offer.offer_id != 0
+    }
+
+    pub fn validate(&self) -> Result<String, &'static str> {
+        if !is_http_url(&self.offer.url) {
+            return Err("The download URL is not valid.");
+        }
+        if self.folder.is_empty() {
+            return Err("Choose a destination folder.");
+        }
+        if !filename_valid(&self.filename) {
+            return Err("Choose a valid filename.");
+        }
+        join_path(&self.folder, &self.filename)
+    }
+
+    pub fn confirm_started(&mut self, outcome: AddOutcome, destination: String) -> bool {
+        self.submitting = false;
+        if outcome.id == 0 || (!outcome.result.is_ok() && !outcome.is_duplicate()) {
+            self.error = Some(
+                match outcome.result {
+                    crate::ipc::IpcResult::NotFound => {
+                        "The daemon no longer has this offer. Close the browser offer and try again."
+                    }
+                    crate::ipc::IpcResult::Rejected => {
+                        "The daemon rejected this offer. Check site exclusions and filters."
+                    }
+                    _ => {
+                        "The daemon could not reserve the destination or enqueue the download. Check the daemon log and destination permissions."
+                    }
+                }
+                .into(),
+            );
+            return false;
+        }
+        self.duplicate = outcome.is_duplicate();
+        self.download_id = outcome.id;
+        self.destination = destination;
+        self.phase = OfferPhase::Progress;
+        self.error = None;
+        true
+    }
+
+    pub fn apply_legacy_progress(&mut self, progress: BrowserProgress) {
+        if progress.download_id != self.download_id {
+            return;
+        }
+        if !progress.dest_path.is_empty() {
+            self.destination = progress.dest_path.clone();
+            self.filename = progress
+                .dest_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&self.filename)
+                .to_string();
+        }
+        if progress.status.eq_ignore_ascii_case("CANCELED")
+            || (progress.status.eq_ignore_ascii_case("DONE") && !self.is_done())
+        {
+            self.rich_progress = None;
+        }
+        self.progress = progress;
+    }
+
+    pub fn apply_rich_progress(&mut self, progress: EventProgressV2) {
+        if progress.download_id == self.download_id {
+            self.rich_progress = Some(progress);
+        }
+    }
+
+    pub fn status(&self) -> &str {
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.status.as_str())
+            .unwrap_or(self.progress.status.as_str())
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.status().eq_ignore_ascii_case("DONE")
+    }
+
+    /// The browser progress snapshot carries the final destination path.
+    pub fn completed_destination(&self) -> Option<&str> {
+        (self.progress.status.eq_ignore_ascii_case("DONE") && !self.progress.dest_path.is_empty())
+            .then_some(self.progress.dest_path.as_str())
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.is_failed() || self.is_canceled()
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status().eq_ignore_ascii_case("ERROR")
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.status().eq_ignore_ascii_case("CANCELED")
+    }
+
+    pub fn is_finishing(&self) -> bool {
+        self.status().eq_ignore_ascii_case("FINISHING")
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        if self.is_done() {
+            return 1.0;
+        }
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.progress)
+            .unwrap_or(self.progress.progress)
+    }
+
+    pub fn bytes_received(&self) -> u64 {
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.bytes_received)
+            .unwrap_or(self.progress.bytes_received)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.total_bytes)
+            .unwrap_or(self.progress.total_bytes)
+    }
+
+    pub fn speed_bps(&self) -> u64 {
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.speed_bps)
+            .unwrap_or(0)
+    }
+
+    pub fn eta_seconds(&self) -> u64 {
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.eta_seconds)
+            .unwrap_or(UNKNOWN_ETA)
+    }
+
+    pub fn daemon_error(&self) -> Option<&str> {
+        self.rich_progress
+            .as_ref()
+            .map(|progress| progress.error.as_str())
+            .filter(|error| !error.is_empty())
+            .or_else(|| (!self.progress.error.is_empty()).then_some(self.progress.error.as_str()))
+    }
+}
+
+pub fn filename_valid(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename != "."
+        && filename != ".."
+        && !filename.contains(['/', '\\'])
+        && filename.len() < 512
+}
+
+pub fn normalized_filename(filename: &str, kind: BrowserMediaKind) -> String {
+    let extension = match kind {
+        BrowserMediaKind::Hls => Some(".ts"),
+        BrowserMediaKind::Dash => Some(".mp4"),
+        _ => None,
+    };
+    let Some(extension) = extension else {
+        return filename.to_string();
+    };
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(filename);
+    format!("{stem}{extension}")
+}
+
+pub fn join_path(folder: &str, filename: &str) -> Result<String, &'static str> {
+    let separator = if folder.ends_with('/') { "" } else { "/" };
+    let path = format!("{folder}{separator}{filename}");
+    if path.len() >= 1024 {
+        return Err("The destination path is too long.");
+    }
+    Ok(path)
+}
+
+pub fn track_choices(tracks: &[OfferTrack], automatic: &str) -> Vec<OfferTrack> {
+    let mut choices = vec![OfferTrack {
+        label: automatic.to_string(),
+        supported: true,
+        ..OfferTrack::default()
+    }];
+    choices.extend(tracks.iter().filter(|track| track.supported).cloned());
+    choices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::IpcResult;
+
+    fn model() -> OfferModel {
+        OfferModel::new(
+            BrowserOffer {
+                offer_id: 4,
+                url: "https://example.invalid/master.m3u8".into(),
+                filename: "master.m3u8".into(),
+                ..BrowserOffer::default()
+            },
+            0,
+            BrowserMediaKind::Hls,
+            None,
+            "/tmp".into(),
+        )
+    }
+
+    #[test]
+    fn validates_names_and_paths() {
+        let mut model = model();
+        assert_eq!(model.filename, "master.ts");
+        assert_eq!(model.validate().unwrap(), "/tmp/master.ts");
+        for invalid in ["", ".", "..", "a/b", "a\\b"] {
+            model.filename = invalid.into();
+            assert!(!filename_valid(invalid));
+            assert!(model.validate().is_err());
+        }
+        assert_eq!(join_path("/", "file").unwrap(), "/file");
+    }
+
+    #[test]
+    fn duplicate_enters_existing_download_progress() {
+        let mut model = model();
+        assert!(model.confirm_started(
+            AddOutcome {
+                result: IpcResult::Rejected,
+                id: 9,
+            },
+            "/tmp/master.ts".into()
+        ));
+        assert!(model.duplicate);
+        assert_eq!(model.download_id, 9);
+        assert_eq!(model.phase, OfferPhase::Progress);
+        assert!(!model.should_dismiss_on_close());
+    }
+
+    #[test]
+    fn confirmation_failure_keeps_review_and_explains_recovery() {
+        let mut model = model();
+        assert!(!model.confirm_started(
+            AddOutcome {
+                result: IpcResult::Error,
+                id: 0,
+            },
+            "/tmp/master.ts".into()
+        ));
+        assert_eq!(model.phase, OfferPhase::Review);
+        assert!(model.error.as_deref().unwrap().contains("daemon"));
+        assert!(model.error.as_deref().unwrap().contains("daemon log"));
+    }
+
+    #[test]
+    fn rich_metrics_override_legacy_progress() {
+        let mut model = model();
+        model.download_id = 7;
+        model.apply_legacy_progress(BrowserProgress {
+            download_id: 7,
+            bytes_received: 10,
+            total_bytes: 100,
+            progress: 0.1,
+            status: "ACTIVE".into(),
+            dest_path: "/tmp/file.ts".into(),
+            ..BrowserProgress::default()
+        });
+        model.apply_rich_progress(EventProgressV2 {
+            download_id: 7,
+            bytes_received: 50,
+            total_bytes: 100,
+            speed_bps: 25,
+            eta_seconds: 2,
+            progress: 0.5,
+            status: "DONE".into(),
+            ..EventProgressV2::default()
+        });
+        assert_eq!(model.bytes_received(), 50);
+        assert_eq!(model.speed_bps(), 25);
+        assert_eq!(model.eta_seconds(), 2);
+        assert!(model.is_done());
+        assert_eq!(model.filename, "file.ts");
+    }
+
+    #[test]
+    fn unsupported_tracks_do_not_become_choices() {
+        let tracks = vec![
+            OfferTrack {
+                id: "v0.100".into(),
+                label: "720p".into(),
+                supported: false,
+                ..OfferTrack::default()
+            },
+            OfferTrack {
+                id: "v1.200".into(),
+                label: "1080p".into(),
+                supported: true,
+                ..OfferTrack::default()
+            },
+        ];
+        let choices = track_choices(&tracks, "Automatic");
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[1].id, "v1.200");
+    }
+}

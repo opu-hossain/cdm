@@ -3,6 +3,7 @@
 
 #include <curl/curl.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,6 +91,316 @@ static bool integer(const char *s, uint64_t *out) {
   }
   *out = value;
   return true;
+}
+
+typedef struct {
+  bool has_video, has_audio, has_subtitles;
+  uint64_t video_ordinal, video_bandwidth, audio_ordinal, subtitle_ordinal;
+} HlsSelection;
+
+static bool selection_number(const char *text, size_t *position, size_t end,
+                             uint64_t *out) {
+  size_t start = *position;
+  if (start == end || (text[start] == '0' && start + 1 < end))
+    return false;
+  uint64_t value = 0;
+  while (*position < end) {
+    char c = text[*position];
+    if (c < '0' || c > '9')
+      return false;
+    unsigned int digit = (unsigned int)(c - '0');
+    if (value > (UINT64_MAX - digit) / 10)
+      return false;
+    value = value * 10 + digit;
+    (*position)++;
+  }
+  *out = value;
+  return true;
+}
+
+/* Parse only numeric contract IDs; no URL or other client-controlled resource
+ * locator is accepted in a selection descriptor. */
+static HlsResult parse_selection(const char *text, HlsSelection *selection,
+                                 char *error, size_t error_size) {
+  memset(selection, 0, sizeof(*selection));
+  if (!text || !*text)
+    return HLS_OK;
+  size_t length = 0;
+  while (length < HLS_SELECTION_MAX && text[length])
+    length++;
+  if (length == HLS_SELECTION_MAX) {
+    message(error, error_size, "HLS selection descriptor is too long");
+    return HLS_LIMIT;
+  }
+  size_t position = 0;
+  unsigned int previous_kind = 0;
+  while (position < length) {
+    size_t end = position;
+    while (end < length && text[end] != '|')
+      end++;
+    char kind = text[position++];
+    unsigned int rank = kind == 'v' ? 1 : kind == 'a' ? 2 : kind == 's' ? 3 : 0;
+    if (!rank || rank <= previous_kind) {
+      message(error, error_size,
+              "HLS selection must use canonical v|a|s order without repeats");
+      return HLS_INVALID;
+    }
+    previous_kind = rank;
+    size_t number_end = end;
+    if (kind == 'v') {
+      size_t dot = position;
+      while (dot < end && text[dot] != '.')
+        dot++;
+      if (dot == end) {
+        message(error, error_size, "Malformed HLS video selection ID");
+        return HLS_INVALID;
+      }
+      number_end = dot;
+    }
+    uint64_t ordinal = 0;
+    if (!selection_number(text, &position, number_end, &ordinal)) {
+      message(error, error_size, "Malformed HLS selection ordinal");
+      return HLS_INVALID;
+    }
+    if (kind == 'v') {
+      position++; /* Skip the dot; bandwidth is required and must be nonzero. */
+      if (!selection_number(text, &position, end, &selection->video_bandwidth) ||
+          !selection->video_bandwidth) {
+        message(error, error_size, "Malformed HLS video selection bandwidth");
+        return HLS_INVALID;
+      }
+      selection->has_video = true;
+      selection->video_ordinal = ordinal;
+    } else if (kind == 'a') {
+      selection->has_audio = true;
+      selection->audio_ordinal = ordinal;
+    } else {
+      selection->has_subtitles = true;
+      selection->subtitle_ordinal = ordinal;
+    }
+    if (position != end) {
+      message(error, error_size, "Malformed HLS selection descriptor");
+      return HLS_INVALID;
+    }
+    if (end < length)
+      position = end + 1;
+    else
+      position = end;
+    if (end + 1 == length && text[end] == '|') {
+      message(error, error_size, "Malformed HLS selection descriptor");
+      return HLS_INVALID;
+    }
+  }
+  return HLS_OK;
+}
+
+static HlsResult validate_download_selection(const char *text, char *error,
+                                             size_t error_size) {
+  HlsSelection selection;
+  HlsResult result = parse_selection(text, &selection, error, error_size);
+  if (result == HLS_OK && (selection.has_audio || selection.has_subtitles)) {
+    message(error, error_size,
+            "Separate HLS audio/subtitle selection is unsupported");
+    return HLS_UNSUPPORTED;
+  }
+  return result;
+}
+
+HlsResult hls_select_variant(HlsPlaylist *playlist, const char *video_id,
+                             char *error, size_t error_size) {
+  message(error, error_size, "");
+  if (!playlist || !playlist->is_master || !playlist->variant_count ||
+      playlist->variant_count > HLS_MAX_VARIANTS) {
+    message(error, error_size, "HLS selection requires a master catalog");
+    return HLS_INVALID;
+  }
+  HlsSelection selection;
+  HlsResult result =
+      parse_selection(video_id, &selection, error, error_size);
+  if (result != HLS_OK)
+    return result;
+  if (selection.has_audio || selection.has_subtitles) {
+    message(error, error_size,
+            "Separate HLS audio/subtitle selection is unsupported");
+    return HLS_UNSUPPORTED;
+  }
+  size_t chosen = playlist->selected_variant;
+  if (!selection.has_video) {
+    chosen = 0;
+    for (size_t i = 1; i < playlist->variant_count; i++)
+      if (playlist->variants[i].bandwidth >
+          playlist->variants[chosen].bandwidth)
+        chosen = i;
+  } else {
+    if (selection.video_ordinal >= playlist->variant_count) {
+      message(error, error_size, "Unknown HLS video selection ID");
+      return HLS_INVALID;
+    }
+    chosen = (size_t)selection.video_ordinal;
+    if (playlist->variants[chosen].bandwidth != selection.video_bandwidth) {
+      message(error, error_size,
+              "HLS video selection bandwidth is stale or incorrect");
+      return HLS_INVALID;
+    }
+  }
+  playlist->selected_variant = chosen;
+  playlist->selected_bandwidth = playlist->variants[chosen].bandwidth;
+  strcpy(playlist->selected_url, playlist->variants[chosen].url);
+  return HLS_OK;
+}
+
+typedef struct {
+  char *output;
+  size_t capacity, length;
+  bool overflow, invalid;
+} HlsJson;
+
+static void json_raw(HlsJson *json, const char *text, size_t count) {
+  if (count > SIZE_MAX - json->length) {
+    json->overflow = true;
+    return;
+  }
+  size_t start = json->length;
+  json->length += count;
+  if (json->output && json->capacity && start < json->capacity - 1) {
+    size_t available = json->capacity - 1 - start;
+    if (count > available)
+      count = available;
+    memcpy(json->output + start, text, count);
+  }
+}
+
+static void json_literal(HlsJson *json, const char *text) {
+  json_raw(json, text, strlen(text));
+}
+
+static void json_number(HlsJson *json, uint64_t value) {
+  char digits[32];
+  int count = snprintf(digits, sizeof(digits), "%llu",
+                       (unsigned long long)value);
+  if (count < 0 || (size_t)count >= sizeof(digits))
+    json->overflow = true;
+  else
+    json_raw(json, digits, (size_t)count);
+}
+
+static void json_string(HlsJson *json, const char *text, size_t capacity) {
+  size_t length = 0;
+  while (length < capacity && text[length])
+    length++;
+  if (length == capacity) {
+    json->invalid = true;
+    return;
+  }
+  json_literal(json, "\"");
+  for (size_t i = 0; i < length; i++) {
+    unsigned char c = (unsigned char)text[i];
+    if (c == '\"' || c == '\\') {
+      char escaped[] = {'\\', (char)c};
+      json_raw(json, escaped, sizeof(escaped));
+    } else if (c < 0x20) {
+      char escaped[7];
+      int count = snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+      if (count != 6)
+        json->invalid = true;
+      else
+        json_raw(json, escaped, 6);
+    } else
+      json_raw(json, text + i, 1);
+  }
+  json_literal(json, "\"");
+}
+
+static void json_key(HlsJson *json, const char *key) {
+  json_literal(json, key);
+}
+
+HlsResult hls_catalog_json(const HlsPlaylist *playlist, char *output,
+                           size_t capacity, size_t *required) {
+  if (required)
+    *required = 0;
+  if (output && capacity)
+    output[0] = '\0';
+  if (!playlist || !playlist->is_master || !playlist->variant_count ||
+      playlist->variant_count > HLS_MAX_VARIANTS ||
+      playlist->audio_rendition_count > HLS_MAX_AUDIO_RENDITIONS ||
+      playlist->subtitle_rendition_count > HLS_MAX_SUBTITLE_RENDITIONS ||
+      (!output && capacity)) {
+    if (required)
+      *required = 0;
+    return HLS_INVALID;
+  }
+  HlsJson json = {.output = output, .capacity = capacity};
+  json_literal(&json, "{\"video\":[");
+  for (size_t i = 0; i < playlist->variant_count; i++) {
+    const HlsVariant *variant = &playlist->variants[i];
+    if (i)
+      json_literal(&json, ",");
+    json_literal(&json, "{\"id\":\"v");
+    json_number(&json, i);
+    json_literal(&json, ".");
+    json_number(&json, variant->bandwidth);
+    json_key(&json, "\",\"url\":");
+    json_string(&json, variant->url, sizeof(variant->url));
+    json_key(&json, ",\"bandwidth\":");
+    json_number(&json, variant->bandwidth);
+    json_key(&json, ",\"width\":");
+    json_number(&json, variant->width);
+    json_key(&json, ",\"height\":");
+    json_number(&json, variant->height);
+    json_key(&json, ",\"codecs\":");
+    json_string(&json, variant->codecs, sizeof(variant->codecs));
+    json_key(&json, ",\"audio_group\":");
+    json_string(&json, variant->audio_group, sizeof(variant->audio_group));
+    json_key(&json, ",\"subtitle_group\":");
+    json_string(&json, variant->subtitle_group,
+                sizeof(variant->subtitle_group));
+    json_key(&json, ",\"selected\":");
+    json_literal(&json, i == playlist->selected_variant ? "true" : "false");
+    json_literal(&json, "}");
+  }
+  const HlsRendition *renditions[] = {playlist->audio_renditions,
+                                      playlist->subtitle_renditions};
+  size_t counts[] = {playlist->audio_rendition_count,
+                     playlist->subtitle_rendition_count};
+  for (size_t kind = 0; kind < 2; kind++) {
+    json_literal(&json, kind ? "],\"subtitles\":[" : "],\"audio\":[");
+    for (size_t i = 0; i < counts[kind]; i++) {
+      const HlsRendition *rendition = &renditions[kind][i];
+      if (i)
+        json_literal(&json, ",");
+      json_literal(&json, "{\"id\":\"");
+      json_literal(&json, kind ? "s" : "a");
+      json_number(&json, i);
+      json_key(&json, "\",\"uri\":");
+      json_string(&json, rendition->uri, sizeof(rendition->uri));
+      json_key(&json, ",\"group_id\":");
+      json_string(&json, rendition->group_id, sizeof(rendition->group_id));
+      json_key(&json, ",\"name\":");
+      json_string(&json, rendition->name, sizeof(rendition->name));
+      json_key(&json, ",\"language\":");
+      json_string(&json, rendition->language, sizeof(rendition->language));
+      json_key(&json, ",\"default\":");
+      json_literal(&json, rendition->is_default ? "true" : "false");
+      json_key(&json, ",\"kind\":");
+      json_literal(&json, kind ? "\"subtitles\"" : "\"audio\"");
+      json_literal(&json, "}");
+    }
+  }
+  json_literal(&json, "]}");
+  if (required)
+    *required = json.length;
+  if (output && capacity) {
+    size_t end = json.length < capacity - 1 ? json.length : capacity - 1;
+    output[end] = '\0';
+  }
+  if (json.invalid)
+    return HLS_INVALID;
+  if (json.overflow)
+    return HLS_LIMIT;
+  if (capacity && json.length >= capacity)
+    return HLS_LIMIT;
+  return HLS_OK;
 }
 
 static bool duration(char *s, double *out) {
@@ -264,6 +575,38 @@ static HlsResult parse_key(char *value, const char *base, HlsKey *key,
   return HLS_OK;
 }
 
+static bool metadata_copy(const char *source, char *destination,
+                          size_t capacity) {
+  size_t length = strlen(source);
+  if (length >= capacity)
+    return false;
+  memcpy(destination, source, length + 1);
+  return true;
+}
+
+static bool resolution(const Attribute *attribute, uint32_t *width,
+                       uint32_t *height) {
+  if (attribute->quoted)
+    return false;
+  const char *separator = strchr(attribute->value, 'x');
+  if (!separator || separator == attribute->value || !separator[1] ||
+      strchr(separator + 1, 'x'))
+    return false;
+  char first[32];
+  size_t length = (size_t)(separator - attribute->value);
+  if (length >= sizeof(first))
+    return false;
+  memcpy(first, attribute->value, length);
+  first[length] = '\0';
+  uint64_t w = 0, h = 0;
+  if (!integer(first, &w) || !integer(separator + 1, &h) || !w || !h ||
+      w > UINT32_MAX || h > UINT32_MAX)
+    return false;
+  *width = (uint32_t)w;
+  *height = (uint32_t)h;
+  return true;
+}
+
 HlsResult hls_parse(const char *text, size_t length, const char *base_url,
                     HlsPlaylist *out, char *error, size_t error_size) {
   if (out)
@@ -295,7 +638,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
   bool explicit_iv = false, header = false, media_tags = false;
   bool version_seen = false, target_seen = false, sequence_seen = false;
   bool pending_segment = false, pending_variant = false;
-  uint64_t bandwidth = 0;
+  HlsVariant variant = {0};
   double segment_duration = 0;
   size_t map_index = HLS_NO_MAP, segment_capacity = 0;
   HlsResult result = HLS_OK;
@@ -337,10 +680,15 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
           result = HLS_INVALID;
           break;
         }
-        if (!p.selected_url[0] || bandwidth > p.selected_bandwidth) {
+        size_t ordinal = p.variant_count;
+        p.variants[ordinal] = variant;
+        strcpy(p.variants[ordinal].url, resolved);
+        if (!ordinal || variant.bandwidth > p.selected_bandwidth) {
           strcpy(p.selected_url, resolved);
-          p.selected_bandwidth = bandwidth;
+          p.selected_bandwidth = variant.bandwidth;
+          p.selected_variant = ordinal;
         }
+        p.variant_count++;
         pending_variant = false;
       } else if (pending_segment) {
         if (p.segment_count == HLS_MAX_SEGMENTS) {
@@ -408,13 +756,101 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
         result = HLS_INVALID;
         break;
       }
+      if (p.variant_count == HLS_MAX_VARIANTS) {
+        result = HLS_LIMIT;
+        reason = "HLS variant catalog limit exceeded";
+        break;
+      }
+      memset(&variant, 0, sizeof(variant));
       const Attribute *bw = attribute(&attrs, "BANDWIDTH");
-      if (!bw || bw->quoted || !integer(bw->value, &bandwidth) || !bandwidth) {
+      if (!bw || bw->quoted ||
+          !integer(bw->value, &variant.bandwidth) || !variant.bandwidth) {
+        result = HLS_INVALID;
+        break;
+      }
+      const Attribute *size = attribute(&attrs, "RESOLUTION");
+      const Attribute *codecs = attribute(&attrs, "CODECS");
+      const Attribute *audio = attribute(&attrs, "AUDIO");
+      const Attribute *subtitles = attribute(&attrs, "SUBTITLES");
+      if ((size && !resolution(size, &variant.width, &variant.height)) ||
+          (codecs &&
+           (!codecs->quoted ||
+            !metadata_copy(codecs->value, variant.codecs,
+                           sizeof(variant.codecs)))) ||
+          (audio &&
+           (!audio->quoted ||
+            !metadata_copy(audio->value, variant.audio_group,
+                           sizeof(variant.audio_group)))) ||
+          (subtitles &&
+           (!subtitles->quoted ||
+            !metadata_copy(subtitles->value, variant.subtitle_group,
+                           sizeof(variant.subtitle_group))))) {
         result = HLS_INVALID;
         break;
       }
       pending_variant = true;
       p.is_master = true;
+    } else if (strcmp(line, "#EXT-X-MEDIA") == 0) {
+      Attributes attrs;
+      if (media_tags || pending_variant || !value ||
+          !attributes(value, &attrs)) {
+        result = HLS_INVALID;
+        break;
+      }
+      const Attribute *type = attribute(&attrs, "TYPE");
+      if (!type || type->quoted) {
+        result = HLS_INVALID;
+        break;
+      }
+      bool audio = strcmp(type->value, "AUDIO") == 0;
+      bool subtitles = strcmp(type->value, "SUBTITLES") == 0;
+      if (!audio && !subtitles)
+        continue; /* Other master rendition kinds remain advisory metadata. */
+      p.is_master = true;
+      size_t count = audio ? p.audio_rendition_count
+                           : p.subtitle_rendition_count;
+      size_t limit = audio ? HLS_MAX_AUDIO_RENDITIONS
+                           : HLS_MAX_SUBTITLE_RENDITIONS;
+      if (count == limit) {
+        result = HLS_LIMIT;
+        reason = audio ? "HLS audio catalog limit exceeded"
+                       : "HLS subtitle catalog limit exceeded";
+        break;
+      }
+      HlsRendition rendition = {
+          .kind = audio ? HLS_RENDITION_AUDIO : HLS_RENDITION_SUBTITLES};
+      const Attribute *group = attribute(&attrs, "GROUP-ID");
+      const Attribute *name = attribute(&attrs, "NAME");
+      const Attribute *language = attribute(&attrs, "LANGUAGE");
+      const Attribute *uri = attribute(&attrs, "URI");
+      const Attribute *is_default = attribute(&attrs, "DEFAULT");
+      if (!group || !group->quoted || !name || !name->quoted ||
+          !metadata_copy(group->value, rendition.group_id,
+                         sizeof(rendition.group_id)) ||
+          !metadata_copy(name->value, rendition.name,
+                         sizeof(rendition.name)) ||
+          (language &&
+           (!language->quoted ||
+            !metadata_copy(language->value, rendition.language,
+                           sizeof(rendition.language)))) ||
+          (uri && !uri->quoted) || (subtitles && !uri) ||
+          (is_default &&
+           (is_default->quoted ||
+            (strcmp(is_default->value, "YES") != 0 &&
+             strcmp(is_default->value, "NO") != 0)))) {
+        result = HLS_INVALID;
+        break;
+      }
+      if (uri && !resolve(base, uri->value, rendition.uri)) {
+        result = HLS_INVALID;
+        break;
+      }
+      rendition.is_default =
+          is_default && strcmp(is_default->value, "YES") == 0;
+      if (audio)
+        p.audio_renditions[p.audio_rendition_count++] = rendition;
+      else
+        p.subtitle_renditions[p.subtitle_rendition_count++] = rendition;
     } else if (strcmp(line, "#EXTINF") == 0) {
       if (p.is_master || pending_segment || !value ||
           !duration(value, &segment_duration)) {
@@ -1243,6 +1679,17 @@ static int run_asset_playlist(Download *d, const char *destination,
     return -1;
   strcpy(original_destination, destination);
   const RequestOptions *r = d->request;
+  const char *selection_id = d->site_format_id;
+  bool selection_pending = !provided && selection_id[0];
+  if (selection_pending) {
+    char selection_error[128];
+    HlsResult selection_result = validate_download_selection(
+        selection_id, selection_error, sizeof(selection_error));
+    if (selection_result != HLS_OK) {
+      queue_manager_set_site_error(d->id, selection_error);
+      return selection_result == HLS_NO_MEMORY ? -1 : -9;
+    }
+  }
   RequestContext context = {
       .cookie = r && r->cookie[0] ? r->cookie : NULL,
       .referrer = r && r->referrer[0] ? r->referrer : NULL,
@@ -1345,6 +1792,18 @@ static int run_asset_playlist(Download *d, const char *destination,
         break;
       }
       if (playlist.is_master) {
+        if (selection_pending) {
+          HlsResult selected =
+              hls_select_variant(&playlist, selection_id, error,
+                                 sizeof(error));
+          if (selected != HLS_OK) {
+            queue_manager_set_site_error(d->id, error);
+            result = selected == HLS_NO_MEMORY ? -1 : -9;
+            hls_playlist_free(&playlist);
+            break;
+          }
+          selection_pending = false;
+        }
         if (depth == 4) {
           queue_manager_set_site_error(d->id,
                                        "HLS playlist nesting limit exceeded");
@@ -1353,6 +1812,12 @@ static int run_asset_playlist(Download *d, const char *destination,
         strcpy(url, playlist.selected_url);
         hls_playlist_free(&playlist);
         continue;
+      }
+      if (selection_pending) {
+        queue_manager_set_site_error(
+            d->id, "HLS video selection requires a master playlist");
+        result = -9;
+        break;
       }
       /* Manifest body and final base URL identify both the selected layout and
        * relative-resource resolution. Key identity is checked per item on

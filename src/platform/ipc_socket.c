@@ -4,6 +4,8 @@
 #include "ipc_socket.h"
 
 #include "../core/queue_manager.h"
+#include "../engine/dash.h"
+#include "../engine/hls.h"
 #include "../persistence/export.h"
 #include "../persistence/db.h"
 #include "../update/service.h"
@@ -13,6 +15,7 @@
 #include "../utils/url.h"
 #include "../utils/path.h"
 #include "../vendor/cJSON.h"
+#include "curl_client.h"
 #include "file_io.h"
 #include "thread.h"
 #include "spawn.h"
@@ -38,7 +41,6 @@
 
 /* Constants */
 #define MAX_CLIENTS 16
-#define IPC_POLL_TIMEOUT_US 20000 /* 20 ms */
 #define MAX_BROWSER_OFFERS 64
 #define BROWSER_OFFER_TTL_SECONDS 600
 
@@ -180,6 +182,7 @@ static int g_client_fds[MAX_CLIENTS];
 static int g_client_count = 0;
 static bool g_client_subscribed[MAX_CLIENTS];
 static bool g_client_v2_subscribed[MAX_CLIENTS];
+static bool g_client_offers_subscribed[MAX_CLIENTS];
 static uint32_t g_client_browser_download[MAX_CLIENTS];
 static unsigned char g_client_header[MAX_CLIENTS][sizeof(MsgHeader)];
 static size_t g_client_header_bytes[MAX_CLIENTS];
@@ -192,9 +195,11 @@ static bool g_config_broadcast_pending = false;
 typedef struct {
   IpcBrowserOffer offer;
   uint32_t media_kind; // IPC poll thread owns offer metadata
+  uint32_t offer_version; // 2 for legacy JSON offers, 3 for media selections
   uint32_t youtube_itag; // selected adaptive format; 0 for ordinary offers
   IpcBrowserSiteFormatV1 site_format;
   bool public_site;
+  char media_selection[64]; // non-secret catalog identity; survives context clear
   RequestOptions context; // IPC-thread-owned until copied on confirmation
   time_t touched_at;
   bool duplicate;
@@ -204,6 +209,7 @@ typedef struct {
 static BrowserOfferSlot g_browser_offers[MAX_BROWSER_OFFERS];
 static const char *status_to_string(DownloadStatus s);
 static float snapshot_progress(const DownloadRuntimeSnapshot *snapshot);
+static void browser_broadcast_offer(const IpcBrowserOffer *offer);
 
 static void browser_clear(void *data, size_t length) {
   volatile unsigned char *bytes = data;
@@ -224,6 +230,9 @@ static void browser_expire_offers(void) {
           status != DOWNLOAD_DONE && status != DOWNLOAD_ERROR &&
           status != DOWNLOAD_CANCELED)
         continue;
+    } else if (slot->offer.state == IPC_BROWSER_WAITING) {
+      slot->offer.state = IPC_BROWSER_DISMISSED;
+      browser_broadcast_offer(&slot->offer);
     }
     browser_clear(slot, sizeof(*slot));
   }
@@ -272,7 +281,7 @@ static bool browser_json_string(const cJSON *root, const char *key,
 static bool browser_header_valid(const char *value) {
   const unsigned char *p = (const unsigned char *)value;
   while (*p) {
-    if (*p == '\r' || *p == '\n') return false;
+    if (*p == '\r' || *p == '\n' || *p < 0x20 || *p == 0x7f) return false;
     if (*p < 0x80) p++;
     else if (*p >= 0xC2 && *p <= 0xDF &&
              p[1] >= 0x80 && p[1] <= 0xBF) p += 2;
@@ -290,9 +299,70 @@ static bool browser_header_valid(const char *value) {
   return true;
 }
 
+static bool browser_selection_id(const char *value, char kind, bool video) {
+  if (!value || value[0] != kind) return false;
+  const unsigned char *p = (const unsigned char *)value + 1;
+  const unsigned char *digits = p;
+  while (*p >= '0' && *p <= '9') {
+    if (p - digits >= 4) return false;
+    p++;
+  }
+  if (p == digits) return false;
+  if (video) {
+    if (*p++ != '.') return false;
+    digits = p;
+    while (*p >= '0' && *p <= '9') {
+      if (p - digits >= 20) return false;
+      p++;
+    }
+    if (p == digits) return false;
+  }
+  return *p == '\0';
+}
+
+static bool browser_selection_json(const cJSON *root, char out[64]) {
+  out[0] = '\0';
+  const cJSON *selection = cJSON_GetObjectItemCaseSensitive(root, "selection");
+  if (!selection) return true;
+  if (!cJSON_IsObject(selection)) return false;
+  const char *ids[3] = {"", "", ""};
+  const char *keys[] = {"video", "audio", "subtitle"};
+  const char kinds[] = {'v', 'a', 's'};
+  for (const cJSON *field = selection->child; field; field = field->next) {
+    int index = -1;
+    for (int i = 0; i < 3; i++)
+      if (field->string && strcmp(field->string, keys[i]) == 0) index = i;
+    if (index < 0 || !cJSON_IsString(field) || !field->valuestring) return false;
+    if (field->valuestring[0] &&
+        !browser_selection_id(field->valuestring, kinds[index], index == 0))
+      return false;
+    ids[index] = field->valuestring;
+  }
+  int written = snprintf(out, 64, "%s%s%s%s%s", ids[0],
+                         *ids[1] || *ids[2] ? "|" : "", ids[1],
+                         *ids[2] ? "|" : "", ids[2]);
+  return written >= 0 && written < 64;
+}
+
+static bool browser_append_header(const cJSON *root, const char *key,
+                                  const char *name, RequestOptions *context) {
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(root, key);
+  if (!value) return true;
+  if (!cJSON_IsString(value) || !value->valuestring ||
+      !browser_header_valid(value->valuestring)) return false;
+  if (!value->valuestring[0]) return true;
+  size_t used = strlen(context->extra_headers), length = strlen(value->valuestring);
+  size_t separator = used ? 1 : 0, needed = strlen(name) + 2 + length;
+  if (separator + needed >= sizeof(context->extra_headers) - used) return false;
+  int written = snprintf(context->extra_headers + used,
+                         sizeof(context->extra_headers) - used, "%s%s: %s",
+                         separator ? "\n" : "", name, value->valuestring);
+  return written >= 0 && (size_t)written == separator + needed;
+}
+
 static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
                                  RequestOptions *context, uint32_t *media_kind,
-                                 uint32_t *youtube_itag) {
+                                 uint32_t *youtube_itag, bool media_v3) {
   /* cJSON strings have no length; reject escaped NUL in all offer fields. */
   for (const char *p = json; *p; p++) {
     if (*p == '\\' && p[1]) {
@@ -333,6 +403,9 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
                              sizeof(context->user_agent), false) &&
         browser_json_string(root, "referer", context->referrer,
                              sizeof(context->referrer), false) &&
+        browser_append_header(root, "origin", "Origin", context) &&
+        browser_append_header(root, "accept", "Accept", context) &&
+        browser_append_header(root, "authorization", "Authorization", context) &&
         browser_json_string(root, "youtube_sabr_url",
                              context->youtube_sabr_url,
                              sizeof(context->youtube_sabr_url), false) &&
@@ -356,8 +429,12 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
     if ((context->youtube_sabr_url[0] || context->youtube_request_b64[0] ||
          height) && (!has_youtube_session || *media_kind != IPC_BROWSER_MEDIA_VIDEO))
       valid = false;
+    valid = valid && browser_selection_json(root, context->site_format_id);
+    if ((!media_v3 && cJSON_GetObjectItemCaseSensitive(root, "selection")) ||
+        (media_v3 && *media_kind != IPC_BROWSER_MEDIA_HLS &&
+         *media_kind != IPC_BROWSER_MEDIA_DASH)) valid = false;
     context->browser_context = context->cookie[0] || context->user_agent[0] ||
-        context->referrer[0] || has_youtube_session;
+        context->referrer[0] || context->extra_headers[0] || has_youtube_session;
     /* Sensitive Referer must never travel in the raw popup reply. */
     memset(out->referrer, 0, sizeof(out->referrer));
     for (cJSON *field = root->child; field; field = field->next)
@@ -366,6 +443,9 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
            strcmp(field->string, "user_agent") == 0 ||
            strcmp(field->string, "referer") == 0 ||
            strcmp(field->string, "referrer") == 0 ||
+           strcmp(field->string, "origin") == 0 ||
+           strcmp(field->string, "accept") == 0 ||
+           strcmp(field->string, "authorization") == 0 ||
            strcmp(field->string, "youtube_sabr_url") == 0 ||
            strcmp(field->string, "youtube_request") == 0))
         browser_clear(field->valuestring, strlen(field->valuestring));
@@ -528,6 +608,7 @@ static void remove_client(int index) {
     g_client_fds[i] = g_client_fds[i + 1];
     g_client_subscribed[i] = g_client_subscribed[i + 1];
     g_client_v2_subscribed[i] = g_client_v2_subscribed[i + 1];
+    g_client_offers_subscribed[i] = g_client_offers_subscribed[i + 1];
     g_client_browser_download[i] = g_client_browser_download[i + 1];
     g_client_header_bytes[i] = g_client_header_bytes[i + 1];
     memcpy(g_client_header[i], g_client_header[i + 1], sizeof(MsgHeader));
@@ -535,6 +616,7 @@ static void remove_client(int index) {
   g_client_fds[g_client_count - 1] = -1;
   g_client_subscribed[g_client_count - 1] = false;
   g_client_v2_subscribed[g_client_count - 1] = false;
+  g_client_offers_subscribed[g_client_count - 1] = false;
   g_client_browser_download[g_client_count - 1] = 0;
   g_client_header_bytes[g_client_count - 1] = 0;
   g_client_count--;
@@ -553,8 +635,10 @@ static bool valid_message_header(const MsgHeader *header) {
   case MSG_BROWSER_OFFER_V2:
   case MSG_BROWSER_OFFER_YOUTUBE_V1:
   case MSG_BROWSER_OFFER_YOUTUBE_V2:
+  case MSG_BROWSER_OFFER_MEDIA_V3:
   case MSG_BROWSER_OFFER_FORMAT_V1:
   case MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1:
+  case MSG_BROWSER_CONFIRM_MEDIA_V1:
     return header->length <= IPC_MAX_FRAME_SIZE;
   case MSG_PAUSE:
   case MSG_RESUME:
@@ -569,9 +653,11 @@ static bool valid_message_header(const MsgHeader *header) {
   case MSG_BROWSER_CONTEXT_INFO_V1:
   case MSG_BROWSER_DISMISS:
   case MSG_BROWSER_SUBSCRIBE_PROGRESS:
+  case MSG_BROWSER_MEDIA_INFO_V1:
     return header->length == sizeof(uint32_t);
   case MSG_BROWSER_CONFIRM:
   case MSG_BROWSER_CONFIRM_V2:
+  case MSG_BROWSER_CONFIRM_AUTO_V1:
   case MSG_BROWSER_CONFIRM_SITE_V1:
     return header->length >= sizeof(uint32_t) * 2 &&
            header->length <= sizeof(uint32_t) * 2 + IPC_MAX_PATH_LEN - 1;
@@ -605,6 +691,7 @@ static bool valid_message_header(const MsgHeader *header) {
   case MSG_QUEUE_LIST:
   case MSG_CATEGORY_LIST_V1:
   case MSG_CONFIG_GET_V1:
+  case MSG_BROWSER_OFFER_SUBSCRIBE_V1:
     return header->length == 0;
   case MSG_CONFIG_SET_V1:
     return header->length >= 2 && header->length <= IPC_MAX_FRAME_SIZE;
@@ -729,12 +816,13 @@ static int update_check_worker(void *arg) {
   CdmUpdateResult result;
   (void)cdm_update_check_run(&config, CDM_VERSION, job->force, &result);
   char *json = cdm_update_result_json(&result);
+  /* The persisted check is complete before clients can receive its reply. */
+  atomic_store(&g_update_check_active, false);
   if (json)
     send_json_reply(job->client_fd, json);
   announce_update(&result, json);
   cdm_update_result_json_free(json);
   close(job->client_fd);
-  atomic_store(&g_update_check_active, false);
   free(job);
   return 0;
 }
@@ -804,6 +892,381 @@ static uint32_t reserve_download(const char *url, const char *dest,
   if (id != 0 && strcmp(unique_dest, dest) != 0)
     LOG_INFO("Selected unique destination '%s'", unique_dest);
   return id;
+}
+
+static bool browser_http_file_offer(const BrowserOfferSlot *slot) {
+  return slot->media_kind == IPC_BROWSER_MEDIA_NONE ||
+         (slot->media_kind == IPC_BROWSER_MEDIA_VIDEO && !slot->youtube_itag);
+}
+
+static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
+                                            const char *selection,
+                                            bool media_confirmation,
+                                            bool auto_filename) {
+  IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
+  BrowserOfferSlot *slot = browser_find_offer(offer_id);
+  if (!slot) return response;
+  if (slot->offer.state == IPC_BROWSER_CONFIRMED) {
+    if (media_confirmation &&
+        strcmp(slot->media_selection, selection ? selection : "") != 0)
+      return response;
+    response.id = slot->offer.download_id;
+    response.result = slot->duplicate ? IPC_RESULT_REJECTED : IPC_RESULT_OK;
+    return response;
+  }
+  if (slot->offer.state != IPC_BROWSER_WAITING ||
+      (media_confirmation && slot->offer_version != 3) ||
+      (!media_confirmation && slot->offer_version == 3)) return response;
+
+  RequestOptions opts = slot->context;
+  opts.media_kind = (DownloadMediaKind)slot->media_kind;
+  if (media_confirmation) {
+    int count = snprintf(opts.site_format_id, sizeof(opts.site_format_id),
+                         "%s", selection ? selection : "");
+    if (count < 0 || (size_t)count >= sizeof(opts.site_format_id)) {
+      browser_clear(&opts, sizeof(opts));
+      return response;
+    }
+  }
+  if (slot->youtube_itag) {
+    int count = snprintf(opts.site_format_id, sizeof(opts.site_format_id),
+                         "%u", slot->youtube_itag);
+    if (count < 0 || (size_t)count >= sizeof(opts.site_format_id)) {
+      browser_clear(&opts, sizeof(opts));
+      return response;
+    }
+    opts.site_format_has_audio = true;
+  }
+  if (!opts.browser_context) strcpy(opts.referrer, slot->offer.referrer);
+
+  char normalized[IPC_MAX_URL_LEN];
+  uint32_t download_id = 0;
+  int found = 0;
+  if (url_normalize(slot->offer.url, normalized, sizeof(normalized)))
+    found = db_find_active_by_url(normalized, &download_id);
+  if (found == 1) {
+    DownloadMediaKind existing_kind = DOWNLOAD_MEDIA_NONE;
+    bool existing_site = false, existing_has_audio = false;
+    char existing_format[64] = {0};
+    bool have_kind = queue_manager_get_media_kind(download_id, &existing_kind);
+    bool have_site = queue_manager_get_site_grab(download_id, &existing_site);
+    bool have_format = queue_manager_get_site_format(
+        download_id, existing_format, &existing_has_audio);
+    bool different_format = strcmp(existing_format, opts.site_format_id) != 0;
+    if (have_kind && have_site && have_format && different_format &&
+        !existing_site && existing_kind == opts.media_kind &&
+        (slot->youtube_itag || slot->offer_version == 3)) {
+      found = 0;
+      download_id = 0;
+    } else if (!have_kind || !have_site || !have_format || existing_site ||
+               different_format ||
+               ((existing_kind == DOWNLOAD_MEDIA_HLS ||
+                 existing_kind == DOWNLOAD_MEDIA_DASH ||
+                 opts.media_kind == DOWNLOAD_MEDIA_HLS ||
+                 opts.media_kind == DOWNLOAD_MEDIA_DASH) &&
+                existing_kind != opts.media_kind)) {
+      found = -1;
+      download_id = 0;
+    }
+  }
+  if (found == 0)
+    download_id = reserve_download(slot->offer.url, dest, &opts,
+                                   auto_filename && browser_http_file_offer(slot));
+  int refresh_result = found == 1
+      ? queue_manager_refresh_browser_context(download_id, &opts) : 0;
+  bool refreshed = refresh_result == 1;
+  if (refresh_result < 0) download_id = 0;
+  browser_clear(&opts, sizeof(opts));
+  if (download_id) {
+    browser_clear(&slot->context, sizeof(slot->context));
+    slot->duplicate = found == 1 && !refreshed;
+    if (media_confirmation)
+      snprintf(slot->media_selection, sizeof(slot->media_selection), "%s",
+               selection ? selection : "");
+    slot->offer.download_id = download_id;
+    slot->offer.state = IPC_BROWSER_CONFIRMED;
+    slot->touched_at = time(NULL);
+    response.id = download_id;
+    response.result = slot->duplicate ? IPC_RESULT_REJECTED : IPC_RESULT_OK;
+    LOG_INFO("Browser offer %u confirmed as download %u", offer_id, download_id);
+  }
+  return response;
+}
+
+typedef struct {
+  int client_fd;
+  uint32_t offer_id, offer_version, media_kind;
+  bool probe_filename;
+  char url[IPC_MAX_URL_LEN];
+  RequestOptions context;
+} MediaInfoJob;
+
+static cJSON *media_info_envelope(uint32_t offer_id, uint32_t offer_version,
+                                  const char *status) {
+  cJSON *root = cJSON_CreateObject();
+  if (!root) return NULL;
+  cJSON *variants = cJSON_AddArrayToObject(root, "variants");
+  cJSON *audio = cJSON_AddArrayToObject(root, "audio");
+  cJSON *subtitles = cJSON_AddArrayToObject(root, "subtitles");
+  cJSON *capabilities = cJSON_AddObjectToObject(root, "capabilities");
+  if (!variants || !audio || !subtitles || !capabilities ||
+      !cJSON_AddBoolToObject(root, "ok", true) ||
+      !cJSON_AddNumberToObject(root, "version", 1) ||
+      !cJSON_AddNumberToObject(root, "offer_id", offer_id) ||
+      !cJSON_AddNumberToObject(root, "offer_version", offer_version) ||
+      !cJSON_AddStringToObject(root, "status", status) ||
+      !cJSON_AddBoolToObject(capabilities, "alternate_audio", false) ||
+      !cJSON_AddBoolToObject(capabilities, "subtitles", false)) {
+    cJSON_Delete(root);
+    return NULL;
+  }
+  return root;
+}
+
+static bool media_info_track(cJSON *array, const char *id, const char *label,
+                             uint64_t bandwidth, uint64_t width, uint64_t height,
+                             const char *codecs, const char *language,
+                             bool supported) {
+  cJSON *track = cJSON_CreateObject();
+  return track &&
+         cJSON_AddStringToObject(track, "id", id) &&
+         cJSON_AddStringToObject(track, "label", label) &&
+         cJSON_AddNumberToObject(track, "bandwidth", (double)bandwidth) &&
+         cJSON_AddNumberToObject(track, "width", (double)width) &&
+         cJSON_AddNumberToObject(track, "height", (double)height) &&
+         cJSON_AddStringToObject(track, "codecs", codecs ? codecs : "") &&
+         cJSON_AddStringToObject(track, "language", language ? language : "") &&
+         cJSON_AddBoolToObject(track, "supported", supported) &&
+         cJSON_AddItemToArray(array, track);
+}
+
+static void media_info_json_reply(int client_fd, cJSON *root) {
+  if (!root) {
+    send_json_reply(client_fd,
+        "{\"ok\":false,\"status\":\"error\",\"error\":\"out of memory\"}");
+    return;
+  }
+  char *json = cJSON_PrintUnformatted(root);
+  if (!json || strlen(json) > IPC_MAX_FRAME_SIZE) {
+    cJSON_free(json);
+    cJSON_Delete(root);
+    send_json_reply(client_fd,
+        "{\"ok\":false,\"status\":\"error\",\"error\":\"media catalog exceeds the IPC limit\"}");
+    return;
+  }
+  send_json_reply(client_fd, json);
+  cJSON_free(json);
+  cJSON_Delete(root);
+}
+
+static void media_info_simple(int client_fd, uint32_t offer_id,
+                              uint32_t offer_version, const char *status,
+                              const char *error) {
+  cJSON *root = media_info_envelope(offer_id, offer_version, status);
+  if (root && error) cJSON_AddStringToObject(root, "error", error);
+  media_info_json_reply(client_fd, root);
+}
+
+static void media_info_hls(cJSON *root, const HlsPlaylist *playlist) {
+  if (!playlist->is_master) return;
+  cJSON *videos = cJSON_GetObjectItemCaseSensitive(root, "variants");
+  cJSON *audio = cJSON_GetObjectItemCaseSensitive(root, "audio");
+  cJSON *subtitles = cJSON_GetObjectItemCaseSensitive(root, "subtitles");
+  for (size_t i = 0; i < playlist->variant_count; i++) {
+    const HlsVariant *variant = &playlist->variants[i];
+    char id[48], label[160];
+    snprintf(id, sizeof(id), "v%zu.%llu", i,
+             (unsigned long long)variant->bandwidth);
+    if (variant->height)
+      snprintf(label, sizeof(label), "%up · %.1f Mbps · %.96s", variant->height,
+               (double)variant->bandwidth / 1000000.0, variant->codecs);
+    else
+      snprintf(label, sizeof(label), "%llu kbps · %.96s",
+               (unsigned long long)(variant->bandwidth / 1000), variant->codecs);
+    media_info_track(videos, id, label, variant->bandwidth, variant->width,
+                     variant->height, variant->codecs, "", true);
+  }
+  const HlsRendition *groups[] = {playlist->audio_renditions,
+                                  playlist->subtitle_renditions};
+  size_t counts[] = {playlist->audio_rendition_count,
+                     playlist->subtitle_rendition_count};
+  cJSON *arrays[] = {audio, subtitles};
+  for (size_t kind = 0; kind < 2; kind++)
+    for (size_t i = 0; i < counts[kind]; i++) {
+      const HlsRendition *rendition = &groups[kind][i];
+      char id[24];
+      snprintf(id, sizeof(id), "%c%zu", kind ? 's' : 'a', i);
+      media_info_track(arrays[kind], id, rendition->name, 0, 0, 0, "",
+                       rendition->language, false);
+    }
+}
+
+static void media_info_dash(cJSON *root, const DashManifest *manifest) {
+  cJSON *videos = cJSON_GetObjectItemCaseSensitive(root, "variants");
+  cJSON *audio = cJSON_GetObjectItemCaseSensitive(root, "audio");
+  cJSON *subtitles = cJSON_GetObjectItemCaseSensitive(root, "subtitles");
+  for (size_t i = 0; i < manifest->video_catalog_count; i++) {
+    const DashRepresentation *entry = &manifest->video_catalog[i];
+    char id[48], label[160];
+    snprintf(id, sizeof(id), "v%zu.%llu", i,
+             (unsigned long long)entry->bandwidth);
+    if (entry->height)
+      snprintf(label, sizeof(label), "%up · %.1f Mbps · %.96s", (unsigned)entry->height,
+               (double)entry->bandwidth / 1000000.0, entry->codecs);
+    else
+      snprintf(label, sizeof(label), "%llu kbps · %.96s",
+               (unsigned long long)(entry->bandwidth / 1000), entry->codecs);
+    media_info_track(videos, id, label, entry->bandwidth, entry->width,
+                     entry->height, entry->codecs, entry->language, true);
+  }
+  for (size_t i = 0; i < manifest->audio_catalog_count; i++) {
+    const DashRepresentation *entry = &manifest->audio_catalog[i];
+    char id[24], label[160];
+    snprintf(id, sizeof(id), "a%zu", i);
+    snprintf(label, sizeof(label), "%s · %llu kbps",
+             entry->language[0] ? entry->language : "Audio",
+             (unsigned long long)(entry->bandwidth / 1000));
+    media_info_track(audio, id, label, entry->bandwidth, 0, 0, entry->codecs,
+                     entry->language, true);
+  }
+  for (size_t i = 0; i < manifest->text_catalog_count; i++) {
+    const DashRepresentation *entry = &manifest->text_catalog[i];
+    char id[24], label[160];
+    snprintf(id, sizeof(id), "s%zu", i);
+    snprintf(label, sizeof(label), "%s",
+             entry->language[0] ? entry->language : "Subtitles");
+    media_info_track(subtitles, id, label, entry->bandwidth, 0, 0,
+                     entry->codecs, entry->language, false);
+  }
+}
+
+static int media_info_worker(void *argument) {
+  MediaInfoJob *job = argument;
+  unsigned char *buffer = NULL;
+  if (job->probe_filename) {
+    const RequestOptions *options = &job->context;
+    RequestContext context = {
+        .cookie = options->cookie,
+        .referrer = options->referrer,
+        .user_agent = options->user_agent[0] ? options->user_agent : NULL,
+        .extra_headers = options->extra_headers,
+        .sensitive = options->browser_context,
+    };
+    FileInfo info;
+    char filename[512];
+    cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "automatic");
+    if (root && curl_client_head(job->url, &context, &info) == 0 &&
+        path_filename_from_disposition(info.content_disposition, filename, sizeof(filename)))
+      cJSON_AddStringToObject(root, "filename", filename);
+    media_info_json_reply(job->client_fd, root);
+    goto finished;
+  }
+  buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
+  if (!buffer) {
+    media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                      "error", "out of memory");
+    goto finished;
+  }
+  Download download = {0};
+  download.request = &job->context;
+  download.requires_browser_context = job->context.browser_context;
+  snprintf(download.url, sizeof(download.url), "%s", job->url);
+  char base[HLS_URL_MAX], fingerprint[65], error[128];
+  size_t length = 0;
+  int fetched = hls_fetch_manifest(&download, buffer, HLS_MAX_PLAYLIST_BYTES,
+                                   &length, base, fingerprint);
+  if (fetched != 0) {
+    media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                      "error", "Manifest request failed");
+    goto finished;
+  }
+  if (job->media_kind == IPC_BROWSER_MEDIA_HLS) {
+    HlsPlaylist playlist = {0};
+    HlsResult parsed = hls_parse((char *)buffer, length, base, &playlist,
+                                 error, sizeof(error));
+    if (parsed != HLS_OK) {
+      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                        parsed == HLS_UNSUPPORTED ? "unsupported" : "error",
+                        "HLS catalog is unsupported");
+      hls_playlist_free(&playlist);
+      goto finished;
+    }
+    cJSON *root = media_info_envelope(job->offer_id, job->offer_version,
+                                      playlist.is_master ? "ready" : "automatic");
+    if (root) media_info_hls(root, &playlist);
+    media_info_json_reply(job->client_fd, root);
+    hls_playlist_free(&playlist);
+  } else {
+    DashManifest manifest = {0};
+    DashResult parsed = dash_parse((char *)buffer, length, base, &manifest,
+                                   error, sizeof(error));
+    if (parsed != DASH_OK) {
+      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                        parsed == DASH_UNSUPPORTED ? "unsupported" : "error",
+                        "DASH catalog is unsupported");
+      dash_manifest_free(&manifest);
+      goto finished;
+    }
+    cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "ready");
+    if (root) media_info_dash(root, &manifest);
+    media_info_json_reply(job->client_fd, root);
+    dash_manifest_free(&manifest);
+  }
+finished:
+  browser_clear(&job->context, sizeof(job->context));
+  if (buffer) {
+    browser_clear(buffer, HLS_MAX_PLAYLIST_BYTES + 1);
+    free(buffer);
+  }
+  close(job->client_fd);
+  browser_clear(job, sizeof(*job));
+  free(job);
+  return 0;
+}
+
+static void send_media_info(int client_fd, uint32_t offer_id) {
+  BrowserOfferSlot *slot = browser_find_offer(offer_id);
+  if (!slot) {
+    media_info_simple(client_fd, offer_id, 0, "error", "Offer not found");
+    return;
+  }
+  bool probe_filename = slot->offer.state == IPC_BROWSER_WAITING && browser_http_file_offer(slot);
+  if (slot->offer_version < 3 && !probe_filename) {
+    media_info_simple(client_fd, offer_id, slot->offer_version, "automatic", NULL);
+    return;
+  }
+  MediaInfoJob *job = calloc(1, sizeof(*job));
+  if (!job) {
+    media_info_simple(client_fd, offer_id, slot->offer_version, "error",
+                      "out of memory");
+    return;
+  }
+  job->offer_id = offer_id;
+  job->offer_version = slot->offer_version;
+  job->media_kind = slot->media_kind;
+  job->probe_filename = probe_filename;
+  snprintf(job->url, sizeof(job->url), "%s", slot->offer.url);
+  job->context = slot->context;
+  if (probe_filename && !job->context.browser_context)
+    strcpy(job->context.referrer, slot->offer.referrer);
+  job->client_fd = dup(client_fd);
+  if (job->client_fd < 0) {
+    browser_clear(job, sizeof(*job));
+    free(job);
+    media_info_simple(client_fd, offer_id, slot->offer_version, "error",
+                      "could not duplicate the reply socket");
+    return;
+  }
+  dm_thread_t thread;
+  if (dm_thread_create(&thread, media_info_worker, job) != 0) {
+    close(job->client_fd);
+    browser_clear(job, sizeof(*job));
+    free(job);
+    media_info_simple(client_fd, offer_id, slot->offer_version, "error",
+                      "could not start media discovery");
+    return;
+  }
+  dm_thread_detach(&thread);
 }
 
 /** Dispatch an incoming message. */
@@ -937,6 +1400,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
   case MSG_BROWSER_OFFER_V2:
   case MSG_BROWSER_OFFER_YOUTUBE_V1:
   case MSG_BROWSER_OFFER_YOUTUBE_V2:
+  case MSG_BROWSER_OFFER_MEDIA_V3:
   case MSG_BROWSER_OFFER_FORMAT_V1:
   case MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1: {
     char json[IPC_MAX_FRAME_SIZE + 1];
@@ -953,7 +1417,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
         !memchr(json, '\0', hdr->length) &&
         browser_parse_offer(json, &proposed,
             hdr->type == MSG_BROWSER_OFFER ? NULL : &context, &media_kind,
-            &youtube_itag) &&
+            &youtube_itag, hdr->type == MSG_BROWSER_OFFER_MEDIA_V3) &&
         (((hdr->type == MSG_BROWSER_OFFER_YOUTUBE_V1 ||
            hdr->type == MSG_BROWSER_OFFER_YOUTUBE_V2) ==
           (youtube_itag != 0))) &&
@@ -962,6 +1426,9 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       BrowserOfferSlot *slot = browser_find_request(proposed.request_id);
       if (slot && (strcmp(slot->offer.url, proposed.url) != 0 ||
                    slot->media_kind != media_kind ||
+                   slot->offer_version !=
+                       (hdr->type == MSG_BROWSER_OFFER_MEDIA_V3 ? 3u : 2u) ||
+                   strcmp(slot->media_selection, context.site_format_id) != 0 ||
                    slot->youtube_itag != youtube_itag ||
                    strcmp(slot->context.youtube_request_b64,
                           context.youtube_request_b64) != 0)) {
@@ -984,7 +1451,11 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
           if (id) {
             slot->offer = proposed;
             slot->context = context;
+            snprintf(slot->media_selection, sizeof(slot->media_selection),
+                     "%s", context.site_format_id);
             slot->media_kind = media_kind;
+            slot->offer_version =
+                hdr->type == MSG_BROWSER_OFFER_MEDIA_V3 ? 3u : 2u;
             slot->youtube_itag = youtube_itag;
             slot->offer.offer_id = id;
             slot->touched_at = time(NULL);
@@ -1000,6 +1471,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     browser_clear(&context, sizeof(context));
     browser_clear(json, sizeof(json));
     ipc_write_exact(client_fd, &response, sizeof(response));
+    if (response.offer_id) browser_broadcast_offer(&response);
     break;
   }
   case MSG_BROWSER_GET_OFFER: {
@@ -1046,111 +1518,81 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       if (slot->context.cookie[0]) flags |= IPC_BROWSER_HAS_COOKIE;
       if (slot->context.user_agent[0]) flags |= IPC_BROWSER_HAS_USER_AGENT;
       if (slot->context.referrer[0]) flags |= IPC_BROWSER_HAS_REFERER;
+      if (slot->context.extra_headers[0]) {
+        flags |= IPC_BROWSER_HAS_EXTRA_HEADERS;
+        if (strstr(slot->context.extra_headers, "Authorization:"))
+          flags |= IPC_BROWSER_HAS_AUTHORIZATION;
+        if (strstr(slot->context.extra_headers, "Origin:"))
+          flags |= IPC_BROWSER_HAS_ORIGIN;
+        if (strstr(slot->context.extra_headers, "Accept:"))
+          flags |= IPC_BROWSER_HAS_ACCEPT;
+      }
     }
     ipc_write_exact(client_fd, &flags, sizeof(flags));
     break;
   }
   case MSG_BROWSER_CONFIRM:
   case MSG_BROWSER_CONFIRM_V2:
+  case MSG_BROWSER_CONFIRM_AUTO_V1:
   case MSG_BROWSER_CONFIRM_SITE_V1: {
     char payload[sizeof(uint32_t) * 2 + IPC_MAX_PATH_LEN];
     uint32_t download_id = 0;
-    bool duplicate = false;
-    if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
-      return;
-    if (hdr->type == MSG_BROWSER_CONFIRM_SITE_V1)
-      goto confirm_response;
-    uint32_t offer_id = 0, path_len = 0;
-    memcpy(&offer_id, payload, sizeof(offer_id));
-    memcpy(&path_len, payload + sizeof(offer_id), sizeof(path_len));
-    if (path_len > 0 && path_len < IPC_MAX_PATH_LEN &&
-        hdr->length == sizeof(uint32_t) * 2 + path_len &&
-        !memchr(payload + sizeof(uint32_t) * 2, '\0', path_len)) {
-      char dest[IPC_MAX_PATH_LEN];
-      memcpy(dest, payload + sizeof(uint32_t) * 2, path_len);
-      dest[path_len] = '\0';
-      BrowserOfferSlot *slot = browser_find_offer(offer_id);
-      if (slot && slot->offer.state == IPC_BROWSER_CONFIRMED) {
-        download_id = slot->offer.download_id;
-        duplicate = slot->duplicate;
-      } else if (slot && slot->offer.state == IPC_BROWSER_WAITING &&
-                 (slot->media_kind == IPC_BROWSER_MEDIA_NONE ||
-                  slot->media_kind == IPC_BROWSER_MEDIA_HLS ||
-                  slot->media_kind == IPC_BROWSER_MEDIA_DASH ||
-                  slot->media_kind == IPC_BROWSER_MEDIA_VIDEO)) {
-        RequestOptions opts = slot->context;
-        opts.media_kind = (DownloadMediaKind)slot->media_kind;
-        if (slot->youtube_itag) {
-          int count = snprintf(opts.site_format_id,
-              sizeof(opts.site_format_id), "%u", slot->youtube_itag);
-          if (count < 0 || (size_t)count >= sizeof(opts.site_format_id)) {
-            browser_clear(&opts, sizeof(opts));
-            goto confirm_response;
-          }
-          opts.site_format_has_audio = true;
-        }
-        if (!opts.browser_context)
-          strcpy(opts.referrer, slot->offer.referrer);
-        char normalized[IPC_MAX_URL_LEN];
-        int found = 0;
-        if (url_normalize(slot->offer.url, normalized, sizeof(normalized)))
-          found = db_find_active_by_url(normalized, &download_id);
-        if (found == 1) {
-          DownloadMediaKind existing_kind;
-          bool existing_site = false;
-          char existing_format[64] = {0};
-          bool existing_has_audio = false;
-          bool have_kind = queue_manager_get_media_kind(download_id,
-                                                       &existing_kind);
-          bool have_site = queue_manager_get_site_grab(download_id,
-                                                       &existing_site);
-          bool have_format = queue_manager_get_site_format(download_id,
-              existing_format, &existing_has_audio);
-          if (have_kind && have_site && have_format && slot->youtube_itag &&
-              existing_kind == DOWNLOAD_MEDIA_VIDEO && !existing_site &&
-              strcmp(existing_format, opts.site_format_id) != 0) {
-              found = 0;
-              download_id = 0;
-          } else if (!have_kind || !have_site || !have_format || existing_site ||
-              strcmp(existing_format, opts.site_format_id) != 0 ||
-              ((existing_kind == DOWNLOAD_MEDIA_HLS || existing_kind == DOWNLOAD_MEDIA_DASH ||
-               opts.media_kind == DOWNLOAD_MEDIA_HLS || opts.media_kind == DOWNLOAD_MEDIA_DASH) &&
-               existing_kind != opts.media_kind)) {
-            found = -1;
-            download_id = 0;
-          }
-        }
-        if (found == 0)
-          download_id = reserve_download(slot->offer.url, dest, &opts, false);
-        int refresh_result = found == 1
-            ? queue_manager_refresh_browser_context(download_id, &opts) : 0;
-        bool refreshed = refresh_result == 1;
-        if (refresh_result < 0)
-          download_id = 0;
-        browser_clear(&opts, sizeof(opts));
-        if (download_id) {
-          browser_clear(&slot->context, sizeof(slot->context));
-          slot->duplicate = found == 1 && !refreshed;
-          duplicate = slot->duplicate;
-          slot->offer.download_id = download_id;
-          slot->offer.state = IPC_BROWSER_CONFIRMED;
-          slot->touched_at = time(NULL);
-          LOG_INFO("Browser offer %u confirmed as download %u", offer_id,
-                   download_id);
-        }
+    if (ipc_read_exact(client_fd, payload, hdr->length) != 0) return;
+    if (hdr->type != MSG_BROWSER_CONFIRM_SITE_V1) {
+      uint32_t offer_id = 0, path_len = 0;
+      IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
+      memcpy(&offer_id, payload, sizeof(offer_id));
+      memcpy(&path_len, payload + sizeof(offer_id), sizeof(path_len));
+      if (path_len > 0 && path_len < IPC_MAX_PATH_LEN &&
+          hdr->length == sizeof(uint32_t) * 2 + path_len &&
+          !memchr(payload + sizeof(uint32_t) * 2, '\0', path_len)) {
+        char dest[IPC_MAX_PATH_LEN];
+        memcpy(dest, payload + sizeof(uint32_t) * 2, path_len);
+        dest[path_len] = '\0';
+        response = confirm_browser_offer(offer_id, dest, NULL, false,
+                                         hdr->type == MSG_BROWSER_CONFIRM_AUTO_V1);
       }
-    }
-  confirm_response:
-    if (hdr->type == MSG_BROWSER_CONFIRM_V2 ||
-        hdr->type == MSG_BROWSER_CONFIRM_SITE_V1) {
-      IpcAddResponse response = {
-          .result = duplicate ? IPC_RESULT_REJECTED
-                              : download_id ? IPC_RESULT_OK : IPC_RESULT_ERROR,
-          .id = download_id};
-      ipc_write_exact(client_fd, &response, sizeof(response));
+      if (hdr->type != MSG_BROWSER_CONFIRM)
+        ipc_write_exact(client_fd, &response, sizeof(response));
+      else
+        ipc_write_exact(client_fd, &response.id, sizeof(response.id));
+      download_id = response.id;
+      BrowserOfferSlot *slot = browser_find_offer(offer_id);
+      if (download_id && slot) browser_broadcast_offer(&slot->offer);
     } else {
-      ipc_write_exact(client_fd, &download_id, sizeof(download_id));
+      IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
+      ipc_write_exact(client_fd, &response, sizeof(response));
     }
+    break;
+  }
+  case MSG_BROWSER_MEDIA_INFO_V1: {
+    uint32_t offer_id = 0;
+    if (ipc_read_exact(client_fd, &offer_id, sizeof(offer_id)) != 0) return;
+    send_media_info(client_fd, offer_id);
+    break;
+  }
+  case MSG_BROWSER_CONFIRM_MEDIA_V1: {
+    char json[IPC_MAX_FRAME_SIZE + 1];
+    IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
+    uint32_t offer_id = 0;
+    if (ipc_read_exact(client_fd, json, hdr->length) != 0) return;
+    json[hdr->length] = '\0';
+    cJSON *root = !memchr(json, '\0', hdr->length) ? cJSON_Parse(json) : NULL;
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "offer_id");
+    char dest[IPC_MAX_PATH_LEN] = {0}, selection[64] = {0};
+    if (cJSON_IsNumber(id) && id->valuedouble >= 1 &&
+        id->valuedouble <= UINT32_MAX &&
+        id->valuedouble == (double)(uint32_t)id->valuedouble &&
+        browser_json_string(root, "dest_path", dest, sizeof(dest), true) &&
+        browser_selection_json(root, selection)) {
+      offer_id = (uint32_t)id->valuedouble;
+      response = confirm_browser_offer(offer_id, dest, selection, true, false);
+    }
+    cJSON_Delete(root);
+    browser_clear(json, sizeof(json));
+    ipc_write_exact(client_fd, &response, sizeof(response));
+    BrowserOfferSlot *slot = browser_find_offer(offer_id);
+    if (response.id && slot) browser_broadcast_offer(&slot->offer);
     break;
   }
   case MSG_BROWSER_DISMISS: {
@@ -1171,6 +1613,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       result = IPC_RESULT_REJECTED;
     }
     send_command_result(client_fd, result);
+    if (slot && result == IPC_RESULT_OK) browser_broadcast_offer(&slot->offer);
     break;
   }
   case MSG_BROWSER_SUBSCRIBE_PROGRESS: {
@@ -1321,8 +1764,10 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       break;
     }
     bool was_active = queue_manager_pause(id);
-    if (!was_active)
+    if (!was_active) {
       db_update_status(id, "PAUSED");
+      ipc_broadcast_status(id, "Paused", 0.0f);
+    }
     send_command_result(client_fd, IPC_RESULT_OK);
     break;
   }
@@ -1344,6 +1789,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     }
     if (queue_manager_resume(id)) {
       db_update_status(id, "QUEUED");
+      ipc_broadcast_status(id, "QUEUED", 0.0f);
       send_command_result(client_fd, IPC_RESULT_OK);
     } else {
       send_command_result(client_fd, IPC_RESULT_REJECTED);
@@ -1375,6 +1821,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       if (canceled_path[0] != '\0')
         unlink(canceled_path);
       db_update_status(id, "CANCELED");
+      ipc_broadcast_status(id, "Canceled", 0.0f);
     }
     send_command_result(client_fd, IPC_RESULT_OK);
     break;
@@ -1643,6 +2090,16 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     }
     break;
   }
+  case MSG_BROWSER_OFFER_SUBSCRIBE_V1: {
+    dm_mutex_lock(&g_client_mutex);
+    for (int i = 0; i < g_client_count; i++)
+      if (g_client_fds[i] == client_fd) {
+        g_client_offers_subscribed[i] = true;
+        break;
+      }
+    dm_mutex_unlock(&g_client_mutex);
+    break;
+  }
   case MSG_SUBSCRIBE:
   case MSG_SUBSCRIBE_V2: {
     dm_mutex_lock(&g_client_mutex);
@@ -1802,7 +2259,7 @@ int ipc_server_start(void) {
   return 0;
 }
 
-void ipc_server_poll(void) {
+void ipc_server_poll(int timeout_ms) {
   browser_expire_offers();
   fd_set rfds;
   FD_ZERO(&rfds);
@@ -1815,7 +2272,7 @@ void ipc_server_poll(void) {
       max_fd = g_client_fds[i];
   }
 
-  struct timeval tv = {0, IPC_POLL_TIMEOUT_US};
+  struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
   int ready = select(max_fd + 1, &rfds, NULL, NULL, &tv);
 
   if (ready < 0) {
@@ -2662,6 +3119,30 @@ int ipc_write_exact(int fd, const void *buf, size_t len) {
 }
 
 /* Broadcast */
+static void browser_broadcast_offer(const IpcBrowserOffer *offer) {
+  if (!offer || !offer->offer_id) return;
+  unsigned char frame[sizeof(MsgHeader) + sizeof(*offer)];
+  MsgHeader header = {.length = sizeof(*offer), .type = MSG_BROWSER_OFFER_EVENT_V1};
+  memcpy(frame, &header, sizeof(header));
+  memcpy(frame + sizeof(header), offer, sizeof(*offer));
+  int flags = 0;
+#if defined(MSG_NOSIGNAL)
+  flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+  flags |= MSG_DONTWAIT;
+#endif
+  dm_mutex_lock(&g_client_mutex);
+  for (int i = 0; i < g_client_count; i++) {
+    if (!g_client_offers_subscribed[i]) continue;
+    ssize_t sent = send(g_client_fds[i], frame, sizeof(frame), flags);
+    if (sent != (ssize_t)sizeof(frame)) {
+      remove_client(i);
+      i--;
+    }
+  }
+  dm_mutex_unlock(&g_client_mutex);
+}
 
 void ipc_broadcast_status(uint32_t download_id, const char *status,
                           float progress) {

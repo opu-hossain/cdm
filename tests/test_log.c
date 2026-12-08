@@ -169,7 +169,6 @@ Test(log, category_derivation) {
       log_category("C:\\build\\src\\platform\\ipc_socket.c", NULL),
       "platform");
   cr_assert_str_eq(log_category("../src/native_host/main_host.c", NULL), "host");
-  cr_assert_str_eq(log_category("src/gui/browser_popup.c", NULL), "popup");
   cr_assert_str_eq(log_category("src/main.c", NULL), "main");
   cr_assert_str_eq(log_category("src/utils/log.c", NULL), "utils");
   cr_assert_str_eq(log_category("src/cli/cli.c", NULL), "cli");

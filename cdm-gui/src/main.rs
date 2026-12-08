@@ -4,12 +4,14 @@ mod daemon;
 mod ipc;
 mod logging;
 mod model;
+mod offer;
 mod platform;
 mod theme;
 mod ui;
 
 fn main() {
-    if let Some(arg) = std::env::args().nth(1) {
+    let arguments = std::env::args().collect::<Vec<_>>();
+    if let Some(arg) = arguments.get(1) {
         match arg.as_str() {
             "--version" | "-V" | "version" => {
                 print_version();
@@ -20,6 +22,19 @@ fn main() {
             // or the UI.
             "--ipc-version" => {
                 println!("{}", ipc::PROTOCOL_VERSION);
+                return;
+            }
+            "--offer" => {
+                let offer_id = arguments.get(2).and_then(|value| value.parse::<u32>().ok());
+                if arguments.len() != 3 || offer_id.is_none_or(|id| id == 0) {
+                    eprintln!("Usage: cdm-gui --offer <positive-offer-id>");
+                    std::process::exit(1);
+                }
+                logging::init();
+                if let Err(error) = ui::run_offer(offer_id.unwrap()) {
+                    tracing::error!("could not open browser offer: {error}");
+                    std::process::exit(1);
+                }
                 return;
             }
             _ => {}

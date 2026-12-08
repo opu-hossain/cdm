@@ -45,7 +45,12 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
         )
         # The test supplies a deterministic probe stub. Wrap the real symbol so
         # other core objects can still pull curl_client.o without a collision.
-        target_link_options(${TEST_NAME} PRIVATE -Wl,--wrap=curl_client_head)
+        target_link_options(${TEST_NAME} PRIVATE
+            -Wl,--wrap=curl_client_head_interruptible
+            -Wl,--wrap=hls_run_download
+            -Wl,--wrap=dash_run_download
+            -Wl,--wrap=hls_discard_state
+            -Wl,--wrap=dash_discard_state)
     elseif(TEST_NAME STREQUAL test_tray AND DOWNLOADMGR_ENABLE_TRAY
            AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
            AND TRAY_GIO_FOUND AND TRAY_MENU_FOUND)
@@ -102,6 +107,10 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_browser_autostart.py
                          $<TARGET_FILE:cdm_native_host>)
+        add_test(NAME test_browser_media_selection
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_browser_media_selection.py
+                         $<TARGET_FILE:cdm>)
         add_test(NAME test_daemon_lifecycle
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_daemon_lifecycle.py
@@ -121,6 +130,10 @@ if(UNIX AND NOT WIN32)
         add_test(NAME test_cli_duplicates
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_duplicates.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_download_controls
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_download_controls.py
                          $<TARGET_FILE:cdm>)
         add_test(NAME test_cli_batch
                  COMMAND ${Python3_EXECUTABLE} -B

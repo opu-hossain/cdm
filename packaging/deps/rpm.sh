@@ -3,7 +3,7 @@
 set -euo pipefail
 dnf install -y \
     cmake gcc gcc-c++ make git pkgconf-pkg-config \
-    libnotify-devel SDL2-devel libepoxy-devel mesa-libGL-devel glib2-devel \
+    libnotify-devel glib2-devel \
     libcurl-devel sqlite-devel openssl-devel libxml2-devel \
     libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel libXau-devel \
     libXdmcp-devel wayland-devel fontconfig-devel freetype-devel \

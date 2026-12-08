@@ -37,8 +37,14 @@ pub(super) fn build_row_menu(
     _: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let Some(row) = view
-        .read_with(cx, |this, _| this.model.downloads.row(row_id).cloned())
+    let Some((row, pending)) = view
+        .read_with(cx, |this, _| {
+            this.model
+                .downloads
+                .row(row_id)
+                .cloned()
+                .map(|row| (row, this.pending_control(row_id).is_some()))
+        })
         .ok()
         .flatten()
     else {
@@ -65,7 +71,7 @@ pub(super) fn build_row_menu(
         let view = view.clone();
         let mut menu_item = PopupMenuItem::new(item.label)
             .icon(item.icon)
-            .disabled(!item.enabled)
+            .disabled(!item.enabled || pending)
             .on_click(move |_, window, cx| {
                 if let Some(view) = view.upgrade() {
                     view.update(cx, |this, cx| {
@@ -175,7 +181,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn escape_closes_details_and_delete_dialogs(cx: &mut TestAppContext) {
+    fn row_delete_requires_confirmation(cx: &mut TestAppContext) {
         use crate::model::Dialog;
 
         let (view, cx) = crate::ui::add_root_window(cx);
@@ -198,9 +204,7 @@ mod tests {
         let more = cx.debug_bounds("more-1").expect("more button is rendered");
         cx.simulate_click(more.center(), Modifiers::none());
         draw(cx);
-        // The main toolbar and the row menu both offer "Delete file"; the
-        // open menu's item is the last match in the tree.
-        click_last_label(cx, "Delete file");
+        click_label(cx, "Delete file");
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
@@ -210,6 +214,14 @@ mod tests {
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
+        assert!(view.read_with(cx, |view, _| view.model.downloads.row(1).is_some()));
+
+        let more = cx.debug_bounds("more-1").expect("more button is rendered");
+        cx.simulate_click(more.center(), Modifiers::none());
+        draw(cx);
+        click_label(cx, "Delete file");
+        click_label(cx, "Delete file");
+        assert!(view.read_with(cx, |view, _| view.model.downloads.row(1).is_none()));
     }
 
     #[gpui_kit::test]
@@ -230,6 +242,7 @@ mod tests {
         draw(cx);
         draw(cx);
         assert!(find_label(cx, "Show details").is_some());
+        assert!(find_label(cx, "Open folder").is_none());
         view.read_with(cx, |view, _| {
             assert_eq!(view.model.downloads.selected_id(), Some(2));
         });
@@ -252,6 +265,7 @@ mod tests {
         cx.simulate_click(more.center(), Modifiers::none());
         draw(cx);
 
+        assert!(find_label(cx, "Open folder").is_some());
         click_label(cx, "Show details");
         view.read_with(cx, |view, _| {
             assert!(view.model.downloads.dialogs.is_open(Dialog::Details));

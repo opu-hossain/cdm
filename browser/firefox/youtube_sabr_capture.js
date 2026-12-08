@@ -113,7 +113,7 @@ globalThis.CdmYouTubeSabrCapture = (() => {
         formats.set(id, part.value);
     }
     if (!audio) return null;
-    return {url: details.url, config, context, audio: audio.value, formats};
+    return {url: details.url, config, context, audio: audio.value, formats, cleared: false};
   }
 
   function advertisedFormat(itag, metadata) {
@@ -139,18 +139,35 @@ globalThis.CdmYouTubeSabrCapture = (() => {
     return new Uint8Array(out);
   }
 
+  function clear(session) {
+    if (!session || typeof session !== "object") return;
+    for (const key of ["config", "context", "audio"]) {
+      if (session[key] instanceof Uint8Array) session[key].fill(0);
+      session[key] = null;
+    }
+    if (session.formats instanceof Map) {
+      for (const value of session.formats.values())
+        if (value instanceof Uint8Array) value.fill(0);
+      session.formats.clear();
+    }
+    session.url = "";
+    session.cleared = true;
+  }
+
   function select(session, itag, metadata) {
-    if (!session || !Number.isInteger(itag) ||
-        itag < 1 || itag > 100000) return null;
+    if (!session || session.cleared === true || !session.config || !session.context ||
+        !session.audio || !(session.formats instanceof Map) ||
+        !Number.isInteger(itag) || itag < 1 || itag > 100000) return null;
     const request = [];
     appendBytes(request, 5, session.config);
     appendBytes(request, 16, session.audio);
     const video = session.formats.get(itag) || advertisedFormat(itag, metadata);
-    if (video) appendBytes(request, 17, video);
+    if (!video) return null; // Never send a request without the selected video.
+    appendBytes(request, 17, video);
     appendBytes(request, 19, session.context);
     if (request.length > 16000) return null;
     return {url: session.url, request: encode(request)};
   }
 
-  return {parseRequest, select};
+  return {parseRequest, select, clear};
 })();

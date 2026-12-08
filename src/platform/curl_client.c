@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "curl_client.h"
+#include "thread.h"
 
 #include "../utils/log.h"
 #include "../utils/redact.h"
@@ -161,8 +162,56 @@ CURLcode curl_apply_basic_auth(CURL *curl, const RequestContext *ctx) {
   return code;
 }
 
-int curl_client_head(const char *url, const RequestContext *ctx,
-                     FileInfo *out) {
+/* Check control flags even when a throttled or stalled socket has no data. */
+CURLcode curl_perform_interruptible(CURL *curl, const _Atomic bool *cancel,
+                                    const _Atomic bool *pause) {
+  if (!cancel && !pause)
+    return curl_easy_perform(curl);
+  CURLM *multi = curl_multi_init();
+  if (!multi)
+    return CURLE_OUT_OF_MEMORY;
+
+  CURLcode result = CURLE_FAILED_INIT;
+  if (curl_multi_add_handle(multi, curl) == CURLM_OK) {
+    for (;;) {
+      if ((cancel && atomic_load(cancel)) || (pause && atomic_load(pause))) {
+        result = CURLE_ABORTED_BY_CALLBACK;
+        break;
+      }
+      int running = 0;
+      if (curl_multi_perform(multi, &running) != CURLM_OK)
+        break;
+      if (running == 0) {
+        int remaining;
+        CURLMsg *message = curl_multi_info_read(multi, &remaining);
+        if (message && message->msg == CURLMSG_DONE)
+          result = message->data.result;
+        break;
+      }
+#if LIBCURL_VERSION_NUM >= 0x074200 /* curl_multi_poll, libcurl 7.66 */
+      if (curl_multi_poll(multi, NULL, 0, 100, NULL) != CURLM_OK)
+        break;
+#else
+      int ready = 0;
+      if (curl_multi_wait(multi, NULL, 0, 100, &ready) != CURLM_OK)
+        break;
+      if (ready == 0)
+        dm_thread_sleep_ms(10);
+#endif
+    }
+    curl_multi_remove_handle(multi, curl);
+  }
+  curl_multi_cleanup(multi);
+  return result;
+}
+
+int curl_client_head(const char *url, const RequestContext *ctx, FileInfo *out) {
+  return curl_client_head_interruptible(url, ctx, out, NULL, NULL);
+}
+
+int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
+                                   FileInfo *out, const _Atomic bool *cancel,
+                                   const _Atomic bool *pause) {
   memset(out, 0, sizeof(*out));
   char log_url[2048];
   log_redact_url(url, log_url, sizeof(log_url));
@@ -216,7 +265,7 @@ int curl_client_head(const char *url, const RequestContext *ctx,
       curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   }
 
-  CURLcode res = curl_easy_perform(curl);
+  CURLcode res = curl_perform_interruptible(curl, cancel, pause);
 
   long http_status = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
@@ -227,14 +276,14 @@ int curl_client_head(const char *url, const RequestContext *ctx,
     curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,
                       &content_length);
     out->total_size = (content_length > 0) ? (uint64_t)content_length : 0;
-  } else if (res != CURLE_OK) {
+  } else if (res != CURLE_OK && res != CURLE_ABORTED_BY_CALLBACK) {
     LOG_WARN("HEAD request failed for %s: %s", log_url,
              curl_easy_strerror(res));
-  } else {
+  } else if (res == CURLE_OK) {
     LOG_WARN("HEAD request returned HTTP %ld for %s", http_status, log_url);
   }
 
-  if (!success) {
+  if (!success && res != CURLE_ABORTED_BY_CALLBACK) {
     memset(out, 0, sizeof(*out));
     state.has_range_total = false;
     state.body_aborted = false;
@@ -242,7 +291,7 @@ int curl_client_head(const char *url, const RequestContext *ctx,
     curl_easy_setopt(curl, CURLOPT_RANGE, "0-0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, probe_body_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
-    res = curl_easy_perform(curl);
+    res = curl_perform_interruptible(curl, cancel, pause);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
     success = (res == CURLE_OK ||
                (res == CURLE_WRITE_ERROR && state.body_aborted)) &&
@@ -260,7 +309,7 @@ int curl_client_head(const char *url, const RequestContext *ctx,
       out->total_size = (content_length > 0) ? (uint64_t)content_length : 0;
       out->supports_ranges = false;
     }
-    if (!success)
+    if (!success && res != CURLE_ABORTED_BY_CALLBACK)
       LOG_WARN("GET range probe failed for %s: HTTP %ld, %s", log_url,
                http_status, curl_easy_strerror(res));
   }

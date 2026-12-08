@@ -21,7 +21,7 @@
     {
       "name": "core",
       "displayName": "Core only (Release, no Rust toolchain)",
-      "description": "Daemon, CLI, browser popup, and native host without cdm-gui.",
+      "description": "Daemon, CLI, and native host without cdm-gui.",
       "binaryDir": "${sourceDir}/build-core",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",

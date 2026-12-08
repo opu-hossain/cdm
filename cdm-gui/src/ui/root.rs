@@ -1,10 +1,13 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use crate::daemon::{DaemonClient, DaemonEvent, REFRESH_INTERVAL};
 use crate::ipc::LIST_PAGE_MAX;
 use crate::model::{
     AppModel, Category, DownloadRow, DownloadSort, FileTypeFilter, MAX_SEARCH_CHARS, Status,
-    StatusFilter, Tab, default_download_folder,
+    StatusFilter, Tab, TransferControl, default_download_folder,
 };
 use gpui_kit::component::{
     ActiveTheme as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex,
@@ -16,17 +19,25 @@ use gpui_kit::{
     Subscription, Window, div, prelude::*,
 };
 
-use super::commands::{self, RowCommand, command_enabled};
+use super::commands::{RowCommand, command_enabled};
 use super::sidebar::SidebarTarget;
 use super::{actions, dialogs, sidebar, statusbar, table, theme_bridge, toolbar};
 
 /// Fast poll cadence for listener events; snapshots refresh less often.
-const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const STORAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+struct PendingControl {
+    control: TransferControl,
+    acknowledged: bool,
+}
 
 /// Root view: owns the app model, daemon client, search focus, and modal state.
 pub struct RootView {
     pub(crate) model: AppModel,
     pub(crate) daemon: Option<DaemonClient>,
+    pending_controls: HashMap<u32, PendingControl>,
+    storage_refreshing: bool,
     /// Search field state. The component owns editing, IME, selection, and the
     /// clear button; changes are mirrored into the model filter.
     search_input: Entity<InputState>,
@@ -112,6 +123,8 @@ impl RootView {
         let mut view = Self {
             model,
             daemon,
+            pending_controls: HashMap::new(),
+            storage_refreshing: false,
             search_input,
             _search_subscription: search_subscription,
             dialog_error: None,
@@ -144,6 +157,7 @@ impl RootView {
         .detach();
         if view.live {
             view.refresh_update_status();
+            view.refresh_storage(cx);
             view.start_sync(cx);
         }
         view
@@ -282,12 +296,8 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.model.selected_row().cloned() else {
-            return;
-        };
-        if command_enabled(Some(&row), RowCommand::DeleteFile) {
-            self.open_delete_confirm(row.id, window, cx);
-            cx.notify();
+        if let Some(id) = self.model.downloads.selected_id() {
+            self.run_row_command(id, RowCommand::DeleteFile, window, cx);
         }
     }
 
@@ -410,7 +420,7 @@ impl RootView {
         };
         if row.status.is_done() {
             if self.live {
-                commands::open_path(&row.dest_path, false);
+                crate::platform::open_path(&row.dest_path);
             }
         } else {
             self.show_details(row.id, window, cx);
@@ -561,6 +571,7 @@ impl RootView {
     fn start_sync(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut last_refresh = Instant::now();
+            let mut last_storage_refresh = Instant::now();
             loop {
                 cx.background_executor().timer(EVENT_POLL_INTERVAL).await;
                 let scheduled = last_refresh.elapsed() >= REFRESH_INTERVAL;
@@ -568,6 +579,10 @@ impl RootView {
                     last_refresh = Instant::now();
                 }
                 let result = this.update(cx, |this, cx| {
+                    if last_storage_refresh.elapsed() >= STORAGE_REFRESH_INTERVAL {
+                        last_storage_refresh = Instant::now();
+                        this.refresh_storage(cx);
+                    }
                     if scheduled && this.daemon.is_none() {
                         this.try_connect(cx);
                     }
@@ -575,6 +590,7 @@ impl RootView {
                     if scheduled || refresh {
                         this.refresh_snapshot();
                     }
+                    this.reconcile_controls();
                     if scheduled || repaint || refresh {
                         cx.notify();
                     }
@@ -583,6 +599,25 @@ impl RootView {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_storage(&mut self, cx: &mut Context<Self>) {
+        if !self.live || self.storage_refreshing {
+            return;
+        }
+        self.storage_refreshing = true;
+        let request = cx.background_spawn(async { crate::platform::read_storage() });
+        cx.spawn(async move |view, cx| {
+            let volumes = request.await;
+            let _ = view.update(cx, |this, cx| {
+                this.storage_refreshing = false;
+                if this.model.storage.as_ref() != Some(&volumes) {
+                    this.model.storage = Some(volumes);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -735,29 +770,69 @@ impl RootView {
         }
     }
 
-    /// Pause through the daemon; with no daemon (preview/tests) update the row
-    /// locally so the mock UI stays interactive.
-    pub(crate) fn pause_download(&mut self, id: u32) {
-        if command_applies(self.daemon.as_mut().map(|daemon| daemon.pause(id))) {
-            self.model.downloads.apply_optimistic(id, Status::Paused);
-        }
-        self.model.downloads.sync_selection();
+    pub(super) fn pending_control(&self, id: u32) -> Option<TransferControl> {
+        self.pending_controls
+            .get(&id)
+            .map(|pending| pending.control)
     }
 
-    /// Resume through the daemon.
-    pub(crate) fn resume_download(&mut self, id: u32) {
-        if command_applies(self.daemon.as_mut().map(|daemon| daemon.resume(id))) {
-            self.model.downloads.apply_optimistic(id, Status::Active);
-        }
-        self.model.downloads.sync_selection();
+    fn reconcile_controls(&mut self) {
+        self.pending_controls.retain(|id, pending| {
+            !pending.acknowledged
+                || self
+                    .model
+                    .downloads
+                    .row(*id)
+                    .is_some_and(|row| pending.control.awaiting_status(&row.status))
+        });
     }
 
-    /// Cancel through the daemon.
-    pub(crate) fn cancel_download(&mut self, id: u32) {
-        if command_applies(self.daemon.as_mut().map(|daemon| daemon.cancel(id))) {
-            self.model.downloads.apply_optimistic(id, Status::Canceled);
+    pub(super) fn request_control(
+        &mut self,
+        id: u32,
+        control: TransferControl,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live {
+            let status = match control {
+                TransferControl::Pause => Status::Paused,
+                TransferControl::Resume => Status::Active,
+                TransferControl::Cancel => Status::Canceled,
+            };
+            self.model.downloads.apply_optimistic(id, status);
+            self.model.downloads.sync_selection();
+            return;
         }
-        self.model.downloads.sync_selection();
+
+        self.pending_controls.insert(
+            id,
+            PendingControl {
+                control,
+                acknowledged: false,
+            },
+        );
+        let request =
+            cx.background_spawn(async move { crate::daemon::control_download(id, control) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if result.is_ok_and(|reply| reply.is_ok()) {
+                        if let Some(pending) = this.pending_controls.get_mut(&id) {
+                            pending.acknowledged = true;
+                        }
+                        this.reconcile_controls();
+                    } else {
+                        this.pending_controls.remove(&id);
+                        window
+                            .push_notification(Notification::error(control.failure_message()), cx);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// Fetch the request options the details dialog shows. Missing daemon or a
@@ -991,7 +1066,7 @@ impl Render for RootView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(toolbar::topbar(&self.model, &self.search_input, cx))
+                            .child(toolbar::topbar(self, &self.search_input, cx))
                             .children(super::update::update_banner(
                                 &self.model,
                                 self.update_banner_dismissed.as_deref(),

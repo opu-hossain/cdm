@@ -39,9 +39,10 @@ for (const file of process.argv.slice(2)) {
   assert.ok(padded, "ignore browser request padding rather than dropping the video");
   assert.equal(capture.select(padded, 401).request, chosen.request,
     "only bounded playback fields cross native messaging");
-  // A player request may advertise only the currently playing quality.
-  // The Android player metadata validates other offered itags in the daemon.
-  assert.ok(capture.select(session, 137));
+  // A player request may advertise only the currently playing quality. Without
+  // validated metadata for another itag, selection must fail closed instead of
+  // sending a SABR request with no video track.
+  assert.equal(capture.select(session, 137), null);
   const advertised = capture.select(session, 137,
     {lastModified: "1234567890", xtags: "lang=en"});
   const expected = [...bytes(5, [1,2,3]), ...format(16, 140),
@@ -50,17 +51,18 @@ for (const file of process.argv.slice(2)) {
     ...context(Array(90).fill(7))];
   assert.equal(advertised.request, btoa(String.fromCharCode(...expected)),
     "select an advertised quality without switching browser playback quality");
-  assert.equal(capture.select(session, 137, {lastModified: "18446744073709551616"}).request,
-    capture.select(session, 137).request, "reject overflowing format timestamps");
+  assert.equal(capture.select(session, 137, {lastModified: "18446744073709551616"}), null,
+    "reject overflowing format timestamps without emitting a video-less request");
 
   assert.equal(capture.select(session, -1), null);
   const opus = capture.parseRequest(makeRequest([
     ...bytes(5, [1, 2, 3]), ...format(16, 251),
     ...format(17, 401), ...context(Array(90).fill(7))]));
   assert.ok(capture.select(opus, 401));
-  assert.ok(capture.select(capture.parseRequest(makeRequest([
+  assert.equal(capture.select(capture.parseRequest(makeRequest([
     ...bytes(5, [1]), ...format(16, 251),
-    ...context(Array(90).fill(7))])), 401));
+    ...context(Array(90).fill(7))])), 401), null,
+    "missing selected video metadata fails closed");
   const largeModified = [0x10, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0x7f];
   const withLargeFormatField = capture.parseRequest(makeRequest([

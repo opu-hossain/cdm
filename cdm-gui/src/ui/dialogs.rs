@@ -21,6 +21,7 @@ use gpui_kit::component::{
     h_flex,
     input::{InputEvent, InputState},
     label::Label,
+    notification::Notification,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     v_flex,
 };
@@ -71,7 +72,7 @@ pub(crate) struct BrowserConfirmState {
 }
 
 impl BrowserConfirmState {
-    #[allow(dead_code)] // Used by the browser-popup entry point once offers are wired.
+    #[allow(dead_code)]
     pub(crate) fn new(offer: BrowserOffer, default_folder: impl Into<String>) -> Self {
         Self {
             offer,
@@ -81,7 +82,7 @@ impl BrowserConfirmState {
         }
     }
 
-    /// `filename_valid()` from `browser_popup.c`.
+    /// Checks whether the proposed filename is valid.
     pub(crate) fn filename_valid(&self) -> bool {
         filename_valid(&self.offer.filename)
     }
@@ -245,7 +246,7 @@ impl RootView {
     }
 
     /// Opens the browser confirmation dialog with a pending offer.
-    #[allow(dead_code)] // Called by the browser-popup entry point once offers are wired.
+    #[allow(dead_code)]
     pub(crate) fn open_browser_confirm(
         &mut self,
         offer: BrowserOffer,
@@ -397,6 +398,7 @@ impl RootView {
             .model
             .downloads
             .row(id)
+            .filter(|row| row.status.is_done())
             .map(|row| row.dest_path.clone())
         else {
             return;
@@ -421,15 +423,14 @@ impl RootView {
                 .icon(IconName::TriangleAlert)
                 .title(format!("Delete \"{filename}\"?"))
                 .description(
-                    "This removes the download record and deletes the file from disk. \
-                     This cannot be undone.",
+                    "This removes the download from the list and permanently deletes the file if it’s still on disk.",
                 )
                 .ok_text("Delete file")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
                 .show_cancel(true)
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     if let Some(root) = weak_ok.upgrade() {
-                        root.update(cx, |root, cx| root.confirm_delete_file(cx));
+                        root.update(cx, |root, cx| root.confirm_delete_file(window, cx));
                     }
                     true
                 })
@@ -498,18 +499,24 @@ impl RootView {
 
     /// Removes the row and its file. The daemon's removal event also drops the
     /// row; applying it locally keeps the preview UI responsive.
-    pub(crate) fn confirm_delete_file(&mut self, cx: &mut Context<Self>) {
+    fn confirm_delete_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.delete_confirm_id.take();
         let dialogs = &mut self.model.downloads.dialogs;
         dialogs.delete_confirm_path.clear();
         dialogs.close();
         if let Some(id) = id {
-            let removed = super::root::command_applies(
-                self.daemon.as_mut().map(|daemon| daemon.remove(id, true)),
-            );
+            let removed = match self.daemon.as_mut() {
+                Some(daemon) => daemon.remove(id, true).is_ok_and(|result| result.is_ok()),
+                None => !self.live,
+            };
             if removed {
                 self.model.downloads.remove_row(id);
                 self.model.downloads.sync_selection();
+            } else {
+                window.push_notification(
+                    Notification::error("Could not delete the downloaded file."),
+                    cx,
+                );
             }
         }
         cx.notify();

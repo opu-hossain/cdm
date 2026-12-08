@@ -531,6 +531,14 @@ static int delete_rows_for_id(const char *sql, uint32_t id) {
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
+static bool delete_download_file(const char *path, uint32_t id) {
+  if (unlink(path) == 0 || errno == ENOENT)
+    return true;
+  LOG_WARN("could not delete file for download %u (%s): %s", id, path,
+           strerror(errno));
+  return false;
+}
+
 int db_delete_download(uint32_t id, int delete_file) {
   if (!db_ready() || id == 0 ||
       sqlite3_exec(g_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK)
@@ -555,7 +563,8 @@ int db_delete_download(uint32_t id, int delete_file) {
   const char *status = (const char *)sqlite3_column_text(stmt, 0);
   const char *stored_path = (const char *)sqlite3_column_text(stmt, 1);
   media_kind = sqlite3_column_int(stmt, 2);
-  if (status && strcmp(status, "ACTIVE") == 0) {
+  if ((status && strcmp(status, "ACTIVE") == 0) ||
+      (delete_file && (!status || strcmp(status, "DONE") != 0))) {
     result = 1;
     goto rollback;
   }
@@ -570,16 +579,15 @@ int db_delete_download(uint32_t id, int delete_file) {
   if (delete_rows_for_id("DELETE FROM chunks WHERE download_id = ?", id) != 0 ||
       delete_rows_for_id("DELETE FROM downloads WHERE id = ?", id) != 0)
     goto rollback;
+  /* Keep the record available for retry if the filesystem refuses deletion. */
+  if (delete_file && (!delete_download_file(path, id) ||
+                      (companion[0] && !delete_download_file(companion, id))))
+    goto rollback;
   if (sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
     goto rollback;
   result = 0;
   if (media_kind == DOWNLOAD_MEDIA_HLS) hls_discard_state(path);
   if (media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(path);
-  if (delete_file && companion[0] && unlink(companion) != 0)
-    LOG_WARN("could not delete companion audio for download %u", id);
-  if (delete_file && unlink(path) != 0)
-    LOG_WARN("could not delete file for download %u (%s): %s", id, path,
-             strerror(errno));
   free(companion);
   free(path);
   return result;
