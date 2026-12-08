@@ -15,6 +15,7 @@
 #include "../utils/url.h"
 #include "../utils/path.h"
 #include "../vendor/cJSON.h"
+#include "curl_client.h"
 #include "file_io.h"
 #include "thread.h"
 #include "spawn.h"
@@ -656,6 +657,7 @@ static bool valid_message_header(const MsgHeader *header) {
     return header->length == sizeof(uint32_t);
   case MSG_BROWSER_CONFIRM:
   case MSG_BROWSER_CONFIRM_V2:
+  case MSG_BROWSER_CONFIRM_AUTO_V1:
   case MSG_BROWSER_CONFIRM_SITE_V1:
     return header->length >= sizeof(uint32_t) * 2 &&
            header->length <= sizeof(uint32_t) * 2 + IPC_MAX_PATH_LEN - 1;
@@ -892,9 +894,15 @@ static uint32_t reserve_download(const char *url, const char *dest,
   return id;
 }
 
+static bool browser_http_file_offer(const BrowserOfferSlot *slot) {
+  return slot->media_kind == IPC_BROWSER_MEDIA_NONE ||
+         (slot->media_kind == IPC_BROWSER_MEDIA_VIDEO && !slot->youtube_itag);
+}
+
 static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
                                             const char *selection,
-                                            bool media_confirmation) {
+                                            bool media_confirmation,
+                                            bool auto_filename) {
   IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
   BrowserOfferSlot *slot = browser_find_offer(offer_id);
   if (!slot) return response;
@@ -961,7 +969,9 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
       download_id = 0;
     }
   }
-  if (found == 0) download_id = reserve_download(slot->offer.url, dest, &opts, false);
+  if (found == 0)
+    download_id = reserve_download(slot->offer.url, dest, &opts,
+                                   auto_filename && browser_http_file_offer(slot));
   int refresh_result = found == 1
       ? queue_manager_refresh_browser_context(download_id, &opts) : 0;
   bool refreshed = refresh_result == 1;
@@ -986,6 +996,7 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
 typedef struct {
   int client_fd;
   uint32_t offer_id, offer_version, media_kind;
+  bool probe_filename;
   char url[IPC_MAX_URL_LEN];
   RequestOptions context;
 } MediaInfoJob;
@@ -1131,7 +1142,26 @@ static void media_info_dash(cJSON *root, const DashManifest *manifest) {
 
 static int media_info_worker(void *argument) {
   MediaInfoJob *job = argument;
-  unsigned char *buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
+  unsigned char *buffer = NULL;
+  if (job->probe_filename) {
+    const RequestOptions *options = &job->context;
+    RequestContext context = {
+        .cookie = options->cookie,
+        .referrer = options->referrer,
+        .user_agent = options->user_agent[0] ? options->user_agent : NULL,
+        .extra_headers = options->extra_headers,
+        .sensitive = options->browser_context,
+    };
+    FileInfo info;
+    char filename[512];
+    cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "automatic");
+    if (root && curl_client_head(job->url, &context, &info) == 0 &&
+        path_filename_from_disposition(info.content_disposition, filename, sizeof(filename)))
+      cJSON_AddStringToObject(root, "filename", filename);
+    media_info_json_reply(job->client_fd, root);
+    goto finished;
+  }
+  buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
   if (!buffer) {
     media_info_simple(job->client_fd, job->offer_id, job->offer_version,
                       "error", "out of memory");
@@ -1200,7 +1230,8 @@ static void send_media_info(int client_fd, uint32_t offer_id) {
     media_info_simple(client_fd, offer_id, 0, "error", "Offer not found");
     return;
   }
-  if (slot->offer_version < 3) {
+  bool probe_filename = slot->offer.state == IPC_BROWSER_WAITING && browser_http_file_offer(slot);
+  if (slot->offer_version < 3 && !probe_filename) {
     media_info_simple(client_fd, offer_id, slot->offer_version, "automatic", NULL);
     return;
   }
@@ -1213,8 +1244,11 @@ static void send_media_info(int client_fd, uint32_t offer_id) {
   job->offer_id = offer_id;
   job->offer_version = slot->offer_version;
   job->media_kind = slot->media_kind;
+  job->probe_filename = probe_filename;
   snprintf(job->url, sizeof(job->url), "%s", slot->offer.url);
   job->context = slot->context;
+  if (probe_filename && !job->context.browser_context)
+    strcpy(job->context.referrer, slot->offer.referrer);
   job->client_fd = dup(client_fd);
   if (job->client_fd < 0) {
     browser_clear(job, sizeof(*job));
@@ -1499,6 +1533,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
   }
   case MSG_BROWSER_CONFIRM:
   case MSG_BROWSER_CONFIRM_V2:
+  case MSG_BROWSER_CONFIRM_AUTO_V1:
   case MSG_BROWSER_CONFIRM_SITE_V1: {
     char payload[sizeof(uint32_t) * 2 + IPC_MAX_PATH_LEN];
     uint32_t download_id = 0;
@@ -1514,9 +1549,10 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
         char dest[IPC_MAX_PATH_LEN];
         memcpy(dest, payload + sizeof(uint32_t) * 2, path_len);
         dest[path_len] = '\0';
-        response = confirm_browser_offer(offer_id, dest, NULL, false);
+        response = confirm_browser_offer(offer_id, dest, NULL, false,
+                                         hdr->type == MSG_BROWSER_CONFIRM_AUTO_V1);
       }
-      if (hdr->type == MSG_BROWSER_CONFIRM_V2)
+      if (hdr->type != MSG_BROWSER_CONFIRM)
         ipc_write_exact(client_fd, &response, sizeof(response));
       else
         ipc_write_exact(client_fd, &response.id, sizeof(response.id));
@@ -1550,7 +1586,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
         browser_json_string(root, "dest_path", dest, sizeof(dest), true) &&
         browser_selection_json(root, selection)) {
       offer_id = (uint32_t)id->valuedouble;
-      response = confirm_browser_offer(offer_id, dest, selection, true);
+      response = confirm_browser_offer(offer_id, dest, selection, true, false);
     }
     cJSON_Delete(root);
     browser_clear(json, sizeof(json));

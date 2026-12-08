@@ -84,9 +84,10 @@ typedef enum {
   MSG_BROWSER_MEDIA_INFO_V1 = 79, // uint32 offer ID -> length-prefixed JSON
   MSG_BROWSER_OFFER_MEDIA_V3 = 80, // JSON offer with optional media selection
   MSG_BROWSER_CONFIRM_MEDIA_V1 = 81, // JSON destination/selection -> IpcAddResponse
+  MSG_BROWSER_CONFIRM_AUTO_V1 = 82, // v2 confirmation layout, resolve HTTP filename
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 20
+#define IPC_PROTOCOL_VERSION 21
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u
 #define IPC_BROWSER_HAS_REFERER 4u

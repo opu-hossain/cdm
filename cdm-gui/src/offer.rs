@@ -20,6 +20,7 @@ pub struct OfferModel {
     pub media_kind: BrowserMediaKind,
     pub media_info: Option<BrowserMediaInfo>,
     pub filename: String,
+    filename_edited: bool,
     pub folder: String,
     pub selection: MediaSelection,
     pub phase: OfferPhase,
@@ -49,6 +50,7 @@ impl OfferModel {
             media_kind,
             media_info,
             filename,
+            filename_edited: false,
             folder: default_folder,
             selection: MediaSelection::default(),
             phase: OfferPhase::Review,
@@ -68,6 +70,27 @@ impl OfferModel {
         self.media_info
             .as_ref()
             .is_some_and(|info| info.offer_version == 3)
+    }
+
+    pub fn edit_filename(&mut self, filename: String) {
+        if filename != self.filename {
+            self.filename_edited = true;
+            self.filename = filename;
+        }
+    }
+
+    pub fn auto_filename(&self) -> bool {
+        !self.filename_edited
+            && matches!(
+                self.media_kind,
+                BrowserMediaKind::None | BrowserMediaKind::Video
+            )
+    }
+
+    pub fn apply_suggested_filename(&mut self, filename: &str) {
+        if self.phase == OfferPhase::Review && self.auto_filename() && filename_valid(filename) {
+            self.filename = filename.into();
+        }
     }
 
     pub fn should_dismiss_on_close(&self) -> bool {

@@ -114,6 +114,7 @@ pub struct OfferTrack {
 pub struct BrowserMediaInfo {
     pub offer_version: u32,
     pub status: String,
+    pub filename: Option<String>,
     pub variants: Vec<OfferTrack>,
     pub audio: Vec<OfferTrack>,
     pub subtitles: Vec<OfferTrack>,
@@ -149,6 +150,10 @@ impl BrowserMediaInfo {
         Ok(Self {
             offer_version,
             status,
+            filename: object
+                .get("filename")
+                .map(|value| bounded_string(Some(value), 511, "filename"))
+                .transpose()?,
             variants: parse_tracks(object.get("variants"), 32)?,
             audio: parse_tracks(object.get("audio"), 16)?,
             subtitles: parse_tracks(object.get("subtitles"), 16)?,
@@ -281,7 +286,12 @@ pub fn decode_browser_progress(bytes: &[u8]) -> Result<BrowserProgress> {
     })
 }
 
-fn confirm_frame(version: u16, offer_id: u32, dest_path: &str) -> Result<Vec<u8>> {
+fn confirm_frame(
+    version: u16,
+    offer_id: u32,
+    dest_path: &str,
+    auto_filename: bool,
+) -> Result<Vec<u8>> {
     if dest_path.is_empty() || dest_path.len() >= super::MAX_PATH_LEN || dest_path.contains('\0') {
         return Err(IpcError::Protocol("invalid browser destination".into()));
     }
@@ -290,7 +300,9 @@ fn confirm_frame(version: u16, offer_id: u32, dest_path: &str) -> Result<Vec<u8>
     super::push_u32(&mut payload, dest_path.len() as u32);
     payload.extend_from_slice(dest_path.as_bytes());
     super::frame(
-        if version >= 3 {
+        if version >= 21 && auto_filename {
+            MsgType::BrowserConfirmAutoV1
+        } else if version >= 3 {
             MsgType::BrowserConfirmV2
         } else {
             MsgType::BrowserConfirm
@@ -342,9 +354,14 @@ impl IpcClient {
         )?))
     }
 
-    pub fn browser_confirm(&mut self, offer_id: u32, dest_path: &str) -> Result<AddOutcome> {
+    pub fn browser_confirm(
+        &mut self,
+        offer_id: u32,
+        dest_path: &str,
+        auto_filename: bool,
+    ) -> Result<AddOutcome> {
         let version = self.version;
-        self.send(&confirm_frame(version, offer_id, dest_path)?)?;
+        self.send(&confirm_frame(version, offer_id, dest_path, auto_filename)?)?;
         if version >= 3 {
             let result = IpcResult::try_from(super::read_u32(&mut self.stream)?)?;
             let id = super::read_u32(&mut self.stream)?;
@@ -510,8 +527,23 @@ mod tests {
 
     #[test]
     fn confirmation_path_is_bounded() {
-        assert!(confirm_frame(20, 1, "").is_err());
-        assert!(confirm_frame(20, 1, "/tmp/file").is_ok());
-        assert!(confirm_frame(20, 1, &"x".repeat(super::super::MAX_PATH_LEN)).is_err());
+        assert!(confirm_frame(20, 1, "", false).is_err());
+        assert!(confirm_frame(20, 1, "/tmp/file", false).is_ok());
+        assert!(confirm_frame(20, 1, &"x".repeat(super::super::MAX_PATH_LEN), false).is_err());
+    }
+
+    #[test]
+    fn automatic_confirmation_requires_protocol_21() {
+        for (version, automatic, expected) in [
+            (20, true, MsgType::BrowserConfirmV2),
+            (21, false, MsgType::BrowserConfirmV2),
+            (21, true, MsgType::BrowserConfirmAutoV1),
+        ] {
+            let frame = confirm_frame(version, 1, "/tmp/file", automatic).unwrap();
+            assert_eq!(
+                super::super::decode_header(&frame[..8]).unwrap().msg_type,
+                expected
+            );
+        }
     }
 }

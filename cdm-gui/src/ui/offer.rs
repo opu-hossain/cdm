@@ -60,7 +60,8 @@ impl OfferSession {
         let media_kind = client
             .browser_kind_info_v1(offer_id)
             .map_err(|error| error.to_string())?;
-        let media_pending = client.version() >= 20;
+        let media_pending = client.version() >= 20
+            && matches!(media_kind, BrowserMediaKind::Hls | BrowserMediaKind::Dash);
         let mut default_folder = default_download_folder();
         let mut theme = "system".to_string();
         if let Ok(response) = client.config_get()
@@ -171,7 +172,7 @@ impl OfferView {
                     if value != input.read(cx).value() {
                         input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                     }
-                    this.model.filename = value;
+                    this.model.edit_filename(value);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.confirm(window, cx),
@@ -267,7 +268,12 @@ impl OfferView {
     }
 
     fn start_media_info(&self) {
-        if !self.live || !self.model.media_pending {
+        if !self.live
+            || !self
+                .client
+                .as_ref()
+                .is_some_and(|client| client.version() >= 20)
+        {
             return;
         }
         let offer_id = self.model.offer.offer_id;
@@ -322,20 +328,26 @@ impl OfferView {
                     }
                 }
                 OfferEvent::MediaInfo(result) => {
-                    self.model.media_pending = false;
+                    let media_pending = std::mem::take(&mut self.model.media_pending);
                     self.selects_dirty = true;
                     match result {
                         Ok(info) => {
+                            if let Some(filename) = &info.filename {
+                                self.model.apply_suggested_filename(filename);
+                            }
                             self.model.media_info = Some(info);
-                            self.model.error = None;
+                            if media_pending {
+                                self.model.error = None;
+                            }
                         }
-                        Err(_) => {
+                        Err(_) if media_pending => {
                             self.model.media_failed = true;
                             self.model.error = Some(
                                 "Could not determine this offer's media options. Close and retry."
                                     .into(),
                             );
                         }
+                        Err(_) => {}
                     }
                 }
                 OfferEvent::RefreshFinished(result) => {
@@ -465,7 +477,7 @@ impl OfferView {
             let result = if self.model.is_v3() {
                 client.browser_confirm_media(offer_id, &destination, &selection)
             } else {
-                client.browser_confirm(offer_id, &destination)
+                client.browser_confirm(offer_id, &destination, self.model.auto_filename())
             };
             match result {
                 Ok(outcome) => outcome,
@@ -1096,6 +1108,30 @@ mod tests {
                 .width
                 > px(0.)
         );
+    }
+
+    #[gpui_kit::test]
+    fn browser_filename_suggestions_preserve_popup_edits(cx: &mut TestAppContext) {
+        let (view, cx) = add_window(cx);
+        view.update(cx, |view, cx| {
+            view.model.media_kind = BrowserMediaKind::None;
+            view.model.apply_suggested_filename("file-name.png");
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.filename.read(cx).value(), "file-name.png");
+            assert!(view.model.auto_filename());
+        });
+        cx.update(|window, cx| window.click("offer-filename", cx));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("my-name.png");
+        view.update(cx, |view, cx| {
+            view.model.apply_suggested_filename("late-probe.png");
+            assert_eq!(view.model.filename, "my-name.png");
+            assert!(!view.model.auto_filename());
+            cx.notify();
+        });
     }
 
     #[gpui_kit::test]

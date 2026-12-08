@@ -54,6 +54,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(CONTENT)))
         self.send_header("Accept-Ranges", "bytes")
+        if self.path.startswith("/file-name.png?"):
+            self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
         self.end_headers()
 
     def do_GET(self):
@@ -104,6 +106,54 @@ def expect_missing_popup(host: subprocess.Popen, request_id: str) -> None:
     assert reply["type"] == "error", reply
     assert reply["request_id"] == request_id, reply
     assert reply["error"] == "cannot locate a compatible cdm-gui", reply
+
+
+def check_browser_filenames(host, socket_path, root, base_url):
+    for name in ["file-name.png", "file-name(1).png"]:
+        (root / name).write_bytes(b"existing file")
+
+    cases = [
+        (82, "browser-suggestion.png", "file-name(2).png"),
+        (82, "file-name.png", "file-name(3).png"),
+        (43, "my-filename.png", "my-filename.png"),
+    ]
+    for index, (message, requested, saved) in enumerate(cases):
+        request_id = f"filename-{index}"
+        offer = json.dumps({
+            "type": "download_offer", "request_id": request_id,
+            "url": f"{base_url}/file-name.png?id={index}", "filename": "browser-suggestion.png",
+        }).encode()
+        host.stdin.write(struct.pack("=I", len(offer)) + offer)
+        host.stdin.flush()
+        registered = native_reply(host, time.monotonic() + 5)
+        assert registered["type"] == "offer_registered", registered
+        expect_missing_popup(host, request_id)
+        offer_id = registered["offer_id"]
+
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(socket_path))
+            client.sendall(struct.pack("=III", 4, 79, offer_id))
+            deadline = time.monotonic() + 5
+            length = struct.unpack("=I", read_exact(client.fileno(), 4, deadline))[0]
+            metadata = json.loads(read_exact(client.fileno(), length, deadline))
+            assert metadata["filename"] == "file-name.png", metadata
+            destination = str(root / requested).encode()
+            payload = struct.pack("=II", offer_id, len(destination)) + destination
+            client.sendall(struct.pack("=II", len(payload), message) + payload)
+            result, download_id = struct.unpack("=II", read_exact(client.fileno(), 8, deadline))
+            assert result == 0 and download_id > 0, (result, download_id)
+
+        deadline = time.monotonic() + 10
+        while True:
+            event = native_reply(host, deadline)
+            if event.get("request_id") == request_id and event.get("state") in ("complete", "error"):
+                assert event["state"] == "complete", event
+                break
+        assert (root / saved).read_bytes() == CONTENT, saved
+
+    assert (root / "file-name.png").read_bytes() == b"existing file"
+    assert (root / "file-name(1).png").read_bytes() == b"existing file"
+    assert not (root / "browser-suggestion.png").exists()
 
 
 def main(cdm: str, native_host: str) -> None:
@@ -254,6 +304,8 @@ def main(cdm: str, native_host: str) -> None:
                 if artifact.is_file():
                     data = artifact.read_bytes()
                     assert all(value.encode() not in data for value in CONTEXT.values()), artifact
+            check_browser_filenames(host, socket_path, root_path,
+                                    f"http://127.0.0.1:{server.server_port}")
         finally:
             if host:
                 host.stdin.close()
