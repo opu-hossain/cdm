@@ -13,6 +13,16 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+mod storage;
+#[cfg(target_os = "linux")]
+pub(crate) use storage::read_storage;
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_storage() -> Vec<crate::model::StorageVolume> {
+    Vec::new()
+}
+
 /// Compositor protocol backing the current window, for startup diagnostics.
 ///
 /// GPUI already resolves the backend; this only names it so a blurry-text

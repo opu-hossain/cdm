@@ -25,6 +25,7 @@ use super::{actions, dialogs, sidebar, statusbar, table, theme_bridge, toolbar};
 
 /// Fast poll cadence for listener events; snapshots refresh less often.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const STORAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 struct PendingControl {
     control: TransferControl,
@@ -36,6 +37,7 @@ pub struct RootView {
     pub(crate) model: AppModel,
     pub(crate) daemon: Option<DaemonClient>,
     pending_controls: HashMap<u32, PendingControl>,
+    storage_refreshing: bool,
     /// Search field state. The component owns editing, IME, selection, and the
     /// clear button; changes are mirrored into the model filter.
     search_input: Entity<InputState>,
@@ -122,6 +124,7 @@ impl RootView {
             model,
             daemon,
             pending_controls: HashMap::new(),
+            storage_refreshing: false,
             search_input,
             _search_subscription: search_subscription,
             dialog_error: None,
@@ -154,6 +157,7 @@ impl RootView {
         .detach();
         if view.live {
             view.refresh_update_status();
+            view.refresh_storage(cx);
             view.start_sync(cx);
         }
         view
@@ -567,6 +571,7 @@ impl RootView {
     fn start_sync(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut last_refresh = Instant::now();
+            let mut last_storage_refresh = Instant::now();
             loop {
                 cx.background_executor().timer(EVENT_POLL_INTERVAL).await;
                 let scheduled = last_refresh.elapsed() >= REFRESH_INTERVAL;
@@ -574,6 +579,10 @@ impl RootView {
                     last_refresh = Instant::now();
                 }
                 let result = this.update(cx, |this, cx| {
+                    if last_storage_refresh.elapsed() >= STORAGE_REFRESH_INTERVAL {
+                        last_storage_refresh = Instant::now();
+                        this.refresh_storage(cx);
+                    }
                     if scheduled && this.daemon.is_none() {
                         this.try_connect(cx);
                     }
@@ -590,6 +599,25 @@ impl RootView {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_storage(&mut self, cx: &mut Context<Self>) {
+        if !self.live || self.storage_refreshing {
+            return;
+        }
+        self.storage_refreshing = true;
+        let request = cx.background_spawn(async { crate::platform::read_storage() });
+        cx.spawn(async move |view, cx| {
+            let volumes = request.await;
+            let _ = view.update(cx, |this, cx| {
+                this.storage_refreshing = false;
+                if this.model.storage.as_ref() != Some(&volumes) {
+                    this.model.storage = Some(volumes);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
