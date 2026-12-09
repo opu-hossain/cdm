@@ -64,7 +64,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git fetch origin main --tags
+          # actions/checkout rewrites the pushed tag to a lightweight ref.
+          # Force-fetch so the annotated (and, for stable, signed) tag object
+          # is restored for verify-release-tag.py; the check itself only needs
+          # origin/main.
+          git fetch --force origin main --tags
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::Commit $GITHUB_SHA (ref $GITHUB_REF) is not on main. Refusing to publish a release from a non-main branch/commit."
             exit 1
@@ -359,7 +363,7 @@ jobs:
             exit 1
           fi
           for suffix in .deb .rpm .pkg.tar.zst .tar.gz .AppImage; do
-            if ! find . -maxdepth 1 -name "cdm-*${suffix}" -print -quit | grep -q .; then
+            if [[ -z "$(find . -maxdepth 1 -name "cdm-*${suffix}" -print -quit)" ]]; then
               echo "::error::missing release asset with suffix ${suffix}"
               exit 1
             fi
@@ -619,12 +623,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
-      - name: Pin reproducible build timestamp
-        shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Submit build
         if: env.COPR_API_TOKEN != '' && env.COPR_LOGIN != ''

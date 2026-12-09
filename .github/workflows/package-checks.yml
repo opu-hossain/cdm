@@ -45,7 +45,9 @@ jobs:
 
       - name: Pin reproducible build timestamp
         shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: |
+          commit_timestamp="$(git log -1 --format=%ct)"
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$commit_timestamp" >> "$GITHUB_ENV"
 
       - name: Install build dependencies
         run: bash ./packaging/deps/rpm.sh
@@ -92,9 +94,10 @@ jobs:
           set -euo pipefail
           package_path="$PACKAGE_PATH"
           rpm -qpi "$package_path" >/dev/null
-          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm'
-          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm-gui'
-          rpm -qpl "$package_path" | grep -qx '/usr/bin/cdm_native_host'
+          contents="$(rpm -qpl "$package_path")"
+          grep -Fxq '/usr/bin/cdm' <<< "$contents"
+          grep -Fxq '/usr/bin/cdm-gui' <<< "$contents"
+          grep -Fxq '/usr/bin/cdm_native_host' <<< "$contents"
           rpm -qpR "$package_path" >/dev/null
 
       - name: Upload RPM artifact
@@ -122,9 +125,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Pin reproducible build timestamp
         shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: |
+          commit_timestamp="$(git log -1 --format=%ct)"
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$commit_timestamp" >> "$GITHUB_ENV"
 
       - name: Create non-root builder
         shell: bash
@@ -158,8 +166,9 @@ jobs:
           new_path="cdm-${version}-linux-${arch}.pkg.tar.zst"
           mv "$package_path" "$new_path"
           pacman -Qpi "$new_path" >/dev/null
-          pacman -Qpl "$new_path" | grep -qx '/usr/bin/cdm'
-          pacman -Qpl "$new_path" | grep -qx '/usr/bin/cdm-gui'
+          contents="$(pacman -Qplq "$new_path")"
+          grep -Fxq '/usr/bin/cdm' <<< "$contents"
+          grep -Fxq '/usr/bin/cdm-gui' <<< "$contents"
 
       - name: Upload Arch artifact
         if: inputs.upload
