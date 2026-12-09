@@ -1,0 +1,180 @@
+name: Distribution packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Distribution to build
+        type: choice
+        default: both
+        options:
+          - both
+          - fedora
+          - arch
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        default: both
+      upload:
+        type: boolean
+        default: false
+      update-public-key:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-rpm:
+    name: Build RPM
+    if: inputs.target == 'both' || inputs.target == 'fedora'
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 60
+    steps:
+      - name: Bootstrap container tools
+        run: dnf install -y git tar curl which findutils
+
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: |
+          commit_timestamp="$(git log -1 --format=%ct)"
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$commit_timestamp" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        run: bash ./packaging/deps/rpm.sh
+
+      - name: Configure build
+        env:
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ inputs.update-public-key }}
+        run: >
+          cmake -S . -B build-rpm
+          -DBUILD_TESTING=OFF
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_INSTALL_PREFIX=/usr
+          -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON
+          -DDOWNLOADMGR_BUILD_RUST_GUI=ON
+          -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX="$CDM_UPDATE_PUBLIC_KEY_HEX"
+
+      - name: Build
+        run: cmake --build build-rpm --parallel "$(nproc)"
+
+      - name: Build RPM package
+        run: cpack --config build-rpm/CPackConfig.cmake -G RPM
+
+      - name: Rename package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 scripts/version.py get product)"
+          arch="$(rpm --eval '%{_arch}')"
+          package_path="$(find . -maxdepth 1 -name '*.rpm' -print -quit)"
+          if [[ -z "$package_path" ]]; then
+            echo "::error::CPack did not produce an RPM."
+            exit 1
+          fi
+          new_path="cdm-${version}-linux-${arch}.rpm"
+          mv "$package_path" "$new_path"
+          echo "path=$new_path" >> "$GITHUB_OUTPUT"
+
+      - name: Verify RPM package
+        shell: bash
+        env:
+          PACKAGE_PATH: ${{ steps.package.outputs.path }}
+        run: |
+          set -euo pipefail
+          package_path="$PACKAGE_PATH"
+          rpm -qpi "$package_path" >/dev/null
+          contents="$(rpm -qpl "$package_path")"
+          grep -Fxq '/usr/bin/cdm' <<< "$contents"
+          grep -Fxq '/usr/bin/cdm-gui' <<< "$contents"
+          grep -Fxq '/usr/bin/cdm_native_host' <<< "$contents"
+          rpm -qpR "$package_path" >/dev/null
+
+      - name: Upload RPM artifact
+        if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: rpm-package
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+
+  build-arch:
+    name: Build Arch package
+    if: inputs.target == 'both' || inputs.target == 'arch'
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 120
+    steps:
+      - name: Bootstrap container tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git tar gzip ca-certificates \
+            which findutils sudo shadow python
+
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Pin reproducible build timestamp
+        shell: bash
+        run: |
+          commit_timestamp="$(git log -1 --format=%ct)"
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$commit_timestamp" >> "$GITHUB_ENV"
+
+      - name: Create non-root builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd -m -G wheel -s /bin/bash builder
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+          visudo -cf /etc/sudoers.d/builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Install build dependencies
+        run: sudo -u builder -H env PACMAN_NOCONFIRM=1 bash ./packaging/deps/arch.sh
+
+      - name: Build Arch package
+        shell: bash
+        env:
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ inputs.update-public-key }}
+        run: |
+          set -euo pipefail
+          sudo -u builder -H env CDM_UPDATE_PUBLIC_KEY_HEX="$CDM_UPDATE_PUBLIC_KEY_HEX" \
+            ./scripts/cdm-release arch
+          version="$(python3 scripts/version.py get product)"
+          arch="$(uname -m)"
+          package_path="$(find packaging/arch -maxdepth 1 -name '*.pkg.tar.zst' \
+            ! -name '*-debug-*' -print -quit)"
+          if [[ -z "$package_path" ]]; then
+            echo "::error::makepkg did not produce an Arch package."
+            exit 1
+          fi
+          new_path="cdm-${version}-linux-${arch}.pkg.tar.zst"
+          mv "$package_path" "$new_path"
+          pacman -Qpi "$new_path" >/dev/null
+          contents="$(pacman -Qplq "$new_path")"
+          grep -Fxq '/usr/bin/cdm' <<< "$contents"
+          grep -Fxq '/usr/bin/cdm-gui' <<< "$contents"
+
+      - name: Upload Arch artifact
+        if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: arch-package
+          path: cdm-*-linux-*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
