@@ -3,6 +3,14 @@
 This checklist is for the current Linux release candidate. A checked item must reflect a completed verification run; package configuration alone is not release validation.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
 
+## GitHub Actions
+
+Pull requests to `main` and `dev` run the single `Verify` check. Run **Distribution packages** manually to build Fedora, Arch, or both before merging packaging changes. Tagged releases use the same distro build jobs and run the optimized C and browser tests before producing the Ubuntu packages.
+
+When rolling out this workflow, let `Verify` pass on the migration PR. In the `main` ruleset, replace the five legacy required status checks with `Verify` from GitHub Actions before merging that PR.
+
+To publish, push the matching annotated tag or dispatch **Release** from that tag or its exact commit on `main`. Stable tags require a verified signature. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel.
+
 ## Scope
 
 - [ ] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees.
@@ -41,6 +49,7 @@ After `scripts/cdm-release bump` changes the version, all checkboxes reset. Date
 - [ ] Build the Flatpak from `packaging/flatpak/` and run it; for Flathub, replace the network build with vendored cargo sources first.
 - [ ] Confirm `update-<channel>.json` lists every published asset (DEB, RPM, Arch, AppImage, tarball) with matching SHA-256 values.
 - [ ] Confirm `SHA256SUMS.txt`, `install.sh`, and the update manifests are attached to the matching release.
+- [ ] Check `releases/latest/download/update-stable.json` and `update-rc.json` for each channel already published. Check that their asset URLs point to the matching version tags. On an existing RC install, select the RC channel before checking for its update notification.
 - [ ] On a native Windows runner, build the MSI with `packaging/windows/build-msi.ps1`, sign it with Authenticode, validate the winget manifests with `winget validate`, and verify install/upgrade/uninstall plus the `msi`/`winget` install-source marker.
 - [ ] On a native macOS runner, build the app bundle and pkg with `packaging/macos/`, sign and notarize both, verify the `app-bundle`/`pkg` markers and bundle rollback, and generate `appcast.xml` with `scripts/gen-appcast.py`.
 

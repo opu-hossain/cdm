@@ -5,10 +5,7 @@ on:
     branches:
       - main
       - dev
-  push:
-    branches:
-      - main
-      - dev
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,83 +14,132 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
-  linux:
-    name: Debian / Ubuntu (${{ matrix.build_type }})
+  verify:
+    name: Verify
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        build_type:
-          - Debug
-          - Release
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Check for build inputs
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Run all builds for manual checks and when a base is unavailable.
+          build=true
+          if [[ -n "$BASE_SHA" ]] &&
+             git fetch --no-tags --depth=1 origin "$BASE_SHA" &&
+             git diff --no-renames --quiet "$BASE_SHA" HEAD -- . \
+               ':(top,glob,exclude)*.md' ':(top,glob,exclude)docs/**/*.md' &&
+             git diff --no-renames --quiet "$BASE_SHA" HEAD -- \
+               docs/browser-integration.md docs/daemon-autostart.md; then
+            build=false
+            echo "The metadata and documentation checks cover this change."
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Verify version references
+        run: python3 -B scripts/version.py check
+
+      - name: Verify release metadata consistency
+        run: python3 -B tests/test_release_bump.py
+
+      - name: Verify configuration and hardening documentation
+        run: |
+          python3 -B tests/test_config_schema.py .
+          python3 -B tests/test_hardening.py
+
+      - name: Ensure no stray temporary files
+        shell: bash
+        run: |
+          set -euo pipefail
+          status="$(git status --porcelain)"
+          if [[ -n "$status" ]]; then
+            echo "::error::Working tree changed during release metadata checks:"
+            printf '%s\n' "$status"
+            exit 1
+          fi
+          stray="$(find . -path ./.git -prune -o -type f \
+            \( -name '*.orig' -o -name '*.rej' -o -name '*~' -o -name '*.tmp' \
+               -o -name '*.swp' -o -name 'cosign.key' -o -name '*.deb' -o -name '*.rpm' \
+               -o -name 'SHA256SUMS*' \) -print)"
+          if [[ -n "$stray" ]]; then
+            echo "::error::Stray temporary or packaging files found:"
+            printf '%s\n' "$stray"
+            exit 1
+          fi
+          echo "No stray temporary files found."
 
       - name: Disable broken Microsoft APT repository
+        if: steps.changes.outputs.build == 'true'
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
 
       - name: Install build dependencies
+        if: steps.changes.outputs.build == 'true'
         run: |
           ./packaging/deps/deb.sh
-          sudo apt-get install -y --no-install-recommends ccache
-
-      - name: Prepare ccache directory
-        run: mkdir -p "$CCACHE_DIR"
+          sudo apt-get install -y --no-install-recommends \
+            ccache weston xvfb libxkbcommon-x11-0 libegl1 libgl1-mesa-dri
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        if: steps.changes.outputs.build == 'true'
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.os }}-ccache-${{ matrix.build_type }}-${{ hashFiles('CMakeLists.txt', 'src/**') }}
-          restore-keys: |
-            ${{ runner.os }}-ccache-${{ matrix.build_type }}-
-            ${{ runner.os }}-ccache-
+          key: ubuntu-24.04-${{ runner.arch }}-ccache-Debug-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**') }}
+          restore-keys: ubuntu-24.04-${{ runner.arch }}-ccache-Debug-
+
+      - name: Set up Node.js for browser tests
+        if: steps.changes.outputs.build == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
 
       - name: Configure
+        if: steps.changes.outputs.build == 'true'
         run: >
           cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_BUILD_TYPE=Debug
           -DBUILD_TESTING=ON
+          -DDOWNLOADMGR_BUILD_RUST_GUI=OFF
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
 
       - name: Build
+        if: steps.changes.outputs.build == 'true'
         run: cmake --build build --parallel "$(nproc)"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
-
-  rust-gui:
-    name: Rust GUI (fmt, clippy, test)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Disable broken Microsoft APT repository
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
-
-      - name: Install build dependencies
-        run: ./packaging/deps/deb.sh
+        if: steps.changes.outputs.build == 'true'
+        run: >-
+          ctest --test-dir build --output-on-failure --parallel "$(nproc)"
+          --exclude-regex '^(test_release_bump|test_config_schema|test_hardening)$'
 
       - name: Install Rust toolchain
+        if: steps.changes.outputs.build == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Restore Rust dependency build cache
+        if: steps.changes.outputs.build == 'true'
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: cdm-gui
+          cache-bin: false
+
       - name: Check formatting
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo fmt --check
 
       - name: Check UI platform isolation
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: |
           if grep -RInE 'cfg\((target_os|unix|windows)' src/ui src/model.rs; then
@@ -102,26 +148,28 @@ jobs:
           fi
 
       - name: Lint
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo clippy --all-targets --locked
 
-      - name: Test
+      - name: Test Rust GUI
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo test --locked
 
       - name: Build GUI binary
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo build --locked
 
       - name: GUI smoke (X11)
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: |
           # GPUI renders through wgpu. There is no GPU under Xvfb and the
           # runner image does not guarantee a Mesa software adapter, so install
           # llvmpipe explicitly and force software GL. Otherwise Vulkan finds
           # no drivers and surface creation fails for every backend.
-          sudo apt-get install -y --no-install-recommends \
-            xvfb libegl1 libgl1-mesa-dri
           export LIBGL_ALWAYS_SOFTWARE=1
           set +e
           xvfb-run -a timeout 10s ./target/debug/cdm-gui
@@ -131,14 +179,13 @@ jobs:
           test "$status" -eq 124
 
       - name: GUI smoke (Wayland)
+        if: steps.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: |
           # GPUI requires a wl_seat. Weston's headless backend has no input
           # devices, so its compositor exposes no seat and the client panics.
           # Run Weston's X11 backend under Xvfb instead: the client still
           # connects through Wayland, but the compositor provides a seat.
-          sudo apt-get install -y --no-install-recommends \
-            weston xvfb libxkbcommon-x11-0 libegl1 libgl1-mesa-dri
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           chmod 700 "$XDG_RUNTIME_DIR"
 
@@ -183,172 +230,3 @@ jobs:
             tail -50 /tmp/weston.log
             exit 1
           fi
-
-  fedora-rpm:
-    name: Fedora 44 (RPM dry run)
-    runs-on: ubuntu-24.04
-    container: fedora:44
-    timeout-minutes: 60
-    env:
-      CCACHE_DIR: /github/home/.ccache
-    steps:
-      - name: Bootstrap container tools
-        run: dnf install -y git tar gzip zstd which findutils ccache
-
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Install build dependencies
-        run: bash ./packaging/deps/rpm.sh
-
-      - name: Prepare ccache directory
-        run: mkdir -p "$CCACHE_DIR"
-
-      - name: Restore ccache
-        uses: actions/cache@v4
-        with:
-          path: /github/home/.ccache
-          key: fedora-44-ccache-${{ hashFiles('CMakeLists.txt', 'src/**') }}
-          restore-keys: |
-            fedora-44-ccache-
-
-      - name: Configure
-        run: >
-          cmake -S . -B build-rpm
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTING=OFF
-          -DCMAKE_INSTALL_PREFIX=/usr
-          -DDOWNLOADMGR_BUILD_RUST_GUI=ON
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache
-
-      - name: Build
-        run: cmake --build build-rpm --parallel "$(nproc)"
-
-      - name: Build RPM (dry run)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cpack --config build-rpm/CPackConfig.cmake -G RPM
-          rpm_path="$(find . -maxdepth 1 -name '*.rpm' -print -quit)"
-          if [[ -z "$rpm_path" ]]; then
-            echo "::error::CPack did not produce an RPM."
-            exit 1
-          fi
-          rpm -qpi "$rpm_path" >/dev/null
-          rpm -qpl "$rpm_path" | grep -qx '/usr/bin/cdm-gui'
-          echo "RPM dry run succeeded: $rpm_path"
-
-  arch-pkgbuild:
-    name: Arch Linux (PKGBUILD)
-    runs-on: ubuntu-24.04
-    container: archlinux:base-devel
-    timeout-minutes: 120
-    steps:
-      - name: Bootstrap container tools
-        run: |
-          pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm git tar gzip ca-certificates \
-            which findutils sudo shadow
-
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Create non-root builder
-        shell: bash
-        run: |
-          set -euo pipefail
-          useradd -m -G wheel -s /bin/bash builder
-          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
-          chmod 0440 /etc/sudoers.d/builder
-          visudo -cf /etc/sudoers.d/builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-
-      - name: Install build dependencies
-        run: sudo -u builder -H env PACMAN_NOCONFIRM=1 bash ./packaging/deps/arch.sh
-
-      - name: Build Arch package
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > /tmp/build-arch.sh <<'SCRIPT'
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-
-          tarball="$(./scripts/cdm-release tarball)"
-          version="$(python3 scripts/version.py get product)"
-          arch_version="$(python3 scripts/version.py get arch)"
-          if [[ -z "$version" || -z "$arch_version" ]]; then
-            echo "::error::could not resolve release version"
-            exit 1
-          fi
-
-          pkgdir="packaging/arch"
-          tarball_name="cdm-${version}.tar.gz"
-          cp "$tarball" "$pkgdir/$tarball_name"
-
-          cp "$pkgdir/PKGBUILD" "$pkgdir/PKGBUILD.bak"
-          restore_pkgbuild() {
-            mv -f "$pkgdir/PKGBUILD.bak" "$pkgdir/PKGBUILD"
-          }
-          trap restore_pkgbuild EXIT
-
-          sed -i "s|^source=.*|source=(\"${tarball_name}::file://${PWD}/${pkgdir}/${tarball_name}\")|" "$pkgdir/PKGBUILD"
-          sed -i "s|^pkgver=.*|pkgver=${arch_version}|" "$pkgdir/PKGBUILD"
-          sed -i "s|^pkgrel=.*|pkgrel=1|" "$pkgdir/PKGBUILD"
-
-          (
-            cd "$pkgdir"
-            rm -rf src pkg
-            rm -f ./*.pkg.tar.zst
-            updpkgsums
-            makepkg -f --noconfirm
-          )
-
-          package="$(find "$pkgdir" -maxdepth 1 -name '*.pkg.tar.zst' ! -name '*-debug-*' -print -quit)"
-          if [[ -z "$package" ]]; then
-            echo "::error::makepkg did not produce an Arch package"
-            exit 1
-          fi
-          pacman -Qpi "$package" >/dev/null
-          echo "Arch package built: $package"
-          SCRIPT
-          chmod +x /tmp/build-arch.sh
-          sudo -u builder -H env GITHUB_WORKSPACE="$GITHUB_WORKSPACE" bash /tmp/build-arch.sh
-
-  metadata:
-    name: Release metadata
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Verify version references
-        run: python3 -B scripts/version.py check
-
-      - name: Verify release metadata consistency
-        run: python3 -B tests/test_release_bump.py
-
-      - name: Ensure no stray temporary files
-        shell: bash
-        run: |
-          set -euo pipefail
-          status="$(git status --porcelain)"
-          if [[ -n "$status" ]]; then
-            echo "::error::Working tree changed during release metadata checks:"
-            printf '%s\n' "$status"
-            exit 1
-          fi
-          stray="$(find . -path ./.git -prune -o -type f \
-            \( -name '*.orig' -o -name '*.rej' -o -name '*~' -o -name '*.tmp' \
-               -o -name '*.swp' -o -name 'cosign.key' -o -name '*.deb' -o -name '*.rpm' \
-               -o -name 'SHA256SUMS.txt*' \) -print)"
-          if [[ -n "$stray" ]]; then
-            echo "::error::Stray temporary or packaging files found:"
-            printf '%s\n' "$stray"
-            exit 1
-          fi
-          echo "No stray temporary files found."

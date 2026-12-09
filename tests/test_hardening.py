@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -65,7 +66,7 @@ def check_release_workflow() -> None:
     for needle in (
         "scripts/verify-release-tag.py",
         "gen-sbom.py",
-        "actions/attest-build-provenance@v2",
+        "uses: actions/attest@",
         "SOURCE_DATE_EPOCH",
         "DOWNLOADMGR_REPRODUCIBLE_BUILD",
         "--kill-switch",
@@ -137,6 +138,74 @@ def check_manifest_controls() -> None:
             capture_output=True,
             check=False,
         ).returncode == 0
+        check_release_feeds(directory, out)
+
+
+def check_release_feeds(directory: pathlib.Path, published: pathlib.Path) -> None:
+    mock_gh = directory / "gh"
+    mock_gh.write_text("""#!/usr/bin/env python3
+import os
+import shutil
+import sys
+from pathlib import Path
+
+assets = Path(os.environ["PUBLISHED_ASSETS"])
+assert sys.argv[1] == "release"
+command = sys.argv[2]
+if command == "list":
+    if list(assets.iterdir()):
+        print("v0.4.1")
+elif command == "view":
+    print(*(path.name for path in assets.iterdir()), sep="\\n")
+elif command == "download":
+    pattern = sys.argv[sys.argv.index("--pattern") + 1]
+    destination = Path(sys.argv[sys.argv.index("--dir") + 1])
+    matches = list(assets.glob(pattern))
+    assert matches, pattern
+    for path in matches:
+        shutil.copyfile(path, destination / path.name)
+else:
+    sys.exit(f"Unexpected command: {sys.argv}")
+""", encoding="utf-8")
+    mock_gh.chmod(0o700)
+    destination = directory / "next-release"
+    destination.mkdir()
+    env = dict(os.environ, PATH=f"{directory}{os.pathsep}{os.environ['PATH']}",
+               PUBLISHED_ASSETS=str(published), RELEASE_ROLLOUT="100",
+               RELEASE_KILL_SWITCH="false")
+
+    def preserve(channel, version, **controls):
+        return subprocess.run(
+            ["bash", str(ROOT / "scripts/preserve-update-feeds.sh"),
+             channel, version, str(destination)],
+            env=dict(env, **controls), capture_output=True, text=True,
+        )
+
+    rc = preserve("rc", "0.4.2-rc1")
+    assert rc.returncode == 0 and rc.stdout.strip() == "true", rc
+    for source in published.glob("update-stable*.json"):
+        assert (destination / source.name).read_bytes() == source.read_bytes()
+
+    backfill = preserve("stable", "0.4.0")
+    assert backfill.returncode == 0 and backfill.stdout.strip() == "false", backfill
+    withdrawn = preserve("stable", "0.4.0", RELEASE_KILL_SWITCH="true")
+    assert withdrawn.returncode != 0 and "active release" in withdrawn.stderr
+    active = preserve("stable", "0.4.1", RELEASE_KILL_SWITCH="true")
+    assert active.returncode == 0 and active.stdout.strip() == "true", active
+
+    rc_manifest = published / "update-rc.json"
+    manifest = json.loads((published / "update-stable.json").read_bytes())
+    manifest.update(channel="rc", version="0.4.2-rc1", tag="v0.4.2-rc1")
+    rc_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    stable = preserve("stable", "0.4.2")
+    assert stable.returncode == 0 and stable.stdout.strip() == "true", stable
+    assert (destination / rc_manifest.name).read_bytes() == rc_manifest.read_bytes()
+
+    stable_manifest = published / "update-stable.json"
+    manifest = json.loads(stable_manifest.read_bytes())
+    del manifest["assets"]
+    stable_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    assert preserve("rc", "0.4.2-rc1").returncode != 0
 
 
 def check_sbom() -> None:

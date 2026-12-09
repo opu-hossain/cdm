@@ -83,9 +83,13 @@ openssl pkey -in update-signing-key.pem -pubout -outform DER \
 ```
 
 Store the PEM in the `UPDATE_SIGNING_KEY` secret and, if encrypted, its
-passphrase in `UPDATE_SIGNING_KEY_PASSPHRASE`. Pass the hex public key to release
-builds. The release workflow signs every `update-*.json` and fails validation
-before publishing when a signature is malformed or the schema is wrong.
+passphrase in `UPDATE_SIGNING_KEY_PASSPHRASE`. The release workflow derives the
+public key from that PEM and embeds it in its binaries. It signs the manifests
+for the new release. Any manifest carried forward from the other channel keeps
+its existing signature and versioned asset URLs.
+
+Clients shipped before the verification key was embedded need a manual upgrade
+to accept the first signed update.
 
 ### Rotating the manifest key
 
