@@ -958,9 +958,8 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
   return result;
 }
 
-/* VOD transfer implementation. Each outer job owns one file and invokes the
- * existing byte worker pool with a single whole-file slot. The orchestrator
- * alone reads/writes resume JSON after joining the bounded job batch. */
+/* VOD transfer implementation. Each segment job owns one file and invokes
+ * the existing byte worker pool with a single whole-file slot. */
 #include "../core/queue_manager.h"
 #include "../persistence/db.h"
 #include "../platform/bandwidth.h"
@@ -998,7 +997,32 @@ typedef struct {
   char sha256[65], key_sha256[65], etag[256], modified[128];
 } HlsSaved;
 typedef struct {
+  uint64_t prior_bytes;
+  long double total_duration;
+  long double sampled_duration;
+  long double sampled_bytes;
+  long double map_bytes;
+} HlsEstimate;
+
+typedef struct {
   Download *download;
+  const HlsPlaylist *playlist;
+  const RequestContext *context;
+  const DownloadManagerConfig *config;
+  const char *directory, *state_path, *fingerprint;
+  HlsSaved *saved;
+  HlsEstimate *estimate;
+  size_t count, parallel;
+  uint64_t worker_speed_limit;
+
+  dm_mutex_t mutex;
+  size_t next, pending, active, borrowed;
+  bool failed;
+} HlsSegmentQueue;
+
+typedef struct {
+  Download *download;
+  HlsSegmentQueue *queue;
   const char *url;
   const HlsKey *key;
   const RequestContext *context;
@@ -1006,7 +1030,10 @@ typedef struct {
   char path[HLS_PATH_MAX];
   HlsSaved saved;
   uint64_t speed_limit;
-  bool success;
+  HlsEstimate *estimate;
+  double duration;
+  uint64_t observed_bytes;
+  bool try_ranges;
 } HlsJob;
 
 static bool stopped(const Download *d) {
@@ -1287,8 +1314,102 @@ static bool retry_delay(HlsJob *job, uint64_t attempt) {
   return !stopped(job->download);
 }
 
-static int segment_job_impl(void *arg) {
-  HlsJob *job = arg;
+// Publish length probes and completed segments while other transfers run.
+static void observe_segment_size(HlsJob *job, uint64_t size) {
+  HlsEstimate *estimate = job->estimate;
+  if (!estimate || !size || size == job->observed_bytes)
+    return;
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  long double change = (long double)size - job->observed_bytes;
+  if (job->duration > 0) {
+    if (!job->observed_bytes)
+      estimate->sampled_duration += job->duration;
+    estimate->sampled_bytes += change;
+  } else {
+    estimate->map_bytes += change;
+  }
+  job->observed_bytes = size;
+  if (estimate->sampled_duration > 0) {
+    long double total = estimate->prior_bytes + estimate->map_bytes +
+        estimate->sampled_bytes * estimate->total_duration /
+            estimate->sampled_duration;
+    job->download->estimated_total_size =
+        total >= (long double)UINT64_MAX ? UINT64_MAX : (uint64_t)total;
+  }
+  dm_mutex_unlock(mutex);
+}
+
+static int borrow_range_slots(HlsJob *job, const FileInfo *info) {
+  // Keep at least 1 MiB per range and require a strong, single ETag.
+  uint64_t size_slots = info->total_size / (1024 * 1024);
+  size_t etag_length = strlen(info->etag);
+  if (!job->try_ranges || !info->supports_ranges || size_slots < 2 ||
+      etag_length < 2 || info->etag[0] != '"' ||
+      strchr(info->etag + 1, '"') != info->etag + etag_length - 1)
+    return 0;
+
+  HlsSegmentQueue *queue = job->queue;
+  dm_mutex_lock(&queue->mutex);
+  int slots = 0;
+  if (!queue->failed && queue->next == queue->count && !stopped(job->download)) {
+    size_t available = queue->parallel - queue->active - queue->borrowed + 1;
+    if (available > size_slots)
+      available = (size_t)size_slots;
+    slots = choose_worker_count(info->total_size, (int)available);
+    if (slots > 1)
+      queue->borrowed += (size_t)slots - 1;
+  }
+  dm_mutex_unlock(&queue->mutex);
+  return slots;
+}
+
+static bool transfer_segment(HlsJob *job, const FileInfo *info,
+                             const RequestContext *transfer,
+                             _Atomic uint64_t *progress) {
+  Range ranges[MAX_WORKERS];
+  _Atomic uint64_t *slots[MAX_WORKERS];
+  int count = borrow_range_slots(job, info);
+  if (count > 1) {
+    segmenter_plan(info->total_size, count, ranges);
+    for (int i = 0; i < count; i++)
+      slots[i] = progress;
+    RequestContext ranged = *transfer;
+    ranged.if_range = info->etag;
+    ranged.required_range_total = info->total_size;
+    WorkerPoolResult result = worker_pool_run(
+        job->url, ranges, count, job->path, &job->download->bytes_downloaded,
+        &job->download->cancel_requested, &job->download->pause_requested, slots,
+        job->speed_limit * (uint64_t)count, &ranged, NULL, job->download->id);
+
+    dm_mutex_lock(&job->queue->mutex);
+    job->queue->borrowed -= (size_t)count - 1;
+    dm_mutex_unlock(&job->queue->mutex);
+    if (result.all_succeeded)
+      return atomic_load(progress) == info->total_size;
+
+    job->try_ranges = false;
+    uint64_t received = atomic_exchange(progress, 0);
+    atomic_fetch_sub(&job->download->bytes_downloaded, received);
+    if (stopped(job->download))
+      return false;
+    int fd = create_file(job->path);
+    if (fd < 0)
+      return false;
+    close(fd);
+  }
+
+  ranges[0] = (Range){.whole_file = true, .unknown_size = true};
+  slots[0] = progress;
+  WorkerPoolResult result = worker_pool_run(
+      job->url, ranges, 1, job->path, &job->download->bytes_downloaded,
+      &job->download->cancel_requested, &job->download->pause_requested, slots,
+      job->speed_limit, transfer, NULL, job->download->id);
+  return result.all_succeeded &&
+         (!info->total_size || atomic_load(progress) == info->total_size);
+}
+
+static int download_segment(HlsJob *job) {
   HlsSaved old = job->saved;
   job->saved.valid = false;
   if (!context_allows(job->download, job->context, job->url) ||
@@ -1310,7 +1431,12 @@ static int segment_job_impl(void *arg) {
           body.size == 16 && digest_bytes(key, sizeof(key), key_digest);
     }
     FileInfo info = {0};
-    ready = ready && curl_client_head(job->url, job->context, &info) == 0;
+    ready = ready && curl_client_head_interruptible(
+                         job->url, job->context, &info,
+                         &job->download->cancel_requested,
+                         &job->download->pause_requested) == 0;
+    if (ready)
+      observe_segment_size(job, info.total_size);
     const char *validator = info.etag[0] && strncmp(info.etag, "W/", 2) != 0
                                 ? info.etag
                                 : info.last_modified;
@@ -1324,20 +1450,18 @@ static int segment_job_impl(void *arg) {
         strcmp(old.key_sha256, key_digest) == 0 &&
         digest_file(job->path, hash, &size) && strcmp(hash, old.sha256) == 0) {
       job->saved = old;
-      job->success = true;
+      observe_segment_size(job, size);
       atomic_fetch_add(&job->download->bytes_downloaded, size);
       OPENSSL_cleanse(key, sizeof(key));
       return 0;
     }
     _Atomic uint64_t progress = 0;
-    _Atomic uint64_t *slots[] = {&progress};
     int fd = ready ? create_file(job->path) : -1;
     if (fd >= 0)
       close(fd);
     else
       ready = false;
     if (ready) {
-      Range range = {.whole_file = true, .unknown_size = true};
       RequestContext transfer = *job->context;
       char headers[4608];
       if (*validator) {
@@ -1355,42 +1479,29 @@ static int segment_job_impl(void *arg) {
         }
         transfer.extra_headers = headers;
       }
-      WorkerPoolResult result = worker_pool_run(
-          job->url, &range, 1, job->path, &job->download->bytes_downloaded,
-          &job->download->cancel_requested, &job->download->pause_requested,
-          slots, job->speed_limit, &transfer, NULL, job->download->id);
-      ready = result.all_succeeded &&
-              (!info.total_size || atomic_load(&progress) == info.total_size);
+      ready = transfer_segment(job, &info, &transfer, &progress);
     }
     uint64_t received = atomic_load(&progress);
     if (ready && job->key->encrypted)
       ready = decrypt_file(job, key);
     OPENSSL_cleanse(key, sizeof(key));
     ready = ready && digest_file(job->path, hash, &size);
-    atomic_fetch_sub(&job->download->bytes_downloaded, received);
     if (ready) {
       strcpy(job->saved.sha256, hash);
       strcpy(job->saved.key_sha256, key_digest);
       strcpy(job->saved.etag, info.etag);
       strcpy(job->saved.modified, info.last_modified);
       job->saved.valid = true;
-      job->success = true;
-      atomic_fetch_add(&job->download->bytes_downloaded, size);
+      observe_segment_size(job, size);
+      if (size < received)
+        atomic_fetch_sub(&job->download->bytes_downloaded, received - size);
+      else if (size > received)
+        atomic_fetch_add(&job->download->bytes_downloaded, size - received);
       return 0;
     }
+    atomic_fetch_sub(&job->download->bytes_downloaded, received);
   }
   return -1;
-}
-
-static int segment_job(void *arg) {
-  HlsJob *job = arg;
-  char download_context[16];
-  snprintf(download_context, sizeof(download_context), "%u",
-           job->download->id);
-  log_context_set("download", download_context);
-  int result = segment_job_impl(arg);
-  log_context_clear();
-  return result;
 }
 
 static bool saved_string(cJSON *root, const char *name, char *out,
@@ -1454,7 +1565,7 @@ static void load_state(const char *path, const char *fingerprint,
 }
 
 static bool save_state(const char *path, const char *fingerprint,
-                       HlsSaved *saved, size_t count) {
+                       const HlsSaved *saved, size_t count) {
   cJSON *root = cJSON_CreateObject(), *items = NULL;
   bool ok = root && cJSON_AddNumberToObject(root, "version", 1) &&
             cJSON_AddStringToObject(root, "manifest", fingerprint) &&
@@ -1499,6 +1610,92 @@ static bool item_path(const char *directory, size_t index, char *out,
   return n >= 0 && (size_t)n < size;
 }
 
+static int segment_queue_worker(void *arg) {
+  HlsSegmentQueue *queue = arg;
+  char download_context[16];
+  snprintf(download_context, sizeof(download_context), "%u",
+           queue->download->id);
+  log_context_set("download", download_context);
+
+  for (;;) {
+    dm_mutex_lock(&queue->mutex);
+    if (queue->failed || queue->next == queue->count ||
+        stopped(queue->download)) {
+      dm_mutex_unlock(&queue->mutex);
+      break;
+    }
+    size_t index = queue->next++;
+    queue->active++;
+    HlsJob job = {.download = queue->download,
+                  .queue = queue,
+                  .context = queue->context,
+                  .config = *queue->config,
+                  .saved = queue->saved[index],
+                  .estimate = queue->estimate,
+                  .speed_limit = queue->worker_speed_limit,
+                  .try_ranges = true};
+    dm_mutex_unlock(&queue->mutex);
+
+    const HlsPlaylist *playlist = queue->playlist;
+    if (index < playlist->map_count) {
+      job.url = playlist->maps[index].url;
+      job.key = &playlist->maps[index].key;
+    } else {
+      const HlsSegment *segment = &playlist->segments[index - playlist->map_count];
+      job.url = segment->url;
+      job.key = &segment->key;
+      job.duration = segment->duration;
+    }
+    bool ok = item_path(queue->directory, index, job.path, sizeof(job.path)) &&
+              download_segment(&job) == 0;
+
+    dm_mutex_lock(&queue->mutex);
+    queue->active--;
+    queue->saved[index] = job.saved;
+    if (!ok)
+      queue->failed = true;
+    // Checkpoint completed segments even if an earlier segment is still running.
+    if (++queue->pending >= queue->parallel) {
+      if (save_state(queue->state_path, queue->fingerprint, queue->saved,
+                     queue->count))
+        queue->pending = 0;
+      else
+        queue->failed = true;
+    }
+    dm_mutex_unlock(&queue->mutex);
+  }
+
+  log_context_clear();
+  return 0;
+}
+
+static bool download_segments(HlsSegmentQueue *queue) {
+  if (!save_state(queue->state_path, queue->fingerprint, queue->saved,
+                  queue->count) ||
+      dm_mutex_init(&queue->mutex) != 0)
+    return false;
+
+  dm_thread_t threads[MAX_WORKERS];
+  size_t started = 0;
+  while (started < queue->parallel && started < queue->count) {
+    if (dm_thread_create(&threads[started], segment_queue_worker, queue) != 0) {
+      dm_mutex_lock(&queue->mutex);
+      queue->failed = true;
+      dm_mutex_unlock(&queue->mutex);
+      break;
+    }
+    started++;
+  }
+  for (size_t i = 0; i < started; i++)
+    dm_thread_join(&threads[i], NULL);
+  dm_mutex_destroy(&queue->mutex);
+
+  bool saved = !queue->pending ||
+               save_state(queue->state_path, queue->fingerprint, queue->saved,
+                          queue->count);
+  return saved && !queue->failed && queue->next == queue->count;
+}
+
 static bool append_file(int output, const char *path, Download *d) {
   int input = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (!safe_file(input)) {
@@ -1524,7 +1721,7 @@ static bool append_file(int output, const char *path, Download *d) {
   return ok && !stopped(d);
 }
 
-void hls_discard_state(const char *destination) {
+static void discard_state(const char *destination, bool with_companion) {
   char directory[HLS_PATH_MAX], state[HLS_PATH_MAX], path[HLS_PATH_MAX];
   int n = snprintf(directory, sizeof(directory), "%s.hlsparts", destination);
   if (n < 0 || (size_t)n >= sizeof(directory))
@@ -1541,6 +1738,13 @@ void hls_discard_state(const char *destination) {
     if (lock >= 0)
       close(lock);
     return;
+  }
+  if (with_companion) {
+    n = snprintf(path, sizeof(path), "%s/audio.m4a", directory);
+    if (n >= 0 && (size_t)n < sizeof(path)) {
+      discard_state(path, false);
+      unlink(path);
+    }
   }
   for (size_t i = 0; i < HLS_MAX_SEGMENTS + HLS_MAX_MAPS; i++) {
     if (item_path(directory, i, path, sizeof(path)))
@@ -1568,6 +1772,39 @@ void hls_discard_state(const char *destination) {
   close(lock);
 }
 
+void hls_discard_state(const char *destination) {
+  discard_state(destination, true);
+}
+
+static int remux_file(Download *d, const char *input, const char *audio,
+                      const char *output, uint64_t *bytes) {
+  atomic_store(&d->finishing, true);
+  int fd = create_file(output);
+  if (fd < 0)
+    return -1;
+  close(fd);
+  DownloadManagerConfig config;
+  config_get(&config);
+  int result = audio ? spawn_ffmpeg_merge(input, audio, output, &d->cancel_requested,
+                                          &d->pause_requested, config.transfer_timeout_sec)
+                     : spawn_ffmpeg_remux(input, output, &d->cancel_requested,
+                                 &d->pause_requested, config.transfer_timeout_sec);
+  if (result == 0) {
+    fd = open(output, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat info;
+    if (!safe_file(fd) || fstat(fd, &info) != 0 || info.st_size <= 0 ||
+        fsync(fd) != 0)
+      result = -1;
+    else
+      *bytes = (uint64_t)info.st_size;
+    if (fd >= 0)
+      close(fd);
+  }
+  if (result != 0)
+    unlink(output);
+  return result;
+}
+
 static int remux_output(Download *d, const char *directory) {
   atomic_store(&d->finishing, true);
   if (!spawn_ffmpeg_available()) {
@@ -1583,38 +1820,15 @@ static int remux_output(Download *d, const char *directory) {
   int n = snprintf(temporary, sizeof(temporary), "%s/remux.mp4", directory);
   if (n < 0 || (size_t)n >= sizeof(temporary))
     return 0;
-  int fd = create_file(temporary);
-  if (fd < 0)
-    return 0;
-  close(fd);
-  DownloadManagerConfig config;
-  config_get(&config);
-  int rc = spawn_ffmpeg_remux(d->dest_path, temporary, &d->cancel_requested,
-                              &d->pause_requested, config.transfer_timeout_sec);
-  if (rc != 0) {
+  uint64_t bytes = 0;
+  int rc = remux_file(d, d->dest_path, NULL, temporary, &bytes);
+  if (rc != 0 || stopped(d)) {
     unlink(temporary);
     if (stopped(d))
       return -1;
     LOG_WARN("HLS download %u: ffmpeg failed (%d); retained native output",
              d->id, rc);
     return 0;
-  }
-  char hash[65];
-  uint64_t bytes = 0;
-  if (!digest_file(temporary, hash, &bytes) || !bytes) {
-    unlink(temporary);
-    LOG_WARN(
-        "HLS download %u: empty or unreadable remux; retained native output",
-        d->id);
-    return 0;
-  }
-  fd = open(temporary, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  bool durable = safe_file(fd) && fsync(fd) == 0;
-  if (fd >= 0)
-    close(fd);
-  if (!durable || stopped(d)) {
-    unlink(temporary);
-    return stopped(d) ? -1 : 0;
   }
   char requested[sizeof(d->dest_path)], published[sizeof(d->dest_path)];
   size_t length = strlen(d->dest_path);
@@ -1671,13 +1885,41 @@ static int remux_output(Download *d, const char *directory) {
   return 0;
 }
 
+static int fetch_companion_audio(Download *d, const RequestContext *context,
+                                 const char *url, const char *path) {
+  unsigned char *data = malloc(HLS_MAX_PLAYLIST_BYTES + HLS_URL_MAX);
+  if (!data)
+    return -1;
+  HlsBody body = {.data = data, .limit = HLS_MAX_PLAYLIST_BYTES, .download = d};
+  char base[HLS_URL_MAX], fingerprint[65], error[128];
+  HlsPlaylist playlist = {0};
+  int result = -1;
+  if (fetch_body(d, context, url, &body, base, NULL) &&
+      hls_parse((char *)data, body.size, base, &playlist, error, sizeof(error)) == HLS_OK &&
+      playlist.end_list) {
+    memcpy(data + body.size, base, strlen(base));
+    int fd = digest_bytes(data, body.size + strlen(base), fingerprint) ? create_file(path) : -1;
+    if (fd >= 0) {
+      close(fd);
+      result = hls_run_asset_playlist(d, path, &playlist, fingerprint, NULL,
+                                      true);
+    }
+  }
+  hls_playlist_free(&playlist);
+  free(data);
+  return result;
+}
+
 static int run_asset_playlist(Download *d, const char *destination,
                               const HlsPlaylist *provided, const char *identity,
-                              uint64_t *output_bytes) {
+                              uint64_t *output_bytes, bool last_track) {
   char original_destination[HLS_PATH_MAX];
   if (!destination || strlen(destination) >= sizeof(original_destination))
     return -1;
   strcpy(original_destination, destination);
+  size_t destination_length = strlen(destination);
+  bool mp4 = !provided && destination_length >= 4 &&
+             strcasecmp(destination + destination_length - 4, ".mp4") == 0;
   const RequestOptions *r = d->request;
   const char *selection_id = d->site_format_id;
   bool selection_pending = !provided && selection_id[0];
@@ -1697,8 +1939,8 @@ static int run_asset_playlist(Download *d, const char *destination,
       .extra_headers = r && r->extra_headers[0] ? r->extra_headers : NULL,
       .auth_user = r && r->auth_user[0] ? r->auth_user : NULL,
       .auth_password = r && r->auth_password[0] ? r->auth_password : NULL,
-      .sensitive = r && r->browser_context};
-  if (d->requires_browser_context && !context.sensitive)
+      .sensitive = r && r->browser_context && !r->public_audio_context};
+  if (d->requires_browser_context && (!r || !r->browser_context))
     return -5;
   int result = -1, output = -1, lock = -1;
   char state_path[HLS_PATH_MAX], directory[HLS_PATH_MAX],
@@ -1863,6 +2105,13 @@ static int run_asset_playlist(Download *d, const char *destination,
   load_state(state_path, fingerprint, saved, count);
   if (!provided)
     atomic_store(&d->bytes_downloaded, 0);
+  // DASH sets one estimate for both tracks before using this segment runner.
+  bool estimate_hls = !provided || !output_bytes;
+  HlsEstimate estimate = {.prior_bytes = atomic_load(&d->bytes_downloaded)};
+  if (estimate_hls) {
+    for (size_t i = 0; i < playlist.segment_count; i++)
+      estimate.total_duration += playlist.segments[i].duration;
+  }
   DownloadManagerConfig config;
   config_get(&config);
   uint64_t limit = r ? r->speed_limit_bps : 0;
@@ -1871,45 +2120,28 @@ static int run_asset_playlist(Download *d, const char *destination,
     parallel = 1;
   if (parallel > MAX_WORKERS)
     parallel = MAX_WORKERS;
-  bool all_ok = save_state(state_path, fingerprint, saved, count);
-  for (size_t begin = 0; all_ok && begin < count && !stopped(d);
-       begin += parallel) {
-    HlsJob jobs[MAX_WORKERS] = {0};
-    dm_thread_t threads[MAX_WORKERS];
-    bool started[MAX_WORKERS] = {0};
-    size_t batch = count - begin < parallel ? count - begin : parallel;
-    for (size_t j = 0; j < batch; j++) {
-      size_t index = begin + j;
-      jobs[j].download = d;
-      jobs[j].context = &context;
-      jobs[j].config = config;
-      jobs[j].saved = saved[index];
-      jobs[j].speed_limit =
-          limit ? (limit / parallel ? limit / parallel : 1) : 0;
-      if (index < playlist.map_count) {
-        jobs[j].url = playlist.maps[index].url;
-        jobs[j].key = &playlist.maps[index].key;
-      } else {
-        HlsSegment *segment = &playlist.segments[index - playlist.map_count];
-        jobs[j].url = segment->url;
-        jobs[j].key = &segment->key;
-      }
-      if (item_path(directory, index, jobs[j].path, sizeof(jobs[j].path)))
-        started[j] = dm_thread_create(&threads[j], segment_job, &jobs[j]) == 0;
-    }
-    for (size_t j = 0; j < batch; j++) {
-      if (started[j])
-        dm_thread_join(&threads[j], NULL);
-      saved[begin + j] = jobs[j].saved;
-      if (!started[j] || !jobs[j].success)
-        all_ok = false;
-    }
-    if (!save_state(state_path, fingerprint, saved, count))
-      all_ok = false;
-  }
+  if (limit && parallel > count)
+    parallel = count;
+  if (limit && limit < parallel)
+    parallel = (size_t)limit;
+  HlsSegmentQueue queue = {.download = d,
+                           .playlist = &playlist,
+                           .context = &context,
+                           .config = &config,
+                           .directory = directory,
+                           .state_path = state_path,
+                           .fingerprint = fingerprint,
+                           .saved = saved,
+                           .estimate = estimate_hls ? &estimate : NULL,
+                           .count = count,
+                           .parallel = parallel,
+                           .worker_speed_limit = limit / parallel};
+  bool all_ok = download_segments(&queue);
   char concat[HLS_PATH_MAX];
   n = snprintf(concat, sizeof(concat), "%s/concat", directory);
   if (all_ok && !stopped(d) && n >= 0 && (size_t)n < sizeof(concat)) {
+    if (last_track && (provided || !r || !r->hls_audio_url[0]))
+      atomic_store(&d->finishing, true);
     int assembled = create_file(concat);
     all_ok = assembled >= 0;
     size_t previous_map = HLS_NO_MAP;
@@ -1927,20 +2159,58 @@ static int run_asset_playlist(Download *d, const char *destination,
           item_path(directory, playlist.map_count + i, path, sizeof(path)) &&
           append_file(assembled, path, d);
     }
+    uint64_t bytes = 0;
     if (assembled >= 0) {
-      if (fsync(assembled) != 0)
-        all_ok = false;
+      struct stat info;
+      all_ok = all_ok && fstat(assembled, &info) == 0 && info.st_size >= 0 &&
+               fsync(assembled) == 0;
+      if (all_ok)
+        bytes = (uint64_t)info.st_size;
       close(assembled);
     }
-    char hash[65];
-    uint64_t bytes = 0;
-    all_ok = all_ok && digest_file(concat, hash, &bytes);
-    if (all_ok && !provided && r && r->expected_sha256[0] &&
-        strcasecmp(hash, r->expected_sha256) != 0) {
-      all_ok = false;
-      result = -2;
+    // MP4 requests publish a completed remux directly into the reserved
+    // filename. A failed remux must never leave TS bytes in an MP4 file.
+    char remuxed[HLS_PATH_MAX];
+    const char *finished = concat;
+    char audio_path[HLS_PATH_MAX] = "";
+    const char *audio = NULL;
+    if (all_ok && !provided && r && r->hls_audio_url[0]) {
+      int length = snprintf(audio_path, sizeof(audio_path), "%s/audio.m4a", directory);
+      if (!mp4 || length < 0 || (size_t)length >= sizeof(audio_path)) {
+        audio_path[0] = 0;
+        all_ok = false;
+      } else {
+        audio = audio_path;
+        all_ok = fetch_companion_audio(d, &context, r->hls_audio_url, audio_path) == 0;
+      }
+      if (!all_ok && !stopped(d)) {
+        queue_manager_set_site_error(d->id, "Could not assemble the audio for the selected MP4");
+        result = -9;
+      }
+    }
+    if (all_ok && mp4) {
+      int length = snprintf(remuxed, sizeof(remuxed), "%s/remux.mp4", directory);
+      if (length < 0 || (size_t)length >= sizeof(remuxed) ||
+          remux_file(d, concat, audio, remuxed, &bytes) != 0) {
+        all_ok = false;
+        if (!stopped(d)) {
+          queue_manager_set_site_error(d->id, "Could not create the MP4 video with FFmpeg");
+          result = -9;
+        }
+      } else {
+        finished = remuxed;
+      }
     }
     struct stat current, reserved;
+    bool checksum = !provided && r && r->expected_sha256[0];
+    char hash[65];
+    if (all_ok && checksum) {
+      all_ok = digest_file(finished, hash, &bytes);
+      if (all_ok && strcasecmp(hash, r->expected_sha256) != 0) {
+        all_ok = false;
+        result = -2;
+      }
+    }
     all_ok = all_ok && lstat(destination, &current) == 0 &&
              fstat(output, &reserved) == 0 &&
              current.st_dev == reserved.st_dev &&
@@ -1948,7 +2218,8 @@ static int run_asset_playlist(Download *d, const char *destination,
     if (all_ok && current.st_size != 0) {
       char published_hash[65];
       uint64_t published_size = 0;
-      all_ok = digest_file(destination, published_hash, &published_size) &&
+      all_ok = (checksum || digest_file(finished, hash, &bytes)) &&
+               digest_file(destination, published_hash, &published_size) &&
                published_size == bytes && strcmp(published_hash, hash) == 0;
       if (!all_ok)
         result = -3;
@@ -1957,7 +2228,7 @@ static int run_asset_playlist(Download *d, const char *destination,
        * Renaming within the destination filesystem publishes complete bytes.
        * A restart can verify an already-published file against this assembly.
        */
-      all_ok = !stopped(d) && rename(concat, destination) == 0;
+      all_ok = !stopped(d) && rename(finished, destination) == 0;
     }
     if (all_ok) {
       if (output_bytes)
@@ -1972,9 +2243,15 @@ static int run_asset_playlist(Download *d, const char *destination,
         db_update_total_size(d->id, bytes);
         dm_mutex_unlock(mutex);
         atomic_store(&d->bytes_downloaded, bytes);
-        result = remux_output(d, directory);
+        result = mp4 ? 0 : remux_output(d, directory);
       }
     }
+    if (audio_path[0]) {
+      unlink(audio_path);
+      discard_state(audio_path, false);
+    }
+    if (finished != concat)
+      unlink(finished);
     unlink(concat);
   }
   if (result == 0 && !provided) {
@@ -2008,17 +2285,18 @@ finish:
   return result;
 }
 int hls_run_download(Download *d) {
-  return run_asset_playlist(d, d->dest_path, NULL, NULL, NULL);
+  return run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true);
 }
 int hls_run_asset_playlist(Download *d, const char *destination,
                            const HlsPlaylist *playlist, const char *fingerprint,
-                           uint64_t *bytes) {
+                           uint64_t *bytes, bool last_track) {
   if (!playlist || !playlist->segment_count ||
       playlist->segment_count > HLS_MAX_SEGMENTS ||
       playlist->map_count > HLS_MAX_MAPS || !playlist->segments ||
       (playlist->map_count && !playlist->maps))
     return -1;
-  return run_asset_playlist(d, destination, playlist, fingerprint, bytes);
+  return run_asset_playlist(d, destination, playlist, fingerprint, bytes,
+                            last_track);
 }
 int hls_fetch_manifest(Download *d, unsigned char *buffer, size_t capacity,
                        size_t *length, char *base, char *fingerprint) {
@@ -2033,8 +2311,8 @@ int hls_fetch_manifest(Download *d, unsigned char *buffer, size_t capacity,
       .extra_headers = r && r->extra_headers[0] ? r->extra_headers : NULL,
       .auth_user = r && r->auth_user[0] ? r->auth_user : NULL,
       .auth_password = r && r->auth_password[0] ? r->auth_password : NULL,
-      .sensitive = r && r->browser_context};
-  if (d->requires_browser_context && !context.sensitive)
+      .sensitive = r && r->browser_context && !r->public_audio_context};
+  if (d->requires_browser_context && (!r || !r->browser_context))
     return -5;
   HlsBody body = {.data = buffer, .limit = capacity, .download = d};
   long http_status = 0;
@@ -2076,12 +2354,13 @@ int hls_run_download(struct Download *download) {
 }
 int hls_run_asset_playlist(struct Download *d, const char *path,
                            const HlsPlaylist *playlist, const char *fingerprint,
-                           uint64_t *bytes) {
+                           uint64_t *bytes, bool last_track) {
   (void)d;
   (void)path;
   (void)playlist;
   (void)fingerprint;
   (void)bytes;
+  (void)last_track;
   return -1;
 }
 int hls_fetch_manifest(struct Download *d, unsigned char *buffer,

@@ -610,7 +610,7 @@ jobs:
       - publish
     if: ${{ !cancelled() && needs.publish.outputs.github_release == 'success' && vars.CDM_COPR_PROJECT != '' }}
     runs-on: ubuntu-24.04
-    container: fedora:44
+    container: fedora:45
     timeout-minutes: 45
     env:
       COPR_API_TOKEN: ${{ secrets.COPR_API_TOKEN }}

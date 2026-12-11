@@ -220,6 +220,20 @@ Test(youtube_sabr, selects_advertised_video_and_audio_from_player) {
   cr_assert(!youtube_parse_player(json, "fixture1234", 400, &selected));
 }
 
+Test(youtube_sabr, estimates_combined_bytes_from_each_tracks_segment_count) {
+  YoutubeTrackState video = {.first_segment = 1, .last_segment = 2,
+      .end_segment = 10, .bytes = 1200, .has_segment = true, .has_end = true};
+  YoutubeTrackState audio = {.first_segment = 0, .last_segment = 3,
+      .end_segment = 7, .bytes = 400, .has_segment = true, .has_end = true};
+  cr_assert_eq(youtube_estimate_total_size(&video, &audio), 6800);
+  audio.has_end = false;
+  cr_assert_eq(youtube_estimate_total_size(&video, &audio), 0);
+  audio.has_end = true;
+  audio.last_segment = audio.end_segment;
+  audio.bytes = 700;
+  cr_assert_eq(youtube_estimate_total_size(&video, &audio), 6700);
+}
+
 Test(youtube_sabr, replaces_browser_request_sequence_without_duplicate_parameter) {
   char url[128];
   cr_assert(youtube_sequence_url("https://r.googlevideo.com/videoplayback?rn=7&x=1",

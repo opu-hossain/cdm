@@ -100,6 +100,24 @@ static bool write_all(int fd, const unsigned char *data, size_t length) {
   return true;
 }
 
+static long double track_estimated_size(const YoutubeTrackState *track) {
+  if (!track->has_end || !track->has_segment || !track->bytes ||
+      track->last_segment < track->first_segment ||
+      track->end_segment < track->last_segment) return 0;
+  uint64_t received = (uint64_t)track->last_segment - track->first_segment + 1;
+  uint64_t total = (uint64_t)track->end_segment - track->first_segment + 1;
+  return (long double)track->bytes * total / received;
+}
+
+uint64_t youtube_estimate_total_size(const YoutubeTrackState *video,
+                                     const YoutubeTrackState *audio) {
+  long double video_size = track_estimated_size(video);
+  long double audio_size = track_estimated_size(audio);
+  long double total = video_size + audio_size;
+  return video_size > 0 && audio_size > 0 && total < (long double)UINT64_MAX
+             ? (uint64_t)total : 0;
+}
+
 bool youtube_process_ump_ex(const unsigned char *data, size_t length,
                          const char *video_id, YoutubeTrackState *video,
                          YoutubeTrackState *audio, const char **error) {

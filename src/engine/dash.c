@@ -1029,7 +1029,8 @@ static bool selected_fingerprint(const char root[65], const char *selection,
 }
 
 static int download_track(Download *d, const DashTrack *track, const char *path,
-                          const char *fingerprint, uint64_t *bytes) {
+                          const char *fingerprint, uint64_t *bytes,
+                          bool last_track) {
   HlsPlaylist p = {.end_list = true, .segment_count = track->segment_count};
   p.segments = calloc(p.segment_count, sizeof(*p.segments));
   if (!p.segments)
@@ -1051,7 +1052,8 @@ static int download_track(Download *d, const DashTrack *track, const char *path,
     p.segments[i].map_index = p.map_count ? 0 : HLS_NO_MAP;
   }
   int rc = reserve_track(path)
-               ? hls_run_asset_playlist(d, path, &p, fingerprint, bytes)
+               ? hls_run_asset_playlist(d, path, &p, fingerprint, bytes,
+                                        last_track)
                : -1;
   hls_playlist_free(&p);
   return rc;
@@ -1146,13 +1148,31 @@ int dash_run_download(Download *d) {
   char track_identity[65];
   if (!selected_fingerprint(fingerprint, manifest.selection, track_identity))
     goto finish;
+  long double estimated_bytes = 0;
+  const DashTrack *tracks[] = {&manifest.video, &manifest.audio};
+  for (size_t i = 0; i < sizeof(tracks) / sizeof(tracks[0]); i++) {
+    const DashTrack *track = tracks[i];
+    if (!track->present)
+      continue;
+    long double duration = 0;
+    for (size_t j = 0; j < track->segment_count; j++)
+      duration += track->segments[j].duration;
+    estimated_bytes += duration / track->timescale * track->bandwidth / 8;
+  }
+  dm_mutex_t *progress_mutex = queue_manager_get_mutex();
+  dm_mutex_lock(progress_mutex);
   atomic_store(&d->bytes_downloaded, 0);
+  d->estimated_total_size = estimated_bytes >= (long double)UINT64_MAX
+      ? UINT64_MAX : (uint64_t)estimated_bytes;
+  dm_mutex_unlock(progress_mutex);
   if (manifest.video.present &&
-      (rc = download_track(d, &manifest.video, video, track_identity, &vbytes)) !=
+      (rc = download_track(d, &manifest.video, video, track_identity, &vbytes,
+                           !manifest.audio.present)) !=
           0)
     goto finish;
   if (manifest.audio.present &&
-      (rc = download_track(d, &manifest.audio, audio, track_identity, &abytes)) !=
+      (rc = download_track(d, &manifest.audio, audio, track_identity, &abytes,
+                           true)) !=
           0)
     goto finish;
   if (dash_stopped(d)) {

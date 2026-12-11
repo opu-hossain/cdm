@@ -128,10 +128,11 @@ struct Download;
 int hls_run_download(struct Download *download);
 /* Shared manifest/asset transfer for DASH: no queue/DB completion or remux.
  * Uses parent's cancellation/context/progress and retains track resume state
- * until the caller durably publishes all outputs. Caller owns playlist. */
+ * until the caller durably publishes all outputs. Caller owns playlist.
+ * last_track starts the finishing phase when downloads for this track end. */
 int hls_run_asset_playlist(struct Download *download, const char *destination,
                            const HlsPlaylist *playlist, const char *fingerprint,
-                           uint64_t *bytes);
+                           uint64_t *bytes, bool last_track);
 int hls_fetch_manifest(struct Download *download, unsigned char *buffer,
                        size_t capacity, size_t *length, char *base,
                        char *fingerprint);

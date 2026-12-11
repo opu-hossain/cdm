@@ -161,7 +161,8 @@ bool youtube_parse_player(const char *json, const char *video_id,
     }
     valid = have_video && have_audio &&
         video_size <= UINT64_MAX - audio_size;
-    if (valid) selected.expected_size = video_size + audio_size;
+    if (valid && video_size && audio_size)
+      selected.expected_size = video_size + audio_size;
   }
   cJSON_Delete(root);
   if (valid) *out = selected;
@@ -413,7 +414,6 @@ static bool fetch_selection(const char *video_id, uint32_t itag,
 
 static bool browser_selection(const RequestOptions *request,
                               const char *video_id, uint32_t itag,
-                              uint64_t expected_size,
                               YoutubeSelection *out) {
   if (!request || !request->browser_context ||
       !request->youtube_sabr_url[0] ||
@@ -434,6 +434,8 @@ static bool browser_selection(const RequestOptions *request,
     YoutubeSelection player = {0};
     if (!fetch_selection(video_id, itag, &player) ||
         player.height != request->youtube_height) return false;
+    if (player.audio_itag == out->browser_capture.audio_itag)
+      out->expected_size = player.expected_size;
     out->video_last_modified = player.video_last_modified;
     memcpy(out->video_xtags, player.video_xtags,
            sizeof(out->video_xtags));
@@ -445,7 +447,6 @@ static bool browser_selection(const RequestOptions *request,
   out->height = request->youtube_height;
   out->config_length = out->browser_capture.config_length;
   memcpy(out->config, out->browser_capture.config, out->config_length);
-  out->expected_size = expected_size;
   out->from_browser = true;
   return true;
 }
@@ -492,11 +493,12 @@ static bool publish_unique(const char *source, const char *destination,
 }
 
 static void update_transfer_progress(Download *d, uint64_t bytes,
-                                     uint64_t total) {
-  atomic_store(&d->bytes_downloaded, bytes);
+                                     uint64_t total, uint64_t estimated_total) {
   dm_mutex_t *mutex = queue_manager_get_mutex();
   dm_mutex_lock(mutex);
-  if (total && d->total_size != total) {
+  atomic_store(&d->bytes_downloaded, bytes);
+  d->estimated_total_size = estimated_total;
+  if (d->total_size != total) {
     if (db_update_total_size(d->id, total) == 0) d->total_size = total;
   }
   if (total) {
@@ -606,8 +608,10 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
       continue;
     }
     stalled = 0;
+    uint64_t estimated = selection->expected_size ? 0
+        : youtube_estimate_total_size(video, audio);
     update_transfer_progress(d, video->bytes + audio->bytes,
-                             selection->expected_size);
+                             selection->expected_size, estimated);
   }
   return stopped(d) ? -1 : -9;
 }
@@ -625,7 +629,7 @@ int youtube_run_download(Download *d) {
   if (!selection) return -1;
   int result = -1;
   bool selected = browser_selection(d->request, video_id,
-      (uint32_t)requested, d->total_size, selection);
+      (uint32_t)requested, selection);
   if (!selected && d->request && !d->request->browser_context)
     selected = fetch_selection(video_id, (uint32_t)requested, selection);
   if (!selected) {
@@ -667,7 +671,7 @@ int youtube_run_download(Download *d) {
   }
   YoutubeTrackState video = {.fd = video_fd, .itag = selection->video_itag};
   YoutubeTrackState audio = {.fd = audio_fd, .itag = selection->audio_itag};
-  update_transfer_progress(d, 0, selection->expected_size);
+  update_transfer_progress(d, 0, selection->expected_size, 0);
   result = transfer_selected(d, selection, &video, &audio);
   if (result == 0) atomic_store(&d->finishing, true);
   if (result == 0 && (fsync(video_fd) != 0 || fsync(audio_fd) != 0)) result = -1;

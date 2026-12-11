@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shutil
 import signal
 import socket
 import sqlite3
@@ -17,6 +18,7 @@ import threading
 import time
 
 REQUESTS = []
+PAIRED = {}
 LOW = b"not-a-real-ts-low-quality" * 512
 HIGH = b"not-a-real-ts-high-quality" * 512
 MASTER = b"""#EXTM3U
@@ -34,6 +36,9 @@ LOW_PLAYLIST = b"""#EXTM3U
 #EXT-X-ENDLIST
 """
 HIGH_PLAYLIST = LOW_PLAYLIST.replace(b"/low.ts", b"/high.ts")
+LOW_PLAYLIST = LOW_PLAYLIST.replace(
+    b"#EXT-X-ENDLIST", b"#EXTINF:1.0,\n/low-part-two.ts\n#EXT-X-ENDLIST"
+)
 MPD = b"""<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT2S\">
  <Period><AdaptationSet contentType=\"video\" mimeType=\"video/mp4\">
@@ -59,10 +64,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def payload(self):
         path = self.path.split("?", 1)[0]
         return {
+            **PAIRED,
             "/master.m3u8": MASTER,
             "/low.m3u8": LOW_PLAYLIST,
             "/high.m3u8": HIGH_PLAYLIST,
             "/low.ts": LOW,
+            "/low-part-two.ts": LOW,
             "/high.ts": HIGH,
             "/manifest.mpd": MPD,
         }.get(path)
@@ -79,6 +86,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path == "/embedded.m3u8":
+            if self.headers.get("Referer") != "https://geo.dailymotion.com/":
+                self.send_error(403)
+                return
+            self.send_response(302)
+            self.send_header("Location", "/master.m3u8?embedded")
+            self.end_headers()
+            return
         data = self.payload()
         if data is None:
             self.send_response(404)
@@ -100,6 +115,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
+        if self.path == "/low-part-two.ts":
+            # Keep one segment in flight while its parallel batch reports progress.
+            midpoint = len(payload) // 2
+            self.wfile.write(payload[:midpoint])
+            self.wfile.flush()
+            time.sleep(0.8)
+            payload = payload[midpoint:]
         self.wfile.write(payload)
 
 
@@ -116,10 +138,10 @@ def request(peer, kind, payload):
     peer.sendall(struct.pack("=II", len(payload), kind) + payload)
 
 
-def offer(peer, url, request_id, cookie):
+def offer(peer, url, request_id, cookie, video="", referrer="", audio_url=""):
     payload = json.dumps({"request_id": request_id, "url": url,
                           "filename": request_id + ".m3u8", "kind": "hls" if url.endswith("m3u8") else "dash",
-                          "cookie": cookie, "selection": {"video": "", "audio": "", "subtitle": ""}}).encode()
+                          "cookie": cookie, "referrer": referrer, "hls_audio_url": audio_url, "selection": {"video": video, "audio": "", "subtitle": ""}}).encode()
     request(peer, 80, payload)
     raw = exact(peer, 4888)
     offer_id = struct.unpack_from("=I", raw, 0)[0]
@@ -158,9 +180,11 @@ def main(cdm):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 peer.settimeout(15)
                 peer.connect(str(runtime / "cdm.sock"))
-                offer_id = offer(peer, base + "/master.m3u8", "selected-low", "secret-cookie-value")
+                offer_id = offer(peer, base + "/master.m3u8", "selected-low",
+                                 "secret-cookie-value", video="v0.1000")
                 info = media_info(peer, offer_id)
                 assert info["status"] == "ready", info
+                assert info["selection"] == "v0.1000", info
                 assert len(info["variants"]) == 2, info
                 assert info["variants"][0]["height"] == 360, info
                 encoded = json.dumps(info)
@@ -174,6 +198,22 @@ def main(cdm):
                 request(peer, 81, confirmation)
                 result, download_id = struct.unpack("=II", exact(peer, 8))
                 assert result == 0 and download_id, (result, download_id)
+                request(peer, 16, struct.pack("=I", download_id))  # Browser progress
+                exact(peer, 1336)
+                request(peer, 34, b"")  # Rich progress
+                while True:
+                    size, kind = struct.unpack("=II", exact(peer, 8))
+                    payload = exact(peer, size)
+                    if kind != 33:
+                        continue
+                    identifier, received, total, speed, eta, fraction = struct.unpack_from(
+                        "=I4xQQQQf", payload
+                    )
+                    assert identifier == download_id
+                    assert received < 2 * len(LOW), "transfer finished before showing an estimate"
+                    if speed > 0 and 0 < eta < 60 and 0 < fraction < 1:
+                        assert total == 0
+                        break
             deadline = time.monotonic() + 15
             status = None
             while time.monotonic() < deadline:
@@ -186,21 +226,68 @@ def main(cdm):
                     break
                 time.sleep(0.1)
             assert status == "DONE", status
-            assert destination.read_bytes() == LOW
+            assert destination.read_bytes() == LOW * 2
             assert "/low.m3u8" in REQUESTS and "/low.ts" in REQUESTS, REQUESTS
             assert "/high.m3u8" not in REQUESTS and "/high.ts" not in REQUESTS, REQUESTS
 
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 peer.settimeout(15)
                 peer.connect(str(runtime / "cdm.sock"))
-                offer_id = offer(peer, base + "/manifest.mpd", "dash-info", "another-secret")
+                offer_id = offer(peer, base + "/manifest.mpd", "dash-info",
+                                 "another-secret", video="v1.2000")
                 info = media_info(peer, offer_id)
                 assert info["status"] == "ready", info
+                assert info["selection"] == "v1.2000", info
                 assert len(info["variants"]) == 2 and len(info["audio"]) == 1, info
                 assert info["audio"][0]["supported"] is True, info
                 assert all(track["supported"] for track in info["variants"])
                 assert "high-$Number$.m4s" not in json.dumps(info)
                 assert "another-secret" not in json.dumps(info)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(15)
+                peer.connect(str(runtime / "cdm.sock"))
+                offer_id = offer(peer, base + "/embedded.m3u8", "embed", "")
+                rejected = media_info(peer, offer_id)
+                assert rejected["status"] == "error", rejected
+                offer_id = offer(peer, base + "/embedded.m3u8", "embed-public-origin",
+                                 "", referrer="https://geo.dailymotion.com/")
+                info = media_info(peer, offer_id)
+                assert info["status"] == "ready", info
+                assert [track["height"] for track in info["variants"]] == [360, 720]
+                assert "geo.dailymotion" not in json.dumps(info)
+            if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+                for name, source, codec in [
+                    ("picture", "color=size=320x180:duration=1", "mpeg4"),
+                    ("sound", "sine=duration=1", "aac"),
+                ]:
+                    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                                    "-i", source, "-c", codec, "-f", "hls", "-hls_segment_type",
+                                    "fmp4", "-hls_fmp4_init_filename", name + "-init.mp4",
+                                    name + ".m3u8"], cwd=root, check=True, timeout=15)
+                    for file in root_path.glob(name + "*"):
+                        PAIRED["/" + file.name] = file.read_bytes()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                    peer.settimeout(15)
+                    peer.connect(str(runtime / "cdm.sock"))
+                    offer_id = offer(peer, base + "/picture.m3u8", "paired", "",
+                                     audio_url=base + "/sound.m3u8")
+                    info = media_info(peer, offer_id)
+                    assert info["mp4_output"] and info["status"] == "automatic", info
+                    output = root_path / "Embedded episode.mp4"
+                    request(peer, 81, json.dumps({"offer_id": offer_id, "dest_path": str(output),
+                            "selection": {"video": "", "audio": "", "subtitle": ""}}).encode())
+                    result, download_id = struct.unpack("=II", exact(peer, 8))
+                    assert result == 0 and download_id
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if output.is_file() and output.stat().st_size:
+                        break
+                    time.sleep(0.1)
+                streams = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                            "stream=codec_type,height", "-of", "json", str(output)])
+                tracks = json.loads(streams)["streams"]
+                assert [(t["codec_type"], t.get("height")) for t in tracks] == [
+                    ("video", 180), ("audio", None)], tracks
         finally:
             daemon.send_signal(signal.SIGTERM)
             try:

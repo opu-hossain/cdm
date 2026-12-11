@@ -156,9 +156,9 @@ Replace the `example.invalid` URL with a real file URL. The optional argument to
 
 The optional extensions hand supported GET downloads to cdm. Per-origin consent can include bounded Cookie, User-Agent and Referer context; Authorization headers, POST bodies, Blob/data URLs, and browser-internal URLs are unsupported. Browser cancellation is best effort and can leave a partial browser file. See [browser integration](docs/browser-integration.md) for setup and limits.
 
-## Video downloads
+## Media downloads
 
-The extension's **ON** badge enables browser-session sharing for one site; it does not start video detection. In extension **Options**, enable **Media detection**, save, and grant the requested permission. Play a video and use **Download with cdm** at the top right of its frame. YouTube qualities are discovered during playback and the picker updates automatically; changing playback quality or reloading should not be necessary. Other supported streams appear as **Video · Automatic quality**, while direct files show **Original quality**. Size is shown when known. **Finishing file…** means the transfer has ended and cdm is preparing or checking the output. Options also lists retained candidates. Detection alone does not start a download. See [media downloads](docs/media.md) for format limits.
+Chromium and Firefox detect downloadable audio, video, and supported HLS and DASH streams by default on sites the extensions can access. Start playback and open the toolbar popup, or use **Download with cdm** on the video player. YouTube quality choices update during playback. Choose a file or stream and confirm it in cdm. See [media downloads](docs/media.md) for supported formats.
 
 Browser-captured session values stay in memory. The proxy password uses the OS keyring when one is available (`password = "@keyring"` in `config.toml`), then `CDM_PROXY_PASSWORD`, and only falls back to a plaintext `0600` file on headless systems without a keyring. Cookies and per-download credentials remain plaintext local storage; ordinary JSON exports omit secrets.
 

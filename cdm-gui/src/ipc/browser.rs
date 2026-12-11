@@ -115,6 +115,8 @@ pub struct BrowserMediaInfo {
     pub offer_version: u32,
     pub status: String,
     pub filename: Option<String>,
+    pub selection: MediaSelection,
+    pub mp4_output: bool,
     pub variants: Vec<OfferTrack>,
     pub audio: Vec<OfferTrack>,
     pub subtitles: Vec<OfferTrack>,
@@ -147,6 +149,17 @@ impl BrowserMediaInfo {
             .and_then(|values| values.get("subtitles"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let selection = object
+            .get("selection")
+            .map(|value| bounded_string(Some(value), 63, "selection"))
+            .transpose()?
+            .unwrap_or_default();
+        let mut ids = selection.split('|');
+        let selection = MediaSelection {
+            video: ids.next().unwrap_or_default().into(),
+            audio: ids.next().unwrap_or_default().into(),
+            subtitle: ids.next().unwrap_or_default().into(),
+        };
         Ok(Self {
             offer_version,
             status,
@@ -154,6 +167,11 @@ impl BrowserMediaInfo {
                 .get("filename")
                 .map(|value| bounded_string(Some(value), 511, "filename"))
                 .transpose()?,
+            selection,
+            mp4_output: object
+                .get("mp4_output")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             variants: parse_tracks(object.get("variants"), 32)?,
             audio: parse_tracks(object.get("audio"), 16)?,
             subtitles: parse_tracks(object.get("subtitles"), 16)?,

@@ -87,6 +87,30 @@ static void teardown_scheduler(void) {
 
 TestSuite(scheduler, .init = setup_scheduler, .fini = teardown_scheduler);
 
+Test(scheduler, estimates_eta_without_reporting_projected_bytes_as_total) {
+  uint32_t id = queue_manager_add("http://127.0.0.1/stream", "/tmp/stream", NULL);
+  cr_assert_neq(id, 0);
+  queue_manager_update_status(id, DOWNLOAD_ACTIVE);
+  scheduler_report_progress();
+
+  Download *download = queue_manager_find_by_id(id);
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  download->estimated_total_size = 1000;
+  atomic_store(&download->bytes_downloaded, 400);
+  dm_mutex_unlock(mutex);
+  dm_thread_sleep_ms(5);
+  scheduler_report_progress();
+
+  DownloadRuntimeSnapshot snapshot;
+  cr_assert(queue_manager_get_runtime_snapshot(id, &snapshot));
+  cr_assert_eq(snapshot.total_size, 0);
+  cr_assert_gt(snapshot.transfer_metrics.speed_bps, 0);
+  cr_assert_neq(snapshot.transfer_metrics.eta_seconds, UINT64_MAX);
+  queue_manager_update_status(id, DOWNLOAD_PAUSED);
+  queue_manager_remove(id);
+}
+
 Test(scheduler, progress_flush_updates_tray_with_active_totals) {
   uint32_t first = queue_manager_add("http://127.0.0.1/tray-one",
                                       "/tmp/tray-one", NULL);

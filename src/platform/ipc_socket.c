@@ -406,6 +406,8 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
         browser_append_header(root, "origin", "Origin", context) &&
         browser_append_header(root, "accept", "Accept", context) &&
         browser_append_header(root, "authorization", "Authorization", context) &&
+        browser_json_string(root, "hls_audio_url", context->hls_audio_url,
+                            sizeof(context->hls_audio_url), false) &&
         browser_json_string(root, "youtube_sabr_url",
                              context->youtube_sabr_url,
                              sizeof(context->youtube_sabr_url), false) &&
@@ -424,6 +426,11 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
         valid = false;
       else context->youtube_height = (uint32_t)height->valuedouble;
     }
+    if (context->hls_audio_url[0] &&
+        (!media_v3 || *media_kind != IPC_BROWSER_MEDIA_HLS ||
+         !browser_header_valid(context->hls_audio_url) ||
+         (strncmp(context->hls_audio_url, "https://", 8) != 0 &&
+          strncmp(context->hls_audio_url, "http://", 7) != 0))) valid = false;
     bool has_youtube_session = context->youtube_sabr_url[0] &&
         context->youtube_request_b64[0] && context->youtube_height;
     if ((context->youtube_sabr_url[0] || context->youtube_request_b64[0] ||
@@ -435,6 +442,16 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
          *media_kind != IPC_BROWSER_MEDIA_DASH)) valid = false;
     context->browser_context = context->cookie[0] || context->user_agent[0] ||
         context->referrer[0] || context->extra_headers[0] || has_youtube_session;
+    context->public_audio_context = context->hls_audio_url[0] && !context->browser_context;
+    context->browser_context |= context->public_audio_context;
+    // Dailymotion checks the player origin on public HLS requests. Accept
+    // only origin-only values for this handoff, with no account or page data.
+    if (media_v3 && *media_kind == IPC_BROWSER_MEDIA_HLS &&
+        !context->referrer[0] &&
+        (strcmp(out->referrer, "https://geo.dailymotion.com/") == 0 ||
+         strcmp(out->referrer, "https://www.dailymotion.com/") == 0 ||
+         strcmp(out->referrer, "https://dailymotion.com/") == 0))
+      strcpy(context->referrer, out->referrer);
     /* Sensitive Referer must never travel in the raw popup reply. */
     memset(out->referrer, 0, sizeof(out->referrer));
     for (cJSON *field = root->child; field; field = field->next)
@@ -446,6 +463,7 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
            strcmp(field->string, "origin") == 0 ||
            strcmp(field->string, "accept") == 0 ||
            strcmp(field->string, "authorization") == 0 ||
+           strcmp(field->string, "hls_audio_url") == 0 ||
            strcmp(field->string, "youtube_sabr_url") == 0 ||
            strcmp(field->string, "youtube_request") == 0))
         browser_clear(field->valuestring, strlen(field->valuestring));
@@ -937,7 +955,9 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
     }
     opts.site_format_has_audio = true;
   }
-  if (!opts.browser_context) strcpy(opts.referrer, slot->offer.referrer);
+  if (browser_http_file_offer(slot) || slot->youtube_itag)
+    opts.browser_expected_size = slot->offer.total_bytes;
+  if (!opts.referrer[0]) strcpy(opts.referrer, slot->offer.referrer);
 
   char normalized[IPC_MAX_URL_LEN];
   uint32_t download_id = 0;
@@ -1177,7 +1197,9 @@ static int media_info_worker(void *argument) {
                                    &length, base, fingerprint);
   if (fetched != 0) {
     media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                      "error", "Manifest request failed");
+                      "error", fetched == -10
+                          ? "The video server refused the request. Reload the video and try again."
+                          : "Could not load the video. Keep it playing and try again.");
     goto finished;
   }
   if (job->media_kind == IPC_BROWSER_MEDIA_HLS) {
@@ -1191,15 +1213,33 @@ static int media_info_worker(void *argument) {
       hls_playlist_free(&playlist);
       goto finished;
     }
-    cJSON *root = media_info_envelope(job->offer_id, job->offer_version,
-                                      playlist.is_master ? "ready" : "automatic");
-    if (root) media_info_hls(root, &playlist);
-    media_info_json_reply(job->client_fd, root);
+    const char *selection = job->context.site_format_id;
+    if (job->context.hls_audio_url[0] && !spawn_ffmpeg_available()) {
+      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                        "unsupported", "FFmpeg is required to combine this video and its audio");
+    } else if (!playlist.is_master && !playlist.end_list) {
+      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                        "unsupported", "Live HLS downloads are unsupported");
+    } else if (*selection && hls_select_variant(&playlist, selection, error,
+                                                sizeof(error)) != HLS_OK) {
+      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
+                        "error", "The selected video quality is no longer available");
+    } else {
+      cJSON *root = media_info_envelope(job->offer_id, job->offer_version,
+                                        playlist.is_master ? "ready" : "automatic");
+      if (root) {
+        cJSON_AddStringToObject(root, "selection", selection);
+        cJSON_AddBoolToObject(root, "mp4_output", spawn_ffmpeg_available());
+        media_info_hls(root, &playlist);
+      }
+      media_info_json_reply(job->client_fd, root);
+    }
     hls_playlist_free(&playlist);
   } else {
     DashManifest manifest = {0};
-    DashResult parsed = dash_parse((char *)buffer, length, base, &manifest,
-                                   error, sizeof(error));
+    DashResult parsed = dash_parse_selected((char *)buffer, length, base,
+                                            job->context.site_format_id,
+                                            &manifest, error, sizeof(error));
     if (parsed != DASH_OK) {
       media_info_simple(job->client_fd, job->offer_id, job->offer_version,
                         parsed == DASH_UNSUPPORTED ? "unsupported" : "error",
@@ -1208,7 +1248,10 @@ static int media_info_worker(void *argument) {
       goto finished;
     }
     cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "ready");
-    if (root) media_info_dash(root, &manifest);
+    if (root) {
+      cJSON_AddStringToObject(root, "selection", job->context.site_format_id);
+      media_info_dash(root, &manifest);
+    }
     media_info_json_reply(job->client_fd, root);
     dash_manifest_free(&manifest);
   }
@@ -1247,7 +1290,7 @@ static void send_media_info(int client_fd, uint32_t offer_id) {
   job->probe_filename = probe_filename;
   snprintf(job->url, sizeof(job->url), "%s", slot->offer.url);
   job->context = slot->context;
-  if (probe_filename && !job->context.browser_context)
+  if (probe_filename && !job->context.referrer[0])
     strcpy(job->context.referrer, slot->offer.referrer);
   job->client_fd = dup(client_fd);
   if (job->client_fd < 0) {
@@ -3195,6 +3238,12 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
   rich_event.bytes_received = browser_event.bytes_received;
   rich_event.total_bytes = browser_event.total_bytes;
   rich_event.progress = browser_event.total_bytes ? progress : -1.0f;
+  if (!browser_event.total_bytes && transfer_snapshot.status == DOWNLOAD_ACTIVE &&
+      transfer_snapshot.estimated_total_size) {
+    double fraction = (double)browser_event.bytes_received /
+                      (double)transfer_snapshot.estimated_total_size;
+    rich_event.progress = fraction > 0.99 ? 0.99f : (float)fraction;
+  }
   snprintf(rich_event.status, sizeof(rich_event.status), "%s", text);
   snprintf(rich_event.error, sizeof(rich_event.error), "%s",
            browser_event.error);

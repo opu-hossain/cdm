@@ -25,6 +25,7 @@ typedef struct {
   const char *auth_password;
   const char *user_agent;
   bool sensitive; // redact request URL in diagnostics
+  uint64_t required_range_total; // Require an exact Content-Range if nonzero.
 } RequestContext;
 
 typedef struct {

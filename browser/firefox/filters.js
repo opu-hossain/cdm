@@ -15,54 +15,63 @@ globalThis.cdmLog = {
   error(...args) { console.error("cdm[sw]", ...args); },
 };
 
+const videoExtension = /\.(?:mp4|webm|ogv|mov|m4v|mkv|avi|mpg|mpeg|3gp|3g2|flv|wmv)$/i;
+const audioExtension = /\.(?:mp3|m4a|aac|oga|ogg|opus|wav|wave|flac|weba|aif|aiff|wma|caf|ac3|ec3|mid|midi)$/i;
+
 // Pure validation/matching shared by each extension's background and options page.
 globalThis.CdmFilters = Object.freeze({
-  mediaKind(url, mime = "") {
-    let pathname;
-    try {
-      const parsed = new URL(url);
-      if (!["http:", "https:"].includes(parsed.protocol)) return "";
-      pathname = decodeURIComponent(parsed.pathname).toLowerCase();
-    } catch (_) { return ""; }
+  mediaKind(url, mime = "", filename = "", playerKind = "") {
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { return ""; }
+    if (!["http:", "https:"].includes(parsed.protocol)) return "";
+    let pathname = parsed.pathname;
+    try { pathname = decodeURIComponent(pathname); } catch (_) {}
     const type = mime.split(";", 1)[0].trim().toLowerCase();
-    if (/\.(?:m4s|cmfv|cmfa|ts|m2ts)$/.test(pathname)) return "";
-    if (pathname.endsWith(".m3u8") || type === "application/vnd.apple.mpegurl" ||
-        type === "application/x-mpegurl") return "hls";
-    if (pathname.endsWith(".mpd") || type === "application/dash+xml") return "dash";
-    return /\.(mp4|webm|ogv|ogg|mov|m4v|mkv|avi)$/.test(pathname) ||
-      /^video\/[a-z0-9.+-]+$/.test(type) ? "video" : "";
+    const fragment = /\.(?:m4s|cmfv|cmfa|ts|m2ts)$/i;
+    if (fragment.test(pathname) || fragment.test(filename) ||
+        /^(?:video\/mp2t|application\/(?:mp2t|iso\.segment))$/.test(type)) return "";
+    if (/^(?:application|audio)\/(?:vnd\.apple\.mpegurl|(?:x-)?mpe?gurl)$/.test(type)) return "hls";
+    if (type === "application/dash+xml") return "dash";
+    if (type.startsWith("text/") && !["text/plain", "text/xml"].includes(type)) return "";
+    if (/^(?:image|font)\//.test(type) || /(?:\/json|\+json|javascript)$/.test(type)) return "";
+    if (/\.m3u8?$/i.test(pathname) || /\.m3u8?$/i.test(filename)) return "hls";
+    if (/\.mpd$/i.test(pathname) || /\.mpd$/i.test(filename)) return "dash";
+    if (/^audio\/[a-z0-9.+-]+$/.test(type)) return "audio";
+    if (/^video\/[a-z0-9.+-]+$/.test(type)) return "video";
+    if (audioExtension.test(pathname) || audioExtension.test(filename)) return "audio";
+    if (videoExtension.test(pathname) || videoExtension.test(filename)) return "video";
+    return !type || ["application/octet-stream", "binary/octet-stream", "application/ogg",
+      "application/mp4"].includes(type) ? playerKind : "";
   },
   playbackFragment(url, kind, status, headers = [], hasManifest = false) {
-    if (kind !== "video") return false;
-    let path, parsed;
-    try { parsed = new URL(url); path = decodeURIComponent(parsed.pathname).toLowerCase(); }
-    catch (_) { return true; }
-    if (/(?:^|[\/._-])(?:segment|chunk|frag|part)(?:[\/._-]|[0-9]|$)/.test(path))
+    if (!["video", "audio"].includes(kind)) return false;
+    const parsed = new URL(url);
+    let filename = parsed.pathname.split("/").pop();
+    try { filename = decodeURIComponent(filename); } catch (_) {}
+    if (/(?:^|[._-])(?:segment|chunk|frag|part|init)(?:[._-]|[0-9]|$)/i.test(filename))
       return true;
-    if (status === 206 || headers.some(header =>
-        header.name.toLowerCase() === "content-range")) {
-      // A standalone MP4/WebM often plays via byte ranges. Do not confuse it
-      // with a manifest segment or a URL that names one specific range.
-      return hasManifest || !/\.(mp4|webm|ogv|ogg|mov|m4v|mkv|avi)$/.test(path) ||
-        [...parsed.searchParams.keys()].some(key => /^(range|bytes|bytestart|byteend|start|end|sq)$/i.test(key)) ||
-        this.mediaSize(kind, status, headers) === 0;
+    if ([...parsed.searchParams.keys()].some(key =>
+        /^(range|bytes|bytestart|byteend|sq)$/i.test(key))) return true;
+    if (status === 206) {
+      // Content-Range gives the full resource size for ordinary HTTP seeking.
+      // Numbered fragments and range-addressed URLs are handled above.
+      return hasManifest || this.mediaSize(kind, status, headers) === 0;
     }
-    const length = headers.find(header =>
-      header.name.toLowerCase() === "content-length")?.value;
-    return hasManifest && /^[0-9]+$/.test(length || "") &&
-      Number(length) < 512 * 1024;
+    const length = this.mediaSize(kind, status, headers);
+    return hasManifest && length > 0 && length < 512 * 1024;
   },
   mediaSize(kind, status, headers = []) {
-    if (kind !== "video") return 0;
+    if (!["video", "audio"].includes(kind)) return 0;
     let value;
     if (status === 206) {
       const range = headers.find(h => h.name.toLowerCase() === "content-range")?.value;
-      const parts = /^bytes ([0-9]+)-([0-9]+)\/([0-9]+)$/i.exec(range || "");
+      const parts = /^bytes\s+([0-9]+)-([0-9]+)\/([0-9]+)$/i.exec(range?.trim() || "");
       if (!parts || Number(parts[1]) > Number(parts[2]) ||
           Number(parts[2]) >= Number(parts[3])) return 0;
       value = Number(parts[3]);
     } else if (status === 200) {
-      value = Number(headers.find(h => h.name.toLowerCase() === "content-length")?.value);
+      const length = headers.find(h => h.name.toLowerCase() === "content-length")?.value;
+      if (/^[0-9]+$/.test(length?.trim() || "")) value = Number(length);
     }
     return Number.isSafeInteger(value) && value > 0 ? value : 0;
   },

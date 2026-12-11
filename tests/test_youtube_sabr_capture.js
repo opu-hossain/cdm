@@ -58,7 +58,7 @@ for (const file of process.argv.slice(2)) {
   const opus = capture.parseRequest(makeRequest([
     ...bytes(5, [1, 2, 3]), ...format(16, 251),
     ...format(17, 401), ...context(Array(90).fill(7))]));
-  assert.ok(capture.select(opus, 401));
+  assert.equal(capture.select(opus, 401).audioItag, 251);
   assert.equal(capture.select(capture.parseRequest(makeRequest([
     ...bytes(5, [1]), ...format(16, 251),
     ...context(Array(90).fill(7))])), 401), null,

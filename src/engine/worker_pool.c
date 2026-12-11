@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "../utils/log.h"
 #include "../utils/redact.h"
@@ -219,11 +220,30 @@ typedef struct {
   uint32_t download_id;
   bool truncated; // stopped early due to rebalance shrink
   bool range_invalidated;
+  bool range_header_seen, range_header_valid;
+  long response_status;
 } WorkerContext;
 
 static bool worker_stop_requested(const WorkerContext *ctx) {
   return (ctx->cancel_flag && atomic_load(ctx->cancel_flag)) ||
          (ctx->pause_flag && atomic_load(ctx->pause_flag));
+}
+
+static bool range_header_matches(const WorkerContext *ctx, const char *value,
+                                 size_t length) {
+  while (length && (*value == ' ' || *value == '\t')) {
+    value++;
+    length--;
+  }
+  while (length && memchr(" \t\r\n", value[length - 1], 4))
+    length--;
+  char expected[96];
+  int n = snprintf(expected, sizeof(expected), "bytes %llu-%llu/%llu",
+                   (unsigned long long)(ctx->range.start + ctx->range.resume_offset),
+                   (unsigned long long)ctx->range.end,
+                   (unsigned long long)ctx->request_ctx->required_range_total);
+  return n > 0 && (size_t)n < sizeof(expected) && length == (size_t)n &&
+         strncasecmp(value, expected, length) == 0;
 }
 
 static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
@@ -236,12 +256,23 @@ static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
     memcpy(line, data, length);
     line[length] = '\0';
     long status = 0;
-    if (sscanf(line, "HTTP/%*s %ld", &status) == 1 && status == 200 &&
+    (void)sscanf(line, "HTTP/%*s %ld", &status);
+    ctx->response_status = status;
+    ctx->range_header_seen = false;
+    ctx->range_header_valid = false;
+    if (status == 200 &&
         ctx->request_ctx && ctx->request_ctx->if_range &&
         !ctx->range.whole_file) {
       ctx->range_invalidated = true;
       return 0; // Stop before the full response can overwrite partial data.
     }
+  }
+  if (ctx->request_ctx && ctx->request_ctx->required_range_total &&
+      ctx->response_status == 206 && total >= 14 &&
+      strncasecmp(data, "Content-Range:", 14) == 0) {
+    ctx->range_header_valid =
+        !ctx->range_header_seen && range_header_matches(ctx, data + 14, total - 14);
+    ctx->range_header_seen = true;
   }
   return total;
 }
@@ -259,6 +290,14 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
 
   if (worker_stop_requested(ctx)) {
     return 0;
+  }
+
+  if (ctx->request_ctx && ctx->request_ctx->required_range_total) {
+    uint64_t length =
+        ctx->range.end - ctx->range.start - ctx->range.resume_offset + 1;
+    if (ctx->response_status != 206 || !ctx->range_header_valid ||
+        total > length - atomic_load(&ctx->bytes_done))
+      return 0;
   }
 
   if (!bandwidth_acquire((uint64_t)total, ctx->cancel_flag, ctx->pause_flag))
@@ -355,6 +394,10 @@ static void run_one_segment(WorkerContext *ctx) {
     if (ctx->request_ctx->referrer && ctx->request_ctx->referrer[0])
       curl_easy_setopt(curl, CURLOPT_REFERER, ctx->request_ctx->referrer);
     headers = curl_client_build_headers(ctx->request_ctx->extra_headers);
+    if (ctx->request_ctx->required_range_total && !headers) {
+      curl_easy_cleanup(curl);
+      return;
+    }
     if (!ctx->range.whole_file && ctx->request_ctx->if_range &&
         ctx->request_ctx->if_range[0]) {
       char header[sizeof(((FileInfo *)0)->etag) + sizeof("If-Range: ")];
@@ -414,6 +457,8 @@ static void run_one_segment(WorkerContext *ctx) {
                 (ctx->range.whole_file ||
                  (ctx->total_workers == 1 && intended_write_offset == 0));
   bool http_ok = (http_status == 206 || ok_200);
+  if (ctx->request_ctx && ctx->request_ctx->required_range_total)
+    http_ok = http_status == 206 && ctx->range_header_valid;
   bool exact_bytes = ctx->range.unknown_size ||
                      atomic_load(&ctx->bytes_done) == expected_bytes;
 

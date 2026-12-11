@@ -32,6 +32,21 @@ def main(driver):
         b'#EXT-X-KEY:METHOD=AES-128,URI="key",IV=0x1\n'
         b'#EXT-X-MAP:URI="encrypted-init.mp4"\n#EXT-X-KEY:METHOD=NONE\n'
         b'#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n')
+    bodies["/rolling.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+        b"#EXTINF:1,\nslow.ts\n#EXTINF:1,\nfast.ts\n"
+        b"#EXTINF:1,\nrelease.ts\n#EXT-X-ENDLIST\n")
+    bodies.update({"/slow.ts": b"slow", "/fast.ts": b"fast", "/release.ts": b"release"})
+    release_slow = threading.Event()
+    range_assets = ("/ranged.ts", "/wrong-range.ts", "/ignores-range.ts")
+    large_body = b"A" * (1024 * 1024) + b"B" * (1024 * 1024)
+    for asset in range_assets:
+        bodies[asset] = large_body
+        bodies[asset + ".m3u8"] = (
+            f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n"
+            f"#EXTINF:1,\n{asset}\n#EXT-X-ENDLIST\n"
+        ).encode()
+    ranges_seen = {}
+    both_ranges_started = threading.Event()
     counts = {}
     fail = set()
     truncate = set()
@@ -59,7 +74,40 @@ def main(driver):
             if body is None or broken:
                 self.send_error(503 if broken else 404)
                 return
+            if not head and self.path == "/slow.ts" and not release_slow.wait(5):
+                self.send_error(503)
+                return
             validator = '"' + hashlib.sha256(body).hexdigest() + '"'
+            range_request = self.headers.get("Range")
+            if not head and range_request and self.path in range_assets:
+                assert self.headers.get("If-Match") == validator
+                assert self.headers.get("If-Range") == validator
+                start, end = map(int, range_request.removeprefix("bytes=").split("-"))
+                with lock:
+                    requested = ranges_seen.setdefault(self.path, set())
+                    requested.add((start, end))
+                    if self.path == "/ranged.ts" and len(requested) == 2:
+                        both_ranges_started.set()
+                if self.path == "/ranged.ts" and not both_ranges_started.wait(5):
+                    self.send_error(503)
+                    return
+                if self.path == "/ignores-range.ts":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Length", str(end - start + 1))
+                returned_start = start + (self.path == "/wrong-range.ts" and start == 0)
+                self.send_header("Content-Range", f"bytes {returned_start}-{end}/{len(body)}")
+                self.end_headers()
+                payload = (body[start:end + 1] if returned_start == start
+                           else b"Z" * (end - start + 1))
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             if not head and self.path in {"/a.ts", "/b.ts", "/init.mp4", "/encrypted.ts", "/encrypted-init.mp4"}:
                 if self.headers.get("If-Match") != validator:
                     self.send_error(412)
@@ -67,9 +115,13 @@ def main(driver):
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("ETag", '"' + hashlib.sha256(body).hexdigest() + '"')
+            if self.path in range_assets:
+                self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             if not head:
                 self.wfile.write(body[:2] if self.path in truncate else body)
+                if self.path == "/release.ts":
+                    release_slow.set()
 
         def do_HEAD(self): self.respond(True)
         def do_GET(self): self.respond(False)
@@ -90,9 +142,9 @@ def main(driver):
             config = root / "config.toml"
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 1\n")
 
-            def run(manifest, folder, control=None):
+            def run(manifest, folder, control=None, filename="output.ts"):
                 folder.mkdir(exist_ok=True)
-                dest = folder / "output.ts"
+                dest = folder / filename
                 result = subprocess.run([driver, url + manifest, str(dest),
                                          str(folder / "db.sqlite"), str(config)] + ([control] if control else []),
                                         env={**os.environ, "DOWNLOADMGR_ROOT": str(root)},
@@ -167,6 +219,19 @@ def main(driver):
             fail.clear()
             rc, dest = run("/simple.m3u8", root / "protect")
             assert rc == -3 and dest.read_bytes() == b"user replacement"
+            config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 2\n")
+            rc, dest = run("/rolling.m3u8", root / "rolling")
+            assert rc == 0, "a free connection did not start the next segment"
+            assert dest.read_bytes() == b"slowfastrelease"
+            config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 3\n")
+            for asset in range_assets:
+                rc, dest = run(asset + ".m3u8", root / asset[1:])
+                assert rc == 0 and dest.read_bytes() == bodies["/a.ts"] + large_body, asset
+                halfway = len(large_body) // 2
+                assert ranges_seen.get(asset) == {(0, halfway - 1),
+                                                   (halfway, len(large_body) - 1)}, asset
+                assert counts[asset] == (2 if asset == "/ranged.ts" else 3), counts
+
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 4\n")
             rc, dest = run("/map.m3u8", root / "parallel")
             assert rc == 0 and dest.read_bytes() == bodies["/init.mp4"] + bodies["/a.ts"] + bodies["/b.ts"]
@@ -209,6 +274,14 @@ def main(driver):
                 assert not dest.exists(), "TS retained after successful remux"
                 assert not Path(str(dest) + ".hlsparts").exists()
                 assert not Path(str(dest) + ".hlsstate").exists()
+
+                folder = root / "named-mp4"
+                rc, dest = run("/remux.m3u8", folder, filename="My video.mp4")
+                assert rc == 0 and dest.read_bytes()[4:8] == b"ftyp"
+                with sqlite3.connect(folder / "db.sqlite") as db:
+                    assert db.execute("select dest_path from downloads").fetchone()[0] == str(dest)
+                rc, dest = run("/simple.m3u8", root / "invalid-mp4", filename="Broken.mp4")
+                assert rc != 0 and dest.read_bytes() == b"", "TS bytes in an MP4 destination"
             else:
                 print("SKIP: real ffmpeg remux fixture (ffmpeg missing)")
             rc, dest = run("/live.m3u8", root / "live")

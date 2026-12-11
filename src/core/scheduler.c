@@ -312,6 +312,7 @@ void scheduler_tick(void) {
     if (next_dl != NULL) {
       next_dl->transfer_metrics =
           (DownloadTransferMetrics){.eta_seconds = UINT64_MAX};
+      next_dl->estimated_total_size = 0;
       next_dl->status = DOWNLOAD_ACTIVE;
       next_dl->worker_owned = true;
       next_dl->next_retry_at = 0; // not needed once running
@@ -440,9 +441,11 @@ void scheduler_report_progress(void) {
                        ? UINT64_MAX
                        : tray_total + snaps[i].total_size;
     if (have_time) {
+      uint64_t eta_total = snaps[i].total_size;
+      if (!eta_total && snaps[i].estimated_total_size > snaps[i].bytes_downloaded)
+        eta_total = snaps[i].estimated_total_size;
       DownloadTransferMetrics metrics = scheduler_advance_transfer_metrics(
-          snaps[i].transfer_metrics, snaps[i].bytes_downloaded,
-          snaps[i].total_size, now_ms);
+          snaps[i].transfer_metrics, snaps[i].bytes_downloaded, eta_total, now_ms);
       queue_manager_set_transfer_metrics(snaps[i].id, metrics);
     }
     float progress = 0.0f;

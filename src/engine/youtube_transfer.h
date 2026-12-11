@@ -31,6 +31,11 @@ typedef struct {
   bool initialized, has_segment, has_end;
 } YoutubeTrackState;
 
+/* Project the combined size from each track's completed and final segment
+ * numbers. Returns zero until both tracks have usable samples. */
+uint64_t youtube_estimate_total_size(const YoutubeTrackState *video,
+                                     const YoutubeTrackState *audio);
+
 /* Append only complete, ordered media segments. On malformed or incomplete
  * responses, both files and state roll back to their starting offsets. */
 bool youtube_process_ump(const unsigned char *data, size_t length,

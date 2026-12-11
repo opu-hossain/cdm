@@ -1,5 +1,6 @@
 #include "../src/platform/ipc_socket.h"
 #include "../src/core/queue_manager.h"
+#include "../src/core/scheduler.h"
 #include "../src/persistence/db.h"
 #include "../src/platform/thread.h"
 #include "../src/utils/log.h"
@@ -237,7 +238,7 @@ Test(ipc, youtube_browser_session_stays_in_memory_and_requires_refresh) {
   const char *json = "{\"request_id\":\"yt-session\","
       "\"url\":\"https://www.youtube.com/watch?v=fixture1234\","
       "\"kind\":\"video\",\"youtube_itag\":401,"
-      "\"youtube_height\":2160,"
+      "\"youtube_height\":2160,\"total_bytes\":123456,"
       "\"youtube_sabr_url\":\"https://rr1.googlevideo.com/videoplayback?sabr=1\","
       "\"youtube_request\":\"AQIDBA==\"}";
   MsgHeader header = {.length = (uint32_t)strlen(json),
@@ -257,6 +258,36 @@ Test(ipc, youtube_browser_session_stays_in_memory_and_requires_refresh) {
   cr_assert(download->requires_browser_context);
   cr_assert_not_null(download->request);
   cr_assert_str_eq(download->request->youtube_request_b64, "AQIDBA==");
+  cr_assert_eq(download->browser_expected_size, 123456);
+
+  // Model the first bytes arriving before the SABR response has finished.
+  queue_manager_update_status(response.id, DOWNLOAD_ACTIVE);
+  scheduler_report_progress();
+  IpcBrowserProgress initial = {0};
+  cr_assert_eq(ipc_browser_subscribe_progress(client, response.id, &initial), 0);
+  cr_assert_eq(ipc_send_subscribe_v2(client), 0);
+  const MsgHeader barrier = {.length = 0, .type = MSG_LIST};
+  uint32_t ignored_count = 0;
+  cr_assert_eq(ipc_write_exact(client, &barrier, sizeof(barrier)), 0);
+  cr_assert_eq(ipc_read_exact(client, &ignored_count, sizeof(ignored_count)), 0);
+  atomic_store(&download->bytes_downloaded, 1234);
+  dm_thread_sleep_ms(5);
+  scheduler_report_progress();
+  MsgHeader update = {0};
+  IpcProgressV2 progress = {0};
+  cr_assert_eq(ipc_read_exact(client, &update, sizeof(update)), 0);
+  cr_assert_eq(update.type, MSG_STATUS_EVENT_V2);
+  cr_assert_eq(update.length, sizeof(progress));
+  cr_assert_eq(ipc_read_exact(client, &progress, sizeof(progress)), 0);
+  cr_assert_eq(progress.download_id, response.id);
+  cr_assert_eq(progress.bytes_received, 1234);
+  cr_assert_eq(progress.total_bytes, 0);
+  cr_assert_float_eq(progress.progress, 1234.0f / 123456.0f, 0.0001f);
+  cr_assert_gt(progress.speed_bps, 0);
+  cr_assert_gt(progress.eta_seconds, 0);
+  cr_assert_neq(progress.eta_seconds, UINT64_MAX);
+
+  queue_manager_update_status(response.id, DOWNLOAD_PAUSED);
   queue_manager_remove(response.id);
   cr_assert_eq(db_restore_queue(), 0);
   download = queue_manager_find_by_id(response.id);

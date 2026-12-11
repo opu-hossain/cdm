@@ -38,7 +38,7 @@ Local Arch-host CPack generation produced DEB and RPM files with the expected
 installed file list, including `cdm-gui`. These are smoke artifacts, not
 target-distro release validation: the Arch-host DEB lacks automatically
 discovered non-GUI runtime dependencies, and the RPM auto-requires this host's
-glibc/libxml versions. The release workflows build on Ubuntu 24.04 and Fedora 44
+glibc/libxml versions. The release workflows build on Ubuntu 24.04 and Fedora 45
 respectively; inspect and install those outputs on their target systems before
 publishing.
 

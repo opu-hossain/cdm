@@ -36,6 +36,7 @@ cosign.key
 
 # Test scratch output
 docs/ui/verification/
+/tmp/
 
 # Local task notes
 AGENT_TASK.md

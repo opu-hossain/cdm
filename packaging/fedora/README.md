@@ -7,16 +7,17 @@ source tarball. `build-srpm.sh` produces the source RPM that COPR consumes.
 
 ```sh
 sudo dnf install copr-cli rpm-build
-copr-cli create cdm --chroot fedora-44-x86_64 --chroot fedora-44-aarch64
+copr-cli create cdm --chroot fedora-45-x86_64 --chroot fedora-45-aarch64
 ```
 
 Add an API token to `~/.config/copr` (see `man copr-cli`).
+For an existing project, enable the Fedora 45 chroots in COPR project settings.
 
 ## Build a release
 
 ```sh
-./packaging/fedora/build-srpm.sh
-copr-cli build cdm dist/cdm-0.3.1-0.1.rc1.fc44.srcrpm
+srpm="$(./packaging/fedora/build-srpm.sh)"
+copr-cli build cdm "$srpm"
 ```
 
 COPR can also build directly from the repository:
