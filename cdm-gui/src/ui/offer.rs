@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use gpui_kit::base::Disableable;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -143,19 +144,19 @@ impl OfferView {
         let audio_tracks = tracks.map(|info| info.audio.as_slice()).unwrap_or(&[]);
         let subtitle_tracks = tracks.map(|info| info.subtitles.as_slice()).unwrap_or(&[]);
         let video = Self::new_select(
-            &track_choices(video_tracks, "Automatic quality"),
+            &track_choices(video_tracks, None),
             &model.selection.video,
             window,
             cx,
         );
         let audio = Self::new_select(
-            &track_choices(audio_tracks, "Automatic audio"),
+            &track_choices(audio_tracks, Some("Default audio")),
             &model.selection.audio,
             window,
             cx,
         );
         let subtitle = Self::new_select(
-            &track_choices(subtitle_tracks, "No subtitles"),
+            &track_choices(subtitle_tracks, Some("No subtitles")),
             &model.selection.subtitle,
             window,
             cx,
@@ -331,15 +332,7 @@ impl OfferView {
                     let media_pending = std::mem::take(&mut self.model.media_pending);
                     self.selects_dirty = true;
                     match result {
-                        Ok(info) => {
-                            if let Some(filename) = &info.filename {
-                                self.model.apply_suggested_filename(filename);
-                            }
-                            self.model.media_info = Some(info);
-                            if media_pending {
-                                self.model.error = None;
-                            }
-                        }
+                        Ok(info) => self.model.apply_media_info(info),
                         Err(_) if media_pending => {
                             self.model.media_failed = true;
                             self.model.error = Some(
@@ -377,9 +370,9 @@ impl OfferView {
         ] {
             let tracks = self.tracks(kind);
             let automatic = match kind {
-                OfferTrackKind::Video => "Automatic quality",
-                OfferTrackKind::Audio => "Automatic audio",
-                OfferTrackKind::Subtitle => "No subtitles",
+                OfferTrackKind::Video => None,
+                OfferTrackKind::Audio => Some("Default audio"),
+                OfferTrackKind::Subtitle => Some("No subtitles"),
             };
             let choices = track_choices(tracks, automatic);
             let selected_id = match kind {
@@ -429,13 +422,14 @@ impl OfferView {
             .selected_index(cx)
             .map(|index| index.row)
             .unwrap_or(0);
-        if row == 0 {
+        let offset = usize::from(!matches!(kind, OfferTrackKind::Video));
+        let Some(track_row) = row.checked_sub(offset) else {
             return String::new();
-        }
+        };
         self.tracks(kind)
             .iter()
             .filter(|track| track.supported)
-            .nth(row - 1)
+            .nth(track_row)
             .map(|track| track.id.clone())
             .unwrap_or_default()
     }
@@ -646,8 +640,7 @@ impl OfferView {
             .child(Label::new("Review download").text_xl().font_semibold())
             .child(
                 Label::new(match self.model.media_kind {
-                    BrowserMediaKind::Hls => "HLS streaming video",
-                    BrowserMediaKind::Dash => "DASH streaming video",
+                    BrowserMediaKind::Hls | BrowserMediaKind::Dash => "Streaming video",
                     BrowserMediaKind::Video => "Direct video",
                     _ => "Browser download",
                 })
@@ -702,15 +695,16 @@ impl OfferView {
             BrowserMediaKind::Hls | BrowserMediaKind::Dash
         ) {
             let variants = self.tracks(OfferTrackKind::Video);
-            form = form.child(
-                Field::new().label("Video quality").child(
-                    Select::new(&self.video)
-                        .id("offer-video")
-                        .accessibility_label("Video quality")
-                        .w_full()
-                        .disabled(variants.is_empty()),
-                ),
-            );
+            if variants.iter().any(|track| track.supported) {
+                form = form.child(
+                    Field::new().label("Video quality").child(
+                        Select::new(&self.video)
+                            .id("offer-video")
+                            .accessibility_label("Video quality")
+                            .w_full(),
+                    ),
+                );
+            }
             let audio = self.tracks(OfferTrackKind::Audio);
             if !audio.is_empty() {
                 form = form.child(
@@ -757,6 +751,7 @@ impl OfferView {
                         .label("Download")
                         .primary()
                         .loading(self.model.submitting || self.model.media_pending)
+                        .disabled(self.model.media_failed)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                 ),
         )
@@ -767,12 +762,20 @@ impl OfferView {
         let canceled = self.model.is_canceled();
         let received = self.model.bytes_received();
         let total = self.model.total_bytes();
+        let fraction = self.model.progress_fraction();
+        let percent = fraction.clamp(0.0, 1.0) * 100.0;
         let amount = if total > 0 {
             format!(
                 "{} of {} ({:.0}%)",
                 format_bytes(received),
                 format_bytes(total),
-                self.model.progress_fraction().clamp(0.0, 1.0) * 100.0
+                percent
+            )
+        } else if fraction >= 0.0 && !self.model.is_done() {
+            format!(
+                "{} downloaded (about {:.0}%)",
+                format_bytes(received),
+                percent
             )
         } else {
             format!("{} downloaded", format_bytes(received))
@@ -790,8 +793,25 @@ impl OfferView {
         } else {
             "Downloading"
         };
+        let transferring = !self.model.is_done()
+            && !self.model.is_stopped()
+            && !self.model.is_finishing()
+            && !self.cancel_pending;
         let eta = self.model.eta_seconds();
+        let speed = self.model.speed_bps();
+        let remaining = if self.model.is_done() {
+            format_eta(0)
+        } else if !transferring {
+            "—".into()
+        } else if eta != UNKNOWN_ETA {
+            format_eta(eta)
+        } else if speed == 0 {
+            "Estimating…".into()
+        } else {
+            "Unavailable".into()
+        };
         let mut body = v_flex()
+            .w_full()
             .gap_3()
             .child(
                 Label::new(title)
@@ -811,41 +831,37 @@ impl OfferView {
             })
             .child(Label::new(self.model.filename.clone()))
             .when(!canceled, |this| {
-                this.child(Label::new(amount).text_sm().text_color(muted))
-                    .child(
-                        Progress::new("offer-progress")
-                            .xsmall()
-                            .value(self.model.progress_fraction().clamp(0.0, 1.0) * 100.0)
-                            .loading(
-                                total == 0
-                                    && !self.cancel_pending
-                                    && !self.model.is_done()
-                                    && !self.model.is_stopped(),
-                            )
-                            .accessibility_label("Download progress"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .child(
-                                Label::new(format!(
-                                    "Speed · {}/s",
-                                    format_bytes(self.model.speed_bps())
-                                ))
+                this.child(
+                    Label::new(amount)
+                        .id("offer-transfer-amount")
+                        .text_sm()
+                        .text_color(muted),
+                )
+                .child(
+                    Progress::new("offer-progress")
+                        .xsmall()
+                        .value(percent)
+                        .loading(fraction < 0.0 && transferring)
+                        .accessibility_label("Download progress"),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_4()
+                    .when(transferring, |this| {
+                        this.child(
+                            Label::new(format!("Speed · {}/s", format_bytes(speed)))
                                 .text_sm()
                                 .text_color(muted),
-                            )
-                            .child(
-                                Label::new(if eta == UNKNOWN_ETA {
-                                    "Time remaining · unknown".into()
-                                } else {
-                                    format!("Time remaining · {}", format_eta(eta))
-                                })
-                                .text_sm()
-                                .text_color(muted),
-                            ),
-                    )
-            });
+                        )
+                    })
+                    .child(
+                        Label::new(format!("Time remaining · {remaining}"))
+                            .id("offer-eta")
+                            .text_sm()
+                            .text_color(muted),
+                    ),
+            );
         if !canceled
             && let Some(error) = self
                 .model
@@ -1062,12 +1078,14 @@ mod tests {
                     OfferTrack {
                         id: "v0.100".into(),
                         label: "720p".into(),
+                        height: 720,
                         supported: true,
                         ..OfferTrack::default()
                     },
                     OfferTrack {
                         id: "v1.200".into(),
                         label: "1080p".into(),
+                        height: 1080,
                         supported: true,
                         ..OfferTrack::default()
                     },
@@ -1168,9 +1186,27 @@ mod tests {
     #[gpui_kit::test]
     fn select_confirm_maps_to_the_stable_track_id(cx: &mut TestAppContext) {
         let (view, cx) = add_window(cx);
+        view.update(cx, |view, cx| {
+            let mut info = view.model.media_info.clone().unwrap();
+            info.selection.video = "v0.100".into();
+            info.mp4_output = true;
+            let mut duplicate = info.variants[1].clone();
+            duplicate.id = "v2.300".into();
+            duplicate.bandwidth = 1;
+            info.variants.push(duplicate);
+            view.sender.send(OfferEvent::MediaInfo(Ok(info))).unwrap();
+            view.pump_events();
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.model.selection.video, "v0.100");
+            assert_eq!(view.model.filename, "master.mp4");
+            assert_eq!(view.tracks(OfferTrackKind::Video).len(), 2);
+        });
         view.update_in(cx, |view, window, cx| {
             view.video.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(2)), window, cx);
+                state.set_selected_index(Some(IndexPath::new(0)), window, cx);
                 cx.emit(SelectEvent::Confirm(Some("1080p".to_string())));
             });
         });
@@ -1232,6 +1268,99 @@ mod tests {
             ] {
                 assert!(window.try_find(id).is_none(), "{id} is still visible");
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn browser_offer_keeps_eta_visible_through_transfer_states(cx: &mut TestAppContext) {
+        let (view, cx) = add_window(cx);
+        view.update(cx, |view, cx| {
+            view.model.download_id = 1;
+            view.model.phase = OfferPhase::Progress;
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("offer-eta").value(),
+                Some("Time remaining · Estimating…")
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.model.apply_rich_progress(crate::ipc::EventProgressV2 {
+                download_id: 1,
+                status: "Downloading".into(),
+                bytes_received: 400,
+                speed_bps: 200,
+                eta_seconds: UNKNOWN_ETA,
+                progress: -1.0,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("offer-eta").value(),
+                Some("Time remaining · Unavailable")
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.model.media_kind = BrowserMediaKind::Video;
+            view.model.offer.total_bytes = 1000;
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("offer-eta").value(),
+                Some("Time remaining · 00:03")
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.model.offer.total_bytes = 0;
+            view.model.apply_rich_progress(crate::ipc::EventProgressV2 {
+                download_id: 1,
+                status: "Downloading".into(),
+                bytes_received: 500,
+                speed_bps: 250,
+                eta_seconds: 2,
+                progress: -1.0,
+                ..Default::default()
+            });
+            assert_eq!(view.model.total_bytes(), 0);
+            assert_eq!(view.model.progress_fraction(), 0.5);
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            let progress = window.find("offer-progress");
+            assert!(progress.visible());
+            assert!(progress.bounds().size.width > px(100.0));
+            assert_eq!(
+                window.find("offer-transfer-amount").value(),
+                Some("500 B downloaded (about 50%)")
+            );
+            assert_eq!(
+                window.find("offer-eta").value(),
+                Some("Time remaining · 00:02")
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.model.apply_legacy_progress(BrowserProgress {
+                download_id: 1,
+                status: "FINISHING".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("offer-transfer-title").value(),
+                Some("Finishing file")
+            );
+            assert_eq!(window.find("offer-eta").value(), Some("Time remaining · —"));
         });
     }
 

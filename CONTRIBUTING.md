@@ -25,7 +25,7 @@ ctest --preset dev
 
 The `dev` preset is `CMAKE_BUILD_TYPE=Debug`, `BUILD_TESTING=ON`, and `DOWNLOADMGR_BUILD_RUST_GUI=ON`. `cmake --preset core` builds the C core without a Rust toolchain; `cmake --preset package` matches release packaging. Project warnings are on by default and can be disabled with `-DDOWNLOADMGR_ENABLE_WARNINGS=OFF`. GCC and Clang builds accept `-DDOWNLOADMGR_SANITIZER=address`, `undefined`, or `thread`.
 
-The C build produces the daemon, CLI, browser popup, and native messaging host without Cargo. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB, RPM, and Arch packages enable this option.
+The C build produces the daemon, CLI, and native messaging host without Cargo. The desktop and browser offer windows use the Rust client. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB, RPM, and Arch packages enable this option.
 
 The executable is `build/cdm`; the native messaging host is `build/cdm_native_host`; the desktop client, when enabled, is `build/cdm-gui`. To install from source using the configured prefix:
 
@@ -33,7 +33,7 @@ The executable is `build/cdm`; the native messaging host is `build/cdm_native_ho
 cmake --install build --prefix /usr/local
 ```
 
-The XDG autostart entry is installed under `/etc/xdg/autostart`, so a system-wide install may require elevated privileges. See [daemon startup](docs/daemon-autostart.md).
+The XDG autostart entry is installed under `/etc/xdg/autostart`, so a system-wide install may require elevated privileges. A direct Linux install stops daemons running from the target `cdm` path and waits for them before copying files. The next normal launch starts the updated daemon. `DESTDIR` staging skips the shutdown. See [daemon startup](docs/daemon-autostart.md).
 
 ## Desktop client checks
 
@@ -66,7 +66,10 @@ Use `./scripts/cdm-release bump rc [N]`, `bump rcreset`, `bump stable`, or
 manifest, `install.sh`, browser manifest versions, the Cargo metadata, current
 version references in the README and contribution guide, and the checklist, and
 adds a section to [CHANGELOG.md](CHANGELOG.md) for the new version. Older
-changelog sections and historical release notes are never rewritten. Browser
+changelog sections are preserved. GitHub release notes list the commits since
+the previous release tag on the first-parent history, including release
+candidates. Preview them with `python3 -B scripts/release-commits.py <tag>`
+from a full checkout. Browser
 manifests use four numeric components (`MAJOR.MINOR.PATCH.RC`, with `0` for
 stable); package metadata and tags carry the SemVer RC form. A version change
 resets release checklist boxes so each candidate is verified separately. Review

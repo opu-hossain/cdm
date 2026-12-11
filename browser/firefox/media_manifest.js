@@ -2,6 +2,7 @@
 // URLs never leave the caller's memory; public track records contain no URLs.
 globalThis.CdmMediaManifest = (() => {
   const MAX_BYTES = 1024 * 1024;
+  const MAX_REFERENCES = 4096;
   const LIMITS = Object.freeze({video: 32, audio: 16, subtitle: 16});
 
   function text(value, limit = 256) {
@@ -54,22 +55,6 @@ globalThis.CdmMediaManifest = (() => {
     } catch (_) { return ""; }
   }
 
-  function responseSize(kind, status, headers = []) {
-    if (kind !== "video") return 0;
-    if (status === 206) {
-      const value = headers.find(header =>
-        String(header.name || "").toLowerCase() === "content-range")?.value || "";
-      const match = /^bytes\s+([0-9]+)-([0-9]+)\/([0-9]+)$/i.exec(value.trim());
-      if (!match) return 0;
-      const start = integer(match[1]), end = integer(match[2]), total = integer(match[3]);
-      return total > 0 && start <= end && end < total ? total : 0;
-    }
-    if (status !== 200) return 0;
-    const value = headers.find(header =>
-      String(header.name || "").toLowerCase() === "content-length")?.value || "";
-    return /^[0-9]+$/.test(value.trim()) ? integer(value) : 0;
-  }
-
   function attributes(line) {
     const result = Object.create(null);
     const pattern = /([A-Z0-9-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^,\s>]+))/gi;
@@ -81,7 +66,7 @@ globalThis.CdmMediaManifest = (() => {
   function quality(width, height, bandwidth) {
     if (height) return `${height}p`;
     if (width) return `${width}px wide`;
-    return bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : "Automatic";
+    return bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : "Video";
   }
 
   function boundedPush(tracks, type, track) {
@@ -89,30 +74,45 @@ globalThis.CdmMediaManifest = (() => {
     tracks[type].push(track);
   }
 
-  function inspectHls(source) {
+  function inspectHls(source, references, variants) {
     const lines = source.replace(/^\uFEFF/, "").split(/\r?\n/);
     const tracks = {video: [], audio: [], subtitle: []};
     let isManifest = false, pendingVideo = null, encrypted = false;
+    let hasSegments = false, ended = false, pendingSegment = false;
     for (const raw of lines) {
       const line = raw.trim();
       if (!line) continue;
       if (line === "#EXTM3U") { isManifest = true; continue; }
-      if (line.startsWith("#EXT-X-KEY:") && !/METHOD=NONE/i.test(line)) encrypted = true;
-      if (line.startsWith("#EXT-X-SESSION-KEY:") && !/METHOD=NONE/i.test(line)) encrypted = true;
+      if (line.startsWith("#EXTINF:")) {
+        hasSegments = true;
+        pendingSegment = true;
+      }
+      if (line.startsWith("#EXT-X-MAP:")) {
+        const map = attributes(line.slice(line.indexOf(":") + 1));
+        if (map.URI && references.length < MAX_REFERENCES) references.push(map.URI);
+      }
+      if (line === "#EXT-X-ENDLIST") ended = true;
+      if (line.startsWith("#EXT-X-KEY:") || line.startsWith("#EXT-X-SESSION-KEY:")) {
+        const key = attributes(line.slice(line.indexOf(":") + 1));
+        if (key.METHOD !== "NONE" && (key.METHOD !== "AES-128" ||
+            (key.KEYFORMAT && key.KEYFORMAT !== "identity"))) encrypted = true;
+      }
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const attr = attributes(line.slice(line.indexOf(":") + 1));
         const bandwidth = integer(attr.BANDWIDTH);
         const resolution = /^([0-9]+)x([0-9]+)$/i.exec(attr.RESOLUTION || "");
-        pendingVideo = {bandwidth, width: integer(resolution?.[1] || ""),
+        pendingVideo = {bandwidth, audioGroup: text(attr.AUDIO || "", 128), width: integer(resolution?.[1] || ""),
           height: integer(resolution?.[2] || ""), codecs: text(attr.CODECS || "", 256)};
         continue;
       }
       if (line.startsWith("#EXT-X-MEDIA:")) {
         const attr = attributes(line.slice(line.indexOf(":") + 1));
+        if (attr.URI && references.length < MAX_REFERENCES) references.push(attr.URI);
         const type = attr.TYPE === "AUDIO" ? "audio" :
           attr.TYPE === "SUBTITLES" ? "subtitle" : "";
         if (!type || !attr.URI) continue;
         const ordinal = tracks[type].length;
+        if (type === "audio" && ordinal < LIMITS.audio) variants.set(`a${ordinal}`, attr.URI);
         boundedPush(tracks, type, {id: `${type === "audio" ? "a" : "s"}${ordinal}`,
           ordinal, name: text(attr.NAME || "", 128), language: text(attr.LANGUAGE || "", 32),
           channels: text(attr.CHANNELS || "", 32), group: text(attr["GROUP-ID"] || "", 128),
@@ -121,16 +121,24 @@ globalThis.CdmMediaManifest = (() => {
       }
       if (line.startsWith("#")) continue;
       if (pendingVideo) {
+        if (references.length < MAX_REFERENCES) references.push(line);
         const ordinal = tracks.video.length;
         const track = {id: `v${ordinal}.${pendingVideo.bandwidth}`, ordinal,
           ...pendingVideo};
+        if (ordinal < LIMITS.video) variants.set(track.id, line);
         track.quality = quality(track.width, track.height, track.bandwidth);
         boundedPush(tracks, "video", track);
         pendingVideo = null;
+      } else if (pendingSegment) {
+        if (references.length < MAX_REFERENCES) references.push(line);
+        pendingSegment = false;
       }
     }
-    if (!isManifest) return {supported: false, reason: "Not an HLS playlist", tracks};
-    if (encrypted) return {supported: false, reason: "Encrypted HLS is unsupported", tracks};
+    if (!isManifest || (!hasSegments && !tracks.video.length))
+      return {supported: false, reason: "No playable HLS stream found", tracks};
+    if (encrypted) return {supported: false, reason: "This HLS encryption is unsupported", tracks, kind: "hls"};
+    if (hasSegments && !ended)
+      return {supported: false, reason: "Live HLS downloads are unsupported", tracks, kind: "hls"};
     return {supported: true, reason: "", tracks, kind: "hls"};
   }
 
@@ -165,11 +173,14 @@ globalThis.CdmMediaManifest = (() => {
     try {
       const adaptationPattern = /<AdaptationSet\b[^>]*>[\s\S]*?<\/AdaptationSet\s*>/gi;
       const adaptations = source.match(adaptationPattern) || [];
+      const mpd = xmlAttributes(/<MPD\b[^>]*>/i.exec(source)?.[0] || "");
+      if (mpd.type === "dynamic" || (source.match(/<Period\b/g) || []).length > 1)
+        return {supported: false, reason: "This DASH presentation is unsupported", tracks, kind: "dash"};
       for (const adaptation of adaptations) {
-        if (/<ContentProtection\b/i.test(adaptation)) continue;
         const setTag = /^<AdaptationSet\b[^>]*>/i.exec(adaptation)?.[0] || "";
         const set = xmlAttributes(setTag);
-        const representations = adaptation.match(/<Representation\b[^>]*(?:\/>|>[\s\S]*?<\/Representation\s*>)/gi) || [];
+        const representations = adaptation.match(/<Representation\b[^>]*?(?:\/>|>[\s\S]*?<\/Representation\s*>)/gi) || [];
+        const inherited = adaptation.replace(/<Representation\b[^>]*?(?:\/>|>[\s\S]*?<\/Representation\s*>)/gi, "");
         for (const representation of representations) {
           const attr = {...set, ...xmlAttributes(/^<Representation\b[^>]*>/i.exec(representation)?.[0] || "")};
           const mime = String(attr.mimeType || "").toLowerCase();
@@ -179,21 +190,18 @@ globalThis.CdmMediaManifest = (() => {
             contentType === "text" || mime.startsWith("text/") ||
               /ttml|webvtt|srt|subtitle/.test(mime) ? "subtitle" : "";
           if (!type || tracks[type].length >= LIMITS[type]) continue;
-          // A representation without any address/segment mechanism cannot be
-          // promised as downloadable by the native engine.
-          if (!/<BaseURL\b|<SegmentTemplate\b|<SegmentList\b/i.test(representation) &&
-              !/<BaseURL\b|<SegmentTemplate\b|<SegmentList\b/i.test(setTag) &&
-              !/<BaseURL\b|<SegmentTemplate\b|<SegmentList\b/i.test(adaptation)) continue;
+          // Keep native catalog ordinals even when a track cannot be offered.
+          const unsupported = /<ContentProtection\b|<SegmentBase\b/i.test(inherited + representation);
           const ordinal = tracks[type].length;
           const bandwidth = integer(attr.bandwidth);
           if (type === "video") {
             const width = integer(attr.width), height = integer(attr.height);
             boundedPush(tracks, type, {id: `v${ordinal}.${bandwidth}`, ordinal, bandwidth,
-              width, height, quality: quality(width, height, bandwidth),
+              width, height, quality: quality(width, height, bandwidth), unsupported,
               codecs: text(attr.codecs || "", 256)});
           } else {
             boundedPush(tracks, type, {id: `${type === "audio" ? "a" : "s"}${ordinal}`,
-              ordinal, name: text(attr.name || attr.label || "", 128),
+              ordinal, unsupported, name: text(attr.name || attr.label || "", 128),
               language: text(attr.lang || "", 32), channels: text(attr.audioSamplingRate || "", 32),
               isDefault: String(attr.default || "").toLowerCase() === "true"});
           }
@@ -202,12 +210,14 @@ globalThis.CdmMediaManifest = (() => {
     } catch (_) {
       return {supported: false, reason: "Malformed DASH manifest", tracks};
     }
-    const supported = tracks.video.length + tracks.audio.length + tracks.subtitle.length > 0;
+    for (const type of Object.keys(tracks))
+      tracks[type] = tracks[type].filter(track => !track.unsupported);
+    const supported = tracks.video.length + tracks.audio.length > 0;
     return {supported, reason: supported ? "" : "No supported DASH representations",
       tracks, kind: "dash"};
   }
 
-  function inspect(kind, bytes) {
+  function inspect(kind, bytes, references = [], variants = new Map()) {
     if (!(bytes instanceof Uint8Array) || bytes.length > MAX_BYTES)
       return {supported: false, reason: "Manifest exceeds the inspection limit",
         tracks: {video: [], audio: [], subtitle: []}};
@@ -218,7 +228,7 @@ globalThis.CdmMediaManifest = (() => {
     if (new TextEncoder().encode(source).length > MAX_BYTES)
       return {supported: false, reason: "Manifest exceeds the inspection limit",
         tracks: {video: [], audio: [], subtitle: []}};
-    return kind === "hls" ? inspectHls(source) : kind === "dash" ? inspectDash(source) :
+    return kind === "hls" ? inspectHls(source, references, variants) : kind === "dash" ? inspectDash(source) :
       {supported: false, reason: "Unsupported manifest", tracks: {video: [], audio: [], subtitle: []}};
   }
 
@@ -237,5 +247,5 @@ globalThis.CdmMediaManifest = (() => {
   }
 
   return Object.freeze({MAX_BYTES, LIMITS, inspect, contentDispositionFilename,
-    responseFilename, responseSize, validSelection, cleanFilename});
+    responseFilename, validSelection, cleanFilename});
 })();

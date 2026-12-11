@@ -35,9 +35,12 @@ typedef struct {
   bool site_grab_public; // legacy persisted consent flag
   char site_format_id[64]; // legacy persisted format ID
   bool site_format_has_audio;
+  bool public_audio_context; // only a companion URL and optional public player origin
+  char hls_audio_url[2048]; // ephemeral companion playlist
   char youtube_sabr_url[2048]; // ephemeral, signed browser stream URL
   char youtube_request_b64[22000]; // ephemeral, includes playback token
   uint32_t youtube_height; // selected adaptive track height in pixels
+  uint64_t browser_expected_size; // advertised by the browser; never persisted
   char cookie[4097];
   char referrer[2049];
   char user_agent[257]; // ephemeral browser override only
@@ -95,6 +98,8 @@ typedef struct Download {
   _Atomic uint64_t bytes_downloaded;
   _Atomic uint64_t chunk_live_bytes[QM_MAX_CHUNKS];
   DownloadTransferMetrics transfer_metrics; // guarded by queue mutex
+  uint64_t estimated_total_size; // queue mutex; never persisted
+  uint64_t browser_expected_size; // queue mutex; set while queued
 
   DownloadChunk chunks[QM_MAX_CHUNKS];
   int chunk_count;
@@ -115,6 +120,7 @@ typedef struct {
   uint32_t id;
   uint64_t bytes_downloaded;
   uint64_t total_size;
+  uint64_t estimated_total_size;
   DownloadTransferMetrics transfer_metrics;
 } DownloadProgressSnapshot;
 
@@ -129,6 +135,7 @@ typedef struct {
   bool finishing;
   DownloadStatus status;
   uint64_t total_size;
+  uint64_t estimated_total_size;
   uint64_t bytes_downloaded;
   char dest_path[1024];
   int chunk_count;

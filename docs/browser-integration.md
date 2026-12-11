@@ -10,8 +10,7 @@ created before cancellation are not guaranteed to be deleted. Link/page
 **Download with cdm** menu choices never cancel browser downloads.
 
 URL-only offers are the default. In the toolbar popup, enable browser-session
-capture per origin; the browser requests optional cookie, webRequest, and site
-permissions. Cookie, User-Agent, Referer, Origin, and Accept capture is bounded
+capture per origin to grant optional cookie permission. Cookie, User-Agent, Referer, Origin, and Accept capture is bounded
 and best effort. Authorization requires a separate per-origin opt-in. Ambiguous
 correlation, incognito, or unavailable permissions omit context. POST bodies,
 Blob/data URLs, and browser-internal URLs are unsupported.
@@ -71,14 +70,14 @@ restart, so reload the extension after restarting. Persistent Firefox
 installation requires a signed extension package; `cdm-firefox.zip` is an
 unsigned build artifact for signing and testing.
 
-After rebuilding and reinstalling cdm from source, reload the unpacked Chromium
+A direct Linux CMake install stops the daemon running from the installed
+`cdm` path before replacement. The native host can start the updated daemon
+on the next offer. After reinstalling from source, reload the unpacked Chromium
 extension in `chrome://extensions` or `chromium://extensions`. For a Firefox
 temporary add-on, remove it and load its installed `manifest.json` again in
 `about:debugging`. If a download stays in the browser without a cdm badge or
 popup, inspect the extension's background/service-worker console first: a
-startup error can prevent the download listener from registering. The optional
-`webRequest` API is used only for consented header capture and media detection;
-ordinary download handoff does not require granting it.
+startup error can prevent the download listener from registering.
 
 ## Install Edge, Brave, Opera, or Vivaldi
 
@@ -116,7 +115,7 @@ The action opens a toolbar popup with current-tab media and supported track
 choices, and per-site automation/session/Authorization controls. Downloads
 themselves are managed in cdm; the popup does not list the daemon queue or DB
 history. Badge count and single-download percentage update from daemon events.
-Options remains available for global filters and media detection.
+Options remains available for global filters and a list of recently detected media.
 
 On connection the extension sends native `{type:"hello",protocol:1,...}`. The
 host responds with host/daemon versions and capability names. Hello-capable
@@ -124,6 +123,33 @@ clients use one persistent v2 progress socket and a v20 offer-event
 subscription, with reconnect reconciliation; legacy clients retain the old
 polling behavior. Offer state and progress arrive as events, so no queue is
 duplicated in browser storage.
+
+## Detect and download media
+
+Media detection is active by default on HTTP(S) pages that the browser lets
+the extension access, including embedded HTTP(S) players. Start playback and
+open the toolbar popup or use **Download this video** when it appears on the
+player. A single choice opens CDM directly. When several choices are available,
+select one from the player menu. On YouTube, use **Download with cdm** and
+choose a quality. Confirm the
+filename and folder in CDM. The choices stay available if you cancel the offer.
+CDM uses the player title when available. For embedded Dailymotion videos
+whose catalog cannot be read, the menu can offer resolutions observed during
+playback. FFmpeg combines separate video and audio streams into the suggested MP4.
+
+CDM detects direct audio and video using response types, filenames, and the
+source the player loaded. It also detects HLS and DASH manifests requested by
+web players, including players whose video element uses a Blob URL. Playable
+HLS and DASH variants depend on the native engines. See [media.md](media.md)
+for supported stream formats and optional ffmpeg muxing. DRM-protected
+playback, unsupported live streams, and browser-only Blob/data media with no
+transferable HTTP(S) source are outside this workflow.
+
+Chromium and Firefox require HTTP(S) host access to observe playback requests,
+including requests to a separate CDN. The browser can prompt for this access
+on installation or upgrade. Cookie and Authorization sharing continue to
+require their existing opt-ins. Recent candidate URLs and metadata may be held
+in extension-only browser session memory so they survive background suspension.
 
 ## Automatic interception settings
 
@@ -207,9 +233,9 @@ installation never edits a browser profile automatically.
   restarts. Reload it through `about:debugging` or install a signed package.
 
 Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
-`contextMenus`, `storage`, and `scripting`. Optional `cookies`, `webRequest`, and HTTP(S)
-host access are requested only by the site-specific user gesture. Extension
-context enablement and correlated headers are session memory, not sync settings.
+`contextMenus`, `storage`, `scripting`, `webRequest`, and HTTP(S) host access.
+Optional `cookies` is requested by the site-specific user gesture. Extension
+context enablement and correlated headers are held in memory.
 
 ## Phase 3 verification status
 

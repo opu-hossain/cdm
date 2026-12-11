@@ -52,14 +52,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_context():
             return
         self.send_response(200)
-        self.send_header("Content-Length", str(len(CONTENT)))
-        self.send_header("Accept-Ranges", "bytes")
+        if self.path != "/browser-size.bin":
+            self.send_header("Content-Length", str(len(CONTENT)))
+            self.send_header("Accept-Ranges", "bytes")
         if self.path.startswith("/file-name.png?"):
             self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
         self.end_headers()
 
     def do_GET(self):
         if not self.check_context():
+            return
+        if self.path == "/browser-size.bin":
+            self.send_response(200)
+            self.end_headers()
+            for offset in range(0, len(CONTENT), 4096):
+                self.wfile.write(CONTENT[offset : offset + 4096])
+                time.sleep(0.05)
             return
         if self.path.startswith("/cancel.bin"):
             time.sleep(2)
@@ -106,6 +114,27 @@ def expect_missing_popup(host: subprocess.Popen, request_id: str) -> None:
     assert reply["type"] == "error", reply
     assert reply["request_id"] == request_id, reply
     assert reply["error"] == "cannot locate a compatible cdm-gui", reply
+
+
+def check_popup_eta(socket_path, download_id):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(str(socket_path))
+        deadline = time.monotonic() + 10
+        client.sendall(struct.pack("=III", 4, 16, download_id))
+        read_exact(client.fileno(), 1336, deadline)  # IpcBrowserProgress
+        client.sendall(struct.pack("=II", 0, 34))  # MSG_SUBSCRIBE_V2
+        while True:
+            size, kind = struct.unpack("=II", read_exact(client.fileno(), 8, deadline))
+            payload = read_exact(client.fileno(), size, deadline)
+            if kind != 33:
+                continue
+            identifier, received, total, speed, eta = struct.unpack_from("=I4xQQQQ", payload)
+            assert identifier == download_id
+            status = payload[44:68].split(b"\0", 1)[0]
+            assert status not in (b"Done", b"Error"), "no ETA before transfer finished"
+            if 0 < received < len(CONTENT) and speed > 0 and 0 < eta < 60:
+                assert total == 0, "browser size is a hint, not a verified length"
+                return
 
 
 def check_browser_filenames(host, socket_path, root, base_url):
@@ -197,7 +226,7 @@ def main(cdm: str, native_host: str) -> None:
             assert reply["type"] == "hello", reply
             assert "offer_events" in reply["capabilities"], reply
             assert "media_selection" in reply["capabilities"], reply
-            url = f"http://127.0.0.1:{server.server_port}/sample.bin"
+            url = f"http://127.0.0.1:{server.server_port}/browser-size.bin"
             offer = json.dumps({
                 "type": "download_offer", "request_id": "flow-test-1",
                 "url": url, "filename": "sample.bin", "browser": "chromium",
@@ -220,6 +249,7 @@ def main(cdm: str, native_host: str) -> None:
                 download_id = struct.unpack("=I", client.recv(4))[0]
                 assert download_id > 0
 
+            check_popup_eta(socket_path, download_id)
             states = []
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:

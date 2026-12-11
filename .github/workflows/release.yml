@@ -335,6 +335,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Pin reproducible build timestamp
         shell: bash
@@ -455,13 +456,13 @@ jobs:
           sha256sum update-*.json cdm-sbom.cdx.json >> SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
-      - name: Extract release notes from changelog
+      - name: Generate release notes from commits
         shell: bash
         env:
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
           set -euo pipefail
-          python3 -B scripts/changelog.py notes "$RELEASE_VERSION" \
+          python3 -B scripts/release-commits.py "$RELEASE_TAG" \
             > release-notes.md
           test -s release-notes.md
           cat release-notes.md
@@ -609,7 +610,7 @@ jobs:
       - publish
     if: ${{ !cancelled() && needs.publish.outputs.github_release == 'success' && vars.CDM_COPR_PROJECT != '' }}
     runs-on: ubuntu-24.04
-    container: fedora:44
+    container: fedora:45
     timeout-minutes: 45
     env:
       COPR_API_TOKEN: ${{ secrets.COPR_API_TOKEN }}

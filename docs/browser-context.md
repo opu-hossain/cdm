@@ -2,17 +2,13 @@
 
 ## Consent and data flow
 
-Request context is **off by default**. The extension keeps a user-facing
-`Use browser session for cdm downloads` toggle. Turning it on is a user gesture:
-explain that cookies can authenticate as the user, then request `cookies` and
-`webRequest` plus host access for the selected site. A refused permission leaves
-the toggle off. Capture only for an actual HTTP(S) download offer after the
-toggle and relevant host grant are active. The native cdm popup says `Includes
-browser cookies` (and indicates available Referer/User-Agent) without showing
-values; Save confirms the transfer, Dismiss discards it. Never auto-add. Turning
-the toggle off stops collection immediately and clears extension-side pending
-context. Do not persist the toggle as a blanket host permission grant beyond
-what the browser stores; revocation must be handled on each offer.
+Request context is **off by default**. Enable **Share browser cookies and request
+context** in the toolbar popup for the selected site. This requests optional
+cookie permission. The extension already uses `webRequest` and HTTP(S) host
+access for media detection. A refused permission leaves sharing off. The native
+cdm popup reports which context fields are present without showing their values.
+Save confirms the transfer and Dismiss discards it. Turning sharing off stops
+collection immediately and clears extension-side pending context.
 
 Data path: Chromium `downloads.onDeterminingFilename` (with `onCreated` fallback)
 or Firefox `downloads.onCreated` + observed request headers → extension
@@ -88,8 +84,8 @@ daemon socket. Treat every context field and popup confirmation as untrusted;
 validate lengths and URL schemes at the native host and daemon, and keep the
 existing safe-destination check. Other local users must not read the socket or
 database; verify permissions during implementation. A compromised extension or
-local same-user process may still exfiltrate granted cookies, so request only
-per-site host access and make the toggle easy to revoke. Diagnostic logs and
+local same-user process may still exfiltrate granted cookies. The extension
+checks per-site consent before using the browser cookie permission. Diagnostic logs and
 core dumps are additional exposure paths; disable payload logging and verify
 tests do not print real values.
 

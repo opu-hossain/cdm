@@ -11,7 +11,7 @@ globalThis.CdmYouTubeProbe = {
     } catch (_) { return false; }
   },
   pageProbe: async function pageProbe() {
-    const empty = {videoId: "", title: "", formats: []};
+    const empty = {videoId: "", title: "", formats: [], audioSizes: []};
     let videoId = "";
     try {
       const page = new URL(location.href);
@@ -67,6 +67,21 @@ globalThis.CdmYouTubeProbe = {
     }
     const title = typeof response.videoDetails.title === "string"
       ? response.videoDetails.title.slice(0, 180) : "Video";
+    function contentBytes(format) {
+      const bytes = Number(format.contentLength);
+      return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0;
+    }
+
+    function estimatedBytes(format) {
+      const duration = Number(format.approxDurationMs || Number(response.videoDetails.lengthSeconds) * 1000);
+      const bitrate = Number(format.averageBitrate);
+      if (!Number.isSafeInteger(duration) || duration <= 0 ||
+          !Number.isSafeInteger(bitrate) || bitrate <= 0) return 0;
+      // Bitrate is in bits per second and the player duration is in milliseconds.
+      const bytes = Math.ceil(duration * bitrate / 8000);
+      return Number.isSafeInteger(bytes) ? bytes : 0;
+    }
+
     const formats = [];
     const offered = new Set();
     for (const format of Array.isArray(streaming?.formats) ? streaming.formats : []) {
@@ -78,46 +93,49 @@ globalThis.CdmYouTubeProbe = {
           typeof format.url !== "string" ||
           !format.url.startsWith("https://") ||
           format.url.length > 8192) continue;
-      const bytes = Number(format.contentLength);
+      const bytes = contentBytes(format);
       formats.push({itag: format.itag, quality: String(format.qualityLabel).slice(0, 32),
         mime: "video/mp4", url: format.url,
-        totalBytes: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0});
+        totalBytes: bytes, estimatedBytes: bytes ? 0 : estimatedBytes(format)});
       offered.add(String(format.qualityLabel));
     }
     // The browser's SABR request supplies config and authorization separately.
     // getPlayerResponse often exposes adaptive metadata without either field.
-    {
-      const adaptive = Array.isArray(streaming?.adaptiveFormats)
-        ? streaming.adaptiveFormats : [];
-      const audio = adaptive.find(format => [140, 251, 250, 249].includes(format?.itag) &&
-        typeof format.mimeType === "string" &&
-        format.mimeType.startsWith("audio/"));
-      const audioBytes = Number(audio?.contentLength);
-      if (audio) for (const format of adaptive) {
-        if (formats.length >= 16) break;
-        if (!Number.isInteger(format?.itag) || format.itag < 1 ||
-            format.itag > 100000 || !Number.isInteger(format.height) ||
-            format.height < 1 || format.height > 4320 ||
-            typeof format.mimeType !== "string" ||
-            !format.mimeType.startsWith("video/mp4") ||
-            typeof format.qualityLabel !== "string" ||
-            offered.has(format.qualityLabel)) continue;
-        const videoBytes = Number(format.contentLength);
-        const total = Number.isSafeInteger(videoBytes) && videoBytes > 0 &&
-            Number.isSafeInteger(audioBytes) && audioBytes > 0 &&
-            Number.isSafeInteger(videoBytes + audioBytes)
-          ? videoBytes + audioBytes : 0;
-        formats.push({itag: format.itag, quality: format.qualityLabel.slice(0, 32),
-          mime: "video/mp4", adaptive: true, totalBytes: total,
-          lastModified: typeof format.lastModified === "string" &&
-            /^[0-9]{1,20}$/.test(format.lastModified) ? format.lastModified : "",
-          xtags: typeof format.xtags === "string" ? format.xtags.slice(0, 512) : ""});
-        offered.add(format.qualityLabel);
-      }
+    const adaptive = Array.isArray(streaming?.adaptiveFormats)
+      ? streaming.adaptiveFormats : [];
+    const audio = new Map();
+    for (const format of adaptive) {
+      if ([140, 251, 250, 249].includes(format?.itag) &&
+          typeof format.mimeType === "string" && format.mimeType.startsWith("audio/") &&
+          !audio.has(format.itag)) audio.set(format.itag, format);
     }
+    const firstAudio = audio.values().next().value;
+    const audioBytes = firstAudio ? contentBytes(firstAudio) : 0;
+    if (firstAudio) for (const format of adaptive) {
+      if (formats.length >= 16) break;
+      if (!Number.isInteger(format?.itag) || format.itag < 1 ||
+          format.itag > 100000 || !Number.isInteger(format.height) ||
+          format.height < 1 || format.height > 4320 ||
+          typeof format.mimeType !== "string" ||
+          !format.mimeType.startsWith("video/mp4") ||
+          typeof format.qualityLabel !== "string" ||
+          offered.has(format.qualityLabel)) continue;
+      const bytes = contentBytes(format);
+      const total = bytes && audioBytes && Number.isSafeInteger(bytes + audioBytes)
+        ? bytes + audioBytes : 0;
+      formats.push({itag: format.itag, quality: format.qualityLabel.slice(0, 32),
+        mime: "video/mp4", adaptive: true, totalBytes: total,
+        videoBytes: bytes || estimatedBytes(format),
+        lastModified: typeof format.lastModified === "string" &&
+          /^[0-9]{1,20}$/.test(format.lastModified) ? format.lastModified : "",
+        xtags: typeof format.xtags === "string" ? format.xtags.slice(0, 512) : ""});
+      offered.add(format.qualityLabel);
+    }
+    const audioSizes = [...audio].map(([itag, format]) =>
+      [itag, contentBytes(format) || estimatedBytes(format)]);
     formats.sort((a, b) => (parseInt(b.quality, 10) || 0) -
       (parseInt(a.quality, 10) || 0));
-    return {videoId, title, formats};
+    return {videoId, title, formats, audioSizes};
   },
   // Serialized on demand after an explicit refresh/selection. The page event
   // waiter only nudges playback; the background separately waits for a fresh

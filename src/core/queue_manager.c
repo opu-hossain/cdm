@@ -197,6 +197,7 @@ static uint32_t add_download(const char *url, const char *dest_path,
   if (opts) {
     memcpy(d->site_format_id, opts->site_format_id, sizeof(d->site_format_id));
     d->site_format_has_audio = opts->site_format_has_audio;
+    d->browser_expected_size = opts->browser_expected_size;
   }
   d->requires_browser_context = opts && opts->browser_context;
 
@@ -560,6 +561,8 @@ bool queue_manager_get_runtime_snapshot(uint32_t id,
       out->finishing = atomic_load(&cur->finishing);
       out->status = cur->status;
       out->total_size = cur->total_size;
+      out->estimated_total_size = cur->estimated_total_size
+          ? cur->estimated_total_size : cur->browser_expected_size;
       out->bytes_downloaded = atomic_load(&cur->bytes_downloaded);
       out->transfer_metrics = cur->transfer_metrics;
       memcpy(out->dest_path, cur->dest_path, sizeof(out->dest_path));
@@ -586,6 +589,8 @@ int queue_manager_snapshot_active_progress(DownloadProgressSnapshot *out,
       out[n].id = cur->id;
       out[n].bytes_downloaded = atomic_load(&cur->bytes_downloaded);
       out[n].total_size = cur->total_size;
+      out[n].estimated_total_size = cur->estimated_total_size
+          ? cur->estimated_total_size : cur->browser_expected_size;
       out[n].transfer_metrics = cur->transfer_metrics;
       n++;
     }
@@ -633,9 +638,11 @@ void queue_manager_update_status(uint32_t id, DownloadStatus new_status) {
   dm_mutex_lock(&g_mutex);
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
     if (cur->id == id) {
-      if (new_status == DOWNLOAD_ACTIVE && cur->status != DOWNLOAD_ACTIVE)
+      if (new_status == DOWNLOAD_ACTIVE && cur->status != DOWNLOAD_ACTIVE) {
         cur->transfer_metrics =
             (DownloadTransferMetrics){.eta_seconds = UINT64_MAX};
+        cur->estimated_total_size = 0;
+      }
       cur->status = new_status;
       if (new_status == DOWNLOAD_DONE || new_status == DOWNLOAD_ERROR ||
           new_status == DOWNLOAD_CANCELED)
@@ -760,6 +767,7 @@ int queue_manager_refresh_browser_context(uint32_t id,
       if (saved != 0) { free(copy); refreshed = -1; break; }
       *copy = *options;
       cur->request = copy;
+      cur->browser_expected_size = options->browser_expected_size;
       cur->schedule_paused = false;
       atomic_store(&cur->pause_requested, false);
       atomic_store(&cur->cancel_requested, false);

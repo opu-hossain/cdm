@@ -1,0 +1,15 @@
+# A staged package install must never stop a daemon on the build host.
+if(NOT "$ENV{DESTDIR}" STREQUAL "")
+    return()
+endif()
+
+set(_cdm_bindir "@CMAKE_INSTALL_BINDIR@")
+if(NOT IS_ABSOLUTE "${_cdm_bindir}")
+    set(_cdm_bindir "${CMAKE_INSTALL_PREFIX}/${_cdm_bindir}")
+endif()
+execute_process(
+    COMMAND "@Python3_EXECUTABLE@" -B
+            "@CDM_STOP_DAEMON_SCRIPT@"
+            "${_cdm_bindir}/cdm"
+    COMMAND_ERROR_IS_FATAL ANY
+)

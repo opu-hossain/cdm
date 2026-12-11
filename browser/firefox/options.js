@@ -4,13 +4,12 @@ const status = document.getElementById("status");
 const save = document.getElementById("save");
 let loaded = false; // Options document owns this state.
 save.disabled = true;
-api.storage.sync.get(["interceptionFilters", "siteExclusions", "mediaDetection", "verboseLogs"]).then(stored => {
+api.storage.sync.get(["interceptionFilters", "siteExclusions", "verboseLogs"]).then(stored => {
   const filters = CdmFilters.normalize(stored.interceptionFilters);
   document.getElementById("minSizeBytes").value = String(filters.minSizeBytes);
   for (const key of CdmFilters.keys)
     document.getElementById(key).value = filters[key].join(", ");
   document.getElementById("siteExclusions").value = CdmFilters.normalizeSites(stored.siteExclusions).join(", ");
-  document.getElementById("mediaDetection").checked = stored.mediaDetection === true;
   document.getElementById("verboseLogs").checked = stored.verboseLogs === true;
   cdmLog.setEnabled(stored.verboseLogs);
   loaded = true;
@@ -29,12 +28,8 @@ form.addEventListener("submit", async event => {
     const siteExclusions = CdmFilters.normalizeSites(document.getElementById("siteExclusions").value
       .split(",").map(s => s.trim()).filter(Boolean));
     save.disabled = true;
-    const mediaDetection = document.getElementById("mediaDetection").checked;
     const verboseLogs = document.getElementById("verboseLogs").checked;
-    if (mediaDetection && !await api.permissions.request({permissions: ["webRequest"],
-        origins: ["http://*/*", "https://*/*"]}))
-      throw new Error("Media detection needs response-header permissions");
-    await api.storage.sync.set({interceptionFilters: filters, siteExclusions, mediaDetection, verboseLogs});
+    await api.storage.sync.set({interceptionFilters: filters, siteExclusions, verboseLogs});
     cdmLog.setEnabled(verboseLogs);
     await refreshMedia();
     status.textContent = "Filters and exclusions saved. Explicit menu choices bypass them.";
@@ -46,42 +41,41 @@ form.addEventListener("submit", async event => {
 const mediaList = document.getElementById("mediaCandidates");
 const mediaStatus = document.getElementById("mediaStatus");
 const mediaOffer = document.getElementById("mediaOffer");
+let mediaChoices = [];
 async function refreshMedia() {
   mediaOffer.disabled = true;
   mediaList.replaceChildren();
+  mediaChoices = [];
   try {
-    const stored = await api.storage.sync.get("mediaDetection");
-    if (stored.mediaDetection !== true) {
-      mediaStatus.textContent = "Enable media detection and click Save filters and exclusions first.";
-      return;
-    }
-    if (!await api.permissions.contains({permissions: ["webRequest"],
-        origins: ["http://*/*", "https://*/*"]})) {
-      mediaStatus.textContent = "Media detection permission is missing. Save again to request it.";
-      return;
-    }
-    const candidates = await api.runtime.sendMessage({type: "cdm_media_list"});
+    const candidates = await api.runtime.sendMessage({type: "cdm_media_list", inspect: true});
     if (!Array.isArray(candidates) || candidates.length > 64)
       throw new Error("Could not load detected media");
     for (const candidate of candidates) {
+      if (candidate.supported === false) continue;
+      const streaming = ["hls", "dash"].includes(candidate.kind);
+      const title = streaming ? candidate.title || "Streaming video" :
+        candidate.filename || "Detected media";
+      const quality = candidate.quality ? ` · ${candidate.quality}` : "";
       const option = document.createElement("option");
-      option.value = candidate.id;
-      option.textContent = `[${candidate.kind}, tab ${candidate.tabId}] ${candidate.url}`;
+      option.value = String(mediaChoices.length);
+      option.textContent = `Tab ${candidate.tabId} · ${title}${quality}`;
+      mediaChoices.push(candidate.id);
       mediaList.appendChild(option);
     }
-    mediaOffer.disabled = candidates.length === 0;
-    mediaStatus.textContent = candidates.length ? "Select a candidate to offer to cdm."
-        : "No direct media candidates retained. Use the in-player picker for YouTube.";
+    mediaOffer.disabled = mediaChoices.length === 0;
+    mediaStatus.textContent = mediaChoices.length ? "Select a download to review in cdm."
+        : "Play audio or video to detect downloadable media.";
   } catch (_) {
     mediaStatus.textContent = "Could not load detected media. Reopen this page to retry.";
   }
 }
 document.getElementById("mediaRefresh").addEventListener("click", refreshMedia);
 mediaOffer.addEventListener("click", async () => {
-  if (!mediaList.value) return;
+  const id = mediaList.value && mediaChoices[Number(mediaList.value)];
+  if (!id) return;
   mediaOffer.disabled = true;
   try {
-    const result = await api.runtime.sendMessage({type: "cdm_media_offer", id: mediaList.value});
+    const result = await api.runtime.sendMessage({type: "cdm_media_offer", id});
     if (!result?.ok) throw new Error("Candidate expired or could not be offered");
     await refreshMedia();
     mediaStatus.textContent = "Offered to cdm. Review its confirmation popup.";

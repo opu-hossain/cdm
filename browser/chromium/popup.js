@@ -21,50 +21,47 @@ function status(message, error = false) {
   node.textContent = message;
   node.classList.toggle("error", error);
 }
-function trackSelect(kind, tracks, automatic) {
-  const select = document.createElement("select");
-  select.dataset.kind = kind;
-  select.setAttribute("aria-label", kind);
-  select.appendChild(new Option(automatic, ""));
-  for (const track of tracks || []) {
-    const label = track.quality || track.name || track.language || track.label ||
-      (track.bandwidth ? `${Math.round(track.bandwidth / 1000)} kbps` : track.id);
-    const detail = track.language && track.language !== label ? ` · ${track.language}` : "";
-    select.appendChild(new Option(`${label}${detail}`, track.id));
-  }
-  if (!tracks?.length) select.disabled = true;
-  return select;
-}
 function renderMedia() {
   mediaNode.replaceChildren();
   document.getElementById("media-empty").hidden = media.length > 0;
   for (const row of media) {
     const card = element("div", "row");
-    card.appendChild(element("div", "row-title", row.filename || "Detected media"));
-    card.appendChild(element("div", "row-meta", `${row.kind} · ${row.quality || "Automatic quality"} · ${bytes(row.totalBytes)}${row.refreshRequired ? " · Refresh required" : ""}`));
-    const selectors = element("div", "track-selects");
-    const videos = row.tracks?.video || [];
-    const audio = row.kind === "dash" ? row.tracks?.audio || [] : [];
-    const video = trackSelect("video", videos, "Automatic quality");
-    const sound = trackSelect("audio", audio, "Automatic audio");
-    if (videos.length || row.kind === "hls" || row.kind === "dash") selectors.appendChild(video);
-    if (audio.length) selectors.appendChild(sound);
-    if (selectors.children.length) card.appendChild(selectors);
+    const streaming = row.kind === "hls" || row.kind === "dash";
+    card.appendChild(element("div", "row-title", streaming ? row.title || "Streaming video" :
+      row.filename || "Detected media"));
+    if (row.youtube) {
+      card.appendChild(element("div", "row-meta", `video · ${row.quality || "Original quality"} · ${bytes(row.totalBytes)}`));
+    } else if (row.totalBytes > 0) {
+      card.appendChild(element("div", "row-meta", bytes(row.totalBytes)));
+    }
+    if (row.supported === false) {
+      card.appendChild(element("div", "row-meta", row.reason || "This stream is unsupported."));
+      mediaNode.appendChild(card);
+      continue;
+    }
     const actions = element("div", "actions");
-    const download = button(row.refreshRequired ? "Refresh and download" : "Download with cdm", async () => {
-      download.disabled = true;
-      try {
-        const result = await send({type: "cdm_popup_media_offer", id: row.id,
-          frameId: row.frameId || 0, selection: {video: video.value, audio: sound.value, subtitle: ""}});
-        if (!result?.ok) {
-          status(result?.refreshRequired ? "Keep the video playing and try again." : "This media could not be offered.", true);
-        } else {
-          status("Review the offer in cdm.");
-          card.remove();
-        }
-      } finally { download.disabled = false; }
-    }, true);
-    actions.appendChild(download);
+    const tracks = row.tracks?.video || [];
+    for (const track of tracks.length ? tracks : [{id: ""}]) {
+      const quality = track.quality || row.quality;
+      const label = row.youtube ? "Download" : quality ? `Download ${quality}` :
+        streaming ? "Download video" : "Download";
+      const download = button(label, async () => {
+        download.disabled = true;
+        try {
+          const result = await send({type: "cdm_popup_media_offer", id: track.candidateId || row.id,
+            frameId: row.frameId || 0, ...(track.id ? {selection: {video: track.id}} : {})});
+          if (!result?.ok) {
+            status(result?.refreshRequired ? "Keep the video playing and try again." : "This media could not be offered.", true);
+          } else {
+            status("Review the offer in cdm.");
+            if (row.youtube) card.remove();
+          }
+        } catch (_) {
+          status("This media could not be offered.", true);
+        } finally { download.disabled = false; }
+      }, true);
+      actions.appendChild(download);
+    }
     card.appendChild(actions);
     mediaNode.appendChild(card);
   }

@@ -61,6 +61,7 @@ make_source_tarball() {
         --exclude='/build*/' \
         --exclude='/_CPack_Packages/' \
         --exclude='/dist/' \
+        --exclude='/tmp/' \
         --exclude='/cdm-gui/target/' \
         --exclude='*.deb' \
         --exclude='*.rpm' \
@@ -134,7 +135,7 @@ build_rpm() {
     rm -rf build-rpm _CPack_Packages
     find . -maxdepth 1 -name '*.rpm' -delete
 
-    local fedora_image="${CDM_FEDORA_IMAGE:-fedora:44}"
+    local fedora_image="${CDM_FEDORA_IMAGE:-docker.io/library/fedora:45}"
     podman run --rm -v "$ROOT:/src:Z" -w /src "$fedora_image" bash -lc '
         set -euo pipefail
         ./packaging/deps/rpm.sh >/dev/null

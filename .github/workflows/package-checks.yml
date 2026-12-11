@@ -31,7 +31,7 @@ jobs:
     name: Build RPM
     if: inputs.target == 'both' || inputs.target == 'fedora'
     runs-on: ubuntu-24.04
-    container: fedora:44
+    container: fedora:45
     timeout-minutes: 60
     steps:
       - name: Bootstrap container tools

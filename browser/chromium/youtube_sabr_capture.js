@@ -108,12 +108,12 @@ globalThis.CdmYouTubeSabrCapture = (() => {
           [140, 251, 250, 249].includes(id)) {
         // Prefer the audio already initialized by the player (its chosen language).
         if (!audio || (part.field === 2 && audio.field !== 2))
-          audio = {field: part.field, value: part.value};
+          audio = {id, field: part.field, value: part.value};
       } else if (part.field === 17 && formats.size < 128)
         formats.set(id, part.value);
     }
     if (!audio) return null;
-    return {url: details.url, config, context, audio: audio.value, formats, cleared: false};
+    return {url: details.url, config, context, audio: audio.value, audioItag: audio.id, formats, cleared: false};
   }
 
   function advertisedFormat(itag, metadata) {
@@ -166,7 +166,7 @@ globalThis.CdmYouTubeSabrCapture = (() => {
     appendBytes(request, 17, video);
     appendBytes(request, 19, session.context);
     if (request.length > 16000) return null;
-    return {url: session.url, request: encode(request)};
+    return {url: session.url, request: encode(request), audioItag: session.audioItag};
   }
 
   return {parseRequest, select, clear};

@@ -9,20 +9,24 @@ Pull requests to `main` and `dev` run the single `Verify` check. Run **Distribut
 
 When rolling out this workflow, let `Verify` pass on the migration PR. In the `main` ruleset, replace the five legacy required status checks with `Verify` from GitHub Actions before merging that PR.
 
+Preview the GitHub release notes with `python3 -B scripts/release-commits.py <tag>` from a full checkout. Confirm the commit range starts after the previous release tag, including RC tags, and ends at the new tag.
+
 To publish, push the matching annotated tag or dispatch **Release** from that tag or its exact commit on `main`. Stable tags require a verified signature. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel.
 
 ## Scope
 
-- [ ] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees.
+- [x] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees (2026-12-12).
 - [ ] Confirm the README and release notes describe shipped Linux features and mark Windows/macOS as unsupported (2026-12-03 source review).
 - [ ] Confirm browser integration is described as manual unpacked/temporary extension installation with per-user native-host registration (2026-12-03 source review).
 
 ## Build and runtime checks
 
-- [ ] Configure and build the Release tree with `BUILD_TESTING=ON` (2026-12-03, local Arch host).
-- [ ] Run the full Debug CTest suite (51/51, 2026-12-03). The Rust client suite passes `cargo test --locked` (148 passed, 2 ignored). ASan and Criterion/TSan repeats remain a user-accepted tooling exception: 24 Criterion targets abort before assertions in this environment, also reproduced outside cdm.
+- [x] Configure and build the Release core tree with `BUILD_TESTING=ON` (74/74 CTest targets, 2026-12-12, local Arch host).
+- [x] Run the full Debug CTest suite (74/74, 2026-12-12). The Rust client passed formatting, Clippy, and `cargo test --locked --offline` (209 passed, 2 ignored).
+- [ ] Repeat the sanitizer checks. On 2026-12-03, 24 Criterion targets aborted before assertions in this environment, also reproduced outside cdm.
 - [ ] Run `cdm daemon status`, `disable`, and `enable` in an isolated user environment; verify the output and exit codes in [daemon startup](daemon-autostart.md).
 - [ ] Start `cdm daemon` twice and verify one serving PID; restart after `SIGKILL` to check stale socket recovery.
+- [ ] Upgrade a direct CMake install while its daemon is running. Confirm it exits before replacement and that the next launch uses the new binary.
 - [ ] Verify the installed Rust GUI (`cdm-gui`), `cdm cli` commands, and native browser host from a clean prefix. The Rust GUI unit/interaction suite passes headlessly and `cdm-gui` builds in the Fedora and Ubuntu package containers; visual interaction is still unchecked.
 - [ ] On a release desktop, inspect queue schedules/actions, category editing, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
 - [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, and URL refresh against a local HTTP server.
@@ -33,7 +37,7 @@ To publish, push the matching annotated tag or dispatch **Release** from that ta
 ## Package checks
 
 - [ ] Build a DEB and inspect/install it on Debian or Ubuntu. A Ubuntu 24.04 container dry run built the DEB with `cdm-gui` and ran 51/51 CTest targets (2026-12-03); installation and runtime checks remain pending. Arch-host CPack generation and file-list inspection also pass.
-- [ ] Build an RPM and inspect/install it on Fedora. A Fedora 44 container dry run built the RPM with `cdm-gui` (2026-12-03); installation and runtime checks remain pending.
+- [x] Build an RPM and inspect/install it on Fedora 45 x86_64 (2026-12-12). A fresh container resolved the required dependencies, installed the package, and reported matching CLI and GUI versions. The package includes the native host, browser bundles, and autostart entry.
 - [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core and `cdm-gui`; the published Arch asset is also consumed by the `cdm-bin` AUR package.
 - [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.4.1-rc2-Linux.deb` / `.rpm`, internal version `0.4.1~rc2`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
 - [ ] Verify the Arch PKGBUILD source checksum before publication; it currently uses `sha256sums=('SKIP')`.
@@ -58,7 +62,7 @@ To publish, push the matching annotated tag or dispatch **Release** from that ta
 - [ ] Confirm the release tag is annotated and, for a stable release, signed by a key in `docs/key-rotation.md`; run `python3 scripts/verify-release-tag.py <tag> --require-signed`.
 - [ ] Generate `cdm-sbom.cdx.json` with `scripts/gen-sbom.py` and confirm it lists every published asset with a matching SHA-256.
 - [ ] Confirm GitHub provenance was created for the release assets and `gh attestation verify <file> --repo opu-hossain/cdm` succeeds.
-- [ ] Run `scripts/check-reproducible-build.sh` (or document why the optional two-pass check was not run) with a fixed `SOURCE_DATE_EPOCH`.
+- [x] Run `scripts/check-reproducible-build.sh` with a fixed `SOURCE_DATE_EPOCH` (matching `cdm` and `cdm_native_host` binaries, 2026-12-12).
 - [ ] Confirm the manifest `min_supported` follows `docs/deprecation-policy.md`, and set `rollout`/`kill_switch` deliberately for the release.
 - [ ] Review open Dependabot pull requests and confirm no unpatched security advisory affects the release.
 

@@ -4,7 +4,7 @@ cdm is a Linux download manager with a C11 core (download engine, SQLite persist
 
 ## Status
 
-The current release is [`v0.4.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for what changed in each version. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
+The current release is [`v0.4.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for curated changes by version. GitHub release notes list the commits since the previous release tag. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
 
 The cross-platform goal is architectural rather than shipped: the download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The ordered blocker map and acceptance gates for the remaining ports live in the [platform port plan](docs/platform-port.md). The browser extensions are installed manually as unpacked or temporary extensions.
 
@@ -115,6 +115,9 @@ Install the build dependencies for your Linux distribution first. The package
 lists and helper scripts are in [CONTRIBUTING.md](CONTRIBUTING.md#development-dependencies).
 These commands install cdm system-wide under `/usr/local`; the install also
 writes `/etc/xdg/autostart/cdm-daemon.desktop`, so it needs administrator access.
+Before replacing an existing installation, CMake stops any CDM daemon running
+from that install path and waits for it to exit. The next normal launch starts
+the updated daemon.
 
 ```sh
 git clone https://github.com/opu-hossain/cdm.git
@@ -153,9 +156,9 @@ Replace the `example.invalid` URL with a real file URL. The optional argument to
 
 The optional extensions hand supported GET downloads to cdm. Per-origin consent can include bounded Cookie, User-Agent and Referer context; Authorization headers, POST bodies, Blob/data URLs, and browser-internal URLs are unsupported. Browser cancellation is best effort and can leave a partial browser file. See [browser integration](docs/browser-integration.md) for setup and limits.
 
-## Video downloads
+## Media downloads
 
-The extension's **ON** badge enables browser-session sharing for one site; it does not start video detection. In extension **Options**, enable **Media detection**, save, and grant the requested permission. Play a video and use **Download with cdm** at the top right of its frame. YouTube qualities are discovered during playback and the picker updates automatically; changing playback quality or reloading should not be necessary. Other supported streams appear as **Video · Automatic quality**, while direct files show **Original quality**. Size is shown when known. **Finishing file…** means the transfer has ended and cdm is preparing or checking the output. Options also lists retained candidates. Detection alone does not start a download. See [media downloads](docs/media.md) for format limits.
+Chromium and Firefox detect downloadable audio, video, and supported HLS and DASH streams by default on sites the extensions can access. Start playback and open the toolbar popup, or use **Download with cdm** on the video player. YouTube quality choices update during playback. Choose a file or stream and confirm it in cdm. See [media downloads](docs/media.md) for supported formats.
 
 Browser-captured session values stay in memory. The proxy password uses the OS keyring when one is available (`password = "@keyring"` in `config.toml`), then `CDM_PROXY_PASSWORD`, and only falls back to a plaintext `0600` file on headless systems without a keyring. Cookies and per-download credentials remain plaintext local storage; ordinary JSON exports omit secrets.
 

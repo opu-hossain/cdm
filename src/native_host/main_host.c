@@ -40,6 +40,7 @@ typedef struct {
   char media_video[32];
   char media_audio[16];
   char media_subtitle[16];
+  char hls_audio_url[2048];
   char youtube_sabr_url[2048];
   char youtube_request_b64[22000];
   uint32_t youtube_height;
@@ -285,6 +286,8 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
       !copy_context_field(root, "authorization", context->authorization,
                           sizeof(context->authorization)) ||
       !parse_media_selection(root, context) ||
+      !copy_context_field(root, "hls_audio_url", context->hls_audio_url,
+                          sizeof(context->hls_audio_url)) ||
       !copy_context_field(root, "youtube_sabr_url", context->youtube_sabr_url,
                           sizeof(context->youtube_sabr_url)) ||
       !copy_context_field(root, "youtube_request", context->youtube_request_b64,
@@ -314,6 +317,8 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
       return false;
     context->youtube_height = (uint32_t)height->valuedouble;
   }
+  if (context->hls_audio_url[0] && *media_kind != IPC_BROWSER_MEDIA_HLS)
+    return false;
   if (!!context->youtube_sabr_url[0] != !!context->youtube_request_b64[0] ||
       (!!context->youtube_sabr_url[0] != !!context->youtube_height) ||
       (context->youtube_height && !*youtube_itag)) return false;
@@ -342,7 +347,7 @@ static void clear_context(HostRequestContext *context) {
 static void clear_context_fields(cJSON *root) {
   const char *keys[] = {"cookie", "user_agent", "referer", "referrer",
                         "origin", "accept", "authorization",
-                        "youtube_sabr_url", "youtube_request"};
+                        "hls_audio_url", "youtube_sabr_url", "youtube_request"};
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
     cJSON *field = cJSON_GetObjectItemCaseSensitive(root, keys[i]);
     if (cJSON_IsString(field) && field->valuestring) {
@@ -377,6 +382,8 @@ static char *context_offer_json(const IpcBrowserOffer *offer,
                        media_kind == IPC_BROWSER_MEDIA_DASH ? "dash" : "video";
     ok = ok && cJSON_AddStringToObject(root, "kind", kind);
   }
+  if (context->hls_audio_url[0])
+    ok = ok && cJSON_AddStringToObject(root, "hls_audio_url", context->hls_audio_url);
   if (youtube_itag)
     ok = ok && cJSON_AddNumberToObject(root, "youtube_itag",
                                        youtube_itag);

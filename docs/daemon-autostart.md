@@ -102,3 +102,15 @@ absolute path. Without it, the listener uses
 back to `/tmp/cdm_UID.sock` for the numeric user ID. The lock follows the
 same location choice, using `cdm.lock` beside the runtime socket or in
 `~/.local/share/`, and `/tmp/cdm_UID.lock` for the final fallback.
+
+## Upgrading a source installation
+
+Before copying files, a direct Linux `cmake --install` sends SIGTERM to daemons
+started from the destination `cdm` path and waits for a graceful exit. This can
+interrupt active transfers. Daemons started from other install locations have
+their own binaries. If the target daemon cannot be stopped or takes more than
+30 seconds to exit, the install fails before copying files. Use the same
+privileges as the installation so the installer can see its daemon processes.
+
+The next normal CLI, desktop, or browser launch can start the installed daemon
+as your normal user. `DESTDIR` package staging skips the process check.

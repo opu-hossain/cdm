@@ -44,11 +44,11 @@ impl OfferModel {
         default_folder: String,
     ) -> Self {
         let filename = normalized_filename(&offer.filename, media_kind);
-        Self {
+        let mut model = Self {
             offer,
             context_flags,
             media_kind,
-            media_info,
+            media_info: None,
             filename,
             filename_edited: false,
             folder: default_folder,
@@ -63,7 +63,58 @@ impl OfferModel {
             submitting: false,
             media_pending: false,
             media_failed: false,
+        };
+        if let Some(info) = media_info {
+            model.apply_media_info(info);
         }
+        model
+    }
+
+    pub(crate) fn apply_media_info(&mut self, mut info: BrowserMediaInfo) {
+        if matches!(info.status.as_str(), "error" | "unsupported") {
+            self.media_failed = true;
+            self.error = info
+                .error
+                .take()
+                .or_else(|| Some("Download options are unavailable.".into()));
+        }
+        if let Some(filename) = &info.filename {
+            self.apply_suggested_filename(filename);
+        }
+        if self.media_kind == BrowserMediaKind::Hls && info.mp4_output && !self.filename_edited {
+            self.filename = format!("{}.mp4", self.filename.trim_end_matches(".ts"));
+        }
+        self.selection = info.selection.clone();
+        info.variants
+            .sort_by_key(|track| std::cmp::Reverse((track.height, track.width, track.bandwidth)));
+        let mut heights = std::collections::HashSet::new();
+        if let Some(chosen) = info
+            .variants
+            .iter()
+            .find(|track| track.id == self.selection.video)
+        {
+            heights.insert(chosen.height);
+        }
+        info.variants.retain(|track| {
+            track.supported
+                && (track.height == 0
+                    || track.id == self.selection.video
+                    || heights.insert(track.height))
+        });
+        for track in &mut info.variants {
+            if track.height > 0 {
+                track.label = format!("{}p", track.height);
+            }
+        }
+        if self.selection.video.is_empty() {
+            self.selection.video = info
+                .variants
+                .iter()
+                .find(|track| track.supported)
+                .map(|track| track.id.clone())
+                .unwrap_or_default();
+        }
+        self.media_info = Some(info);
     }
 
     pub fn is_v3(&self) -> bool {
@@ -194,17 +245,42 @@ impl OfferModel {
     }
 
     pub fn is_finishing(&self) -> bool {
-        self.status().eq_ignore_ascii_case("FINISHING")
+        !self.is_done()
+            && !self.is_stopped()
+            && (self.status().eq_ignore_ascii_case("FINISHING")
+                || self.progress.status.eq_ignore_ascii_case("FINISHING"))
     }
 
     pub fn progress_fraction(&self) -> f32 {
         if self.is_done() {
             return 1.0;
         }
-        self.rich_progress
-            .as_ref()
-            .map(|progress| progress.progress)
-            .unwrap_or(self.progress.progress)
+        if let Some(progress) = &self.rich_progress
+            && progress.progress.is_finite()
+            && progress.progress >= 0.0
+        {
+            return progress.progress;
+        }
+        let received = self.bytes_received();
+        if self.total_bytes() > 0 {
+            return (received as f64 / self.total_bytes() as f64).min(1.0) as f32;
+        }
+        let hinted_total = self.hinted_total_bytes();
+        if hinted_total > received {
+            return (received as f64 / hinted_total as f64).min(0.99) as f32;
+        }
+        // Older daemons can send an ETA based on an estimate while omitting
+        // the progress fraction. Use the same remaining-byte approximation.
+        if let Some(progress) = &self.rich_progress
+            && received > 0
+            && progress.speed_bps > 0
+            && progress.eta_seconds > 0
+            && progress.eta_seconds != UNKNOWN_ETA
+        {
+            let remaining = progress.speed_bps as f64 * progress.eta_seconds as f64;
+            return (received as f64 / (received as f64 + remaining)).min(0.99) as f32;
+        }
+        -1.0
     }
 
     pub fn bytes_received(&self) -> u64 {
@@ -229,10 +305,42 @@ impl OfferModel {
     }
 
     pub fn eta_seconds(&self) -> u64 {
-        self.rich_progress
+        let eta = self
+            .rich_progress
             .as_ref()
-            .map(|progress| progress.eta_seconds)
-            .unwrap_or(UNKNOWN_ETA)
+            .map_or(UNKNOWN_ETA, |progress| progress.eta_seconds);
+        if eta != UNKNOWN_ETA {
+            return eta;
+        }
+
+        let speed = self.speed_bps();
+        if speed == 0 {
+            return UNKNOWN_ETA;
+        }
+        let total = self.total_bytes();
+        let received = self.bytes_received();
+        if total > 0 {
+            return total.saturating_sub(received).div_ceil(speed);
+        }
+
+        let hinted_total = self.hinted_total_bytes();
+        if hinted_total > received {
+            return (hinted_total - received).div_ceil(speed);
+        }
+        UNKNOWN_ETA
+    }
+
+    fn hinted_total_bytes(&self) -> u64 {
+        // Manifest lengths describe the playlist, not the media.
+        if matches!(
+            self.media_kind,
+            BrowserMediaKind::None | BrowserMediaKind::Video
+        ) && !self.duplicate
+        {
+            self.offer.total_bytes
+        } else {
+            0
+        }
     }
 
     pub fn daemon_error(&self) -> Option<&str> {
@@ -277,12 +385,15 @@ pub fn join_path(folder: &str, filename: &str) -> Result<String, &'static str> {
     Ok(path)
 }
 
-pub fn track_choices(tracks: &[OfferTrack], automatic: &str) -> Vec<OfferTrack> {
-    let mut choices = vec![OfferTrack {
-        label: automatic.to_string(),
-        supported: true,
-        ..OfferTrack::default()
-    }];
+pub fn track_choices(tracks: &[OfferTrack], default_label: Option<&str>) -> Vec<OfferTrack> {
+    let mut choices = Vec::new();
+    if let Some(label) = default_label {
+        choices.push(OfferTrack {
+            label: label.into(),
+            supported: true,
+            ..OfferTrack::default()
+        });
+    }
     choices.extend(tracks.iter().filter(|track| track.supported).cloned());
     choices
 }
@@ -397,7 +508,7 @@ mod tests {
                 ..OfferTrack::default()
             },
         ];
-        let choices = track_choices(&tracks, "Automatic");
+        let choices = track_choices(&tracks, Some("Automatic"));
         assert_eq!(choices.len(), 2);
         assert_eq!(choices[1].id, "v1.200");
     }
