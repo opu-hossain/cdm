@@ -4,7 +4,7 @@ cdm is a Linux download manager with a C11 core (download engine, SQLite persist
 
 ## Status
 
-The current release is [`v0.4.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for what changed in each version. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
+The current release is [`v0.4.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for curated changes by version. GitHub release notes list the commits since the previous release tag. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
 
 The cross-platform goal is architectural rather than shipped: the download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The ordered blocker map and acceptance gates for the remaining ports live in the [platform port plan](docs/platform-port.md). The browser extensions are installed manually as unpacked or temporary extensions.
 
@@ -115,6 +115,9 @@ Install the build dependencies for your Linux distribution first. The package
 lists and helper scripts are in [CONTRIBUTING.md](CONTRIBUTING.md#development-dependencies).
 These commands install cdm system-wide under `/usr/local`; the install also
 writes `/etc/xdg/autostart/cdm-daemon.desktop`, so it needs administrator access.
+Before replacing an existing installation, CMake stops any CDM daemon running
+from that install path and waits for it to exit. The next normal launch starts
+the updated daemon.
 
 ```sh
 git clone https://github.com/opu-hossain/cdm.git

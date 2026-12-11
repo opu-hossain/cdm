@@ -186,6 +186,15 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_build_rust_gui_flags.py
                          ${CMAKE_COMMAND})
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_test(NAME test_cmake_daemon_upgrade
+                     COMMAND ${Python3_EXECUTABLE} -B
+                             ${CMAKE_CURRENT_SOURCE_DIR}/test_cmake_daemon_upgrade.py
+                             ${CMAKE_COMMAND} $<TARGET_FILE:cdm>)
+        endif()
+        add_test(NAME test_release_commits
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_release_commits.py)
         add_test(NAME test_release_bump
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_release_bump.py)

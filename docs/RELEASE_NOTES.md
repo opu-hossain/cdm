@@ -1,9 +1,9 @@
 # Release notes
 
-Per-version release notes live in [CHANGELOG.md](../CHANGELOG.md). The release
-workflow extracts the section for the resolved version and uses it as the GitHub
-release body, so the changelog is the only place that records feature changes.
-This page keeps the scope, packaging, and verification notes that span releases.
+[CHANGELOG.md](../CHANGELOG.md) preserves curated changes by version. GitHub
+releases list commit subjects and hashes from the previous release tag to the
+current tag. The first release lists the history through its tag. This page
+covers scope, packaging, and verification across releases.
 
 ## Linux scope
 
@@ -14,9 +14,9 @@ CLI offers `add`, `pause`, `resume`, `cancel`, and paginated `list` commands.
 
 Chrome, Chromium, and Firefox extensions can hand supported URL-only GET
 downloads to cdm through a native messaging host. The extensions require manual
-installation and per-user host registration. Browser cancellation is best
-effort; authenticated, POST, Blob, and data URL downloads are outside this
-integration's current scope. See [browser integration](browser-integration.md).
+installation and per-user host registration. Browser session context requires
+per-site permission. Browser cancellation is best effort. POST, Blob, and
+data URL downloads are outside this integration's current scope. See [browser integration](browser-integration.md).
 
 Windows and macOS are not yet supported.
 
@@ -25,9 +25,8 @@ Windows and macOS are not yet supported.
 CMake can build DEB and RPM packages. The Arch PKGBUILD and local release helper
 can build an Arch package. The DEB/RPM targets install `cdm`, `cdm-gui`,
 `cdm_native_host`, the desktop launcher, browser extension files, and an XDG
-autostart entry. The Arch package installs the same files without `cdm-gui`. The
-autostart entry starts the daemon at the next graphical login; it does not start
-it during package installation. See [daemon startup](daemon-autostart.md).
+autostart entry. The Arch package also includes `cdm-gui`. The autostart entry
+starts the daemon at the next graphical login. See [daemon startup](daemon-autostart.md).
 
 CPack derives package names and versions from [`.release.toml`](../.release.toml).
 Local CPack artifacts use names such as `cdm-<version>-Linux.deb` and

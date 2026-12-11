@@ -315,6 +315,20 @@ target_include_directories(cdm PRIVATE
 
 target_link_libraries(cdm PRIVATE downloadmgr_core)
 
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Run before any install rule, including the Rust GUI install.
+    install(CODE "
+        if(NOT EXISTS \"$<TARGET_FILE:cdm>\")
+            message(FATAL_ERROR \"Build cdm before installing it.\")
+        endif()
+    ")
+    set(CDM_STOP_DAEMON_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stop-installed-daemon.py")
+    configure_file(cmake/StopInstalledDaemon.cmake.in
+                   StopInstalledDaemon.cmake @ONLY)
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/StopInstalledDaemon.cmake")
+endif()
+
 # Rust/GPUI frontend. `cdm gui` execs a sibling `cdm-gui` binary; there is no
 # C desktop fallback. Keep this opt-in so the daemon/CLI-only build still works
 # without a cargo toolchain, and install `cdm-gui` separately when disabled.
@@ -367,7 +381,6 @@ add_custom_target(browser_extension_validate ALL
     VERBATIM
 )
 
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(_browser_bundle_dir "${CMAKE_CURRENT_BINARY_DIR}/browser")
 foreach(_browser IN ITEMS chromium firefox)
     set(_browser_zip "${_browser_bundle_dir}/cdm-${_browser}.zip")

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Keep a Changelog helpers for cdm releases.
 
-`CHANGELOG.md` is the only source of release notes.  The release workflow
-extracts the section for the resolved version and uses it as the GitHub release
-body, and a version bump snapshots the `[Unreleased]` section instead of
-rewriting older sections.
+Version bumps snapshot the `[Unreleased]` section in `CHANGELOG.md`.
+GitHub release bodies are generated separately by release-commits.py.
 
     changelog.py notes VERSION       print the body of one release section
     changelog.py check [VERSION]     verify the file and the current section

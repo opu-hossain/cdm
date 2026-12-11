@@ -71,7 +71,9 @@ restart, so reload the extension after restarting. Persistent Firefox
 installation requires a signed extension package; `cdm-firefox.zip` is an
 unsigned build artifact for signing and testing.
 
-After rebuilding and reinstalling cdm from source, reload the unpacked Chromium
+A direct Linux CMake install stops the daemon running from the installed
+`cdm` path before replacement. The native host can start the updated daemon
+on the next offer. After reinstalling from source, reload the unpacked Chromium
 extension in `chrome://extensions` or `chromium://extensions`. For a Firefox
 temporary add-on, remove it and load its installed `manifest.json` again in
 `about:debugging`. If a download stays in the browser without a cdm badge or

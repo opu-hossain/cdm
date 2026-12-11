@@ -21,9 +21,9 @@ definitions, and the appcast generator so the server side does not change when
 the port arrives. `scripts/version.py`
 is the only reader of `.release.toml`, `cdm --version`/`cdm-gui --version`
 report SemVer, and both browser manifests carry a numeric RC component.
-`CHANGELOG.md` is the release-notes source: a bump snapshots its `[Unreleased]`
-section without rewriting older entries, the release workflow publishes the
-matching section as the GitHub release body, and
+A release bump snapshots the curated `[Unreleased]` section in `CHANGELOG.md`.
+The release workflow generates the GitHub release body from the commits since
+the previous tag on the first-parent history with `scripts/release-commits.py`.
 `scripts/gen-update-manifest.py` emits schema-validated update manifests for
 the release assets. `src/update/` now provides SemVer ordering, manifest
 validation, the conditional GET checker, policy decisions, the atomic update
@@ -680,12 +680,12 @@ single-field mismatch; `cdm --version` prints `0.3.1-rc1`; no other file parses
 1. Adopt Keep a Changelog. Move the useful "Unreleased" material into it.
 2. Stop rewriting historical version strings in docs during a bump; only the
    current release section changes.
-3. Generate the GitHub release body from the changelog section.
+3. Generate the GitHub release body. The current workflow uses the commit range between release tags.
 4. Add `scripts/gen-update-manifest.py` and generate a manifest skeleton for
    each channel/OS/arch from the release asset directory.
 
 **Acceptance:** a bump adds one changelog section and does not edit older
-sections; the release body matches the changelog; the manifest validates
+sections. The release body lists the commits in the release range. The manifest validates
 against its JSON schema.
 
 ### Phase 2 — Update core + CLI (3–5 days)

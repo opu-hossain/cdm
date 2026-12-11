@@ -20,6 +20,8 @@ ctest --test-dir build --output-on-failure
 - System libcurl is the default. `-DDOWNLOADMGR_USE_SYSTEM_CURL=OFF` fetches pinned curl from Git, so it needs network access.
 - Warnings are on by default (`-Wall -Wextra -Wpedantic`) but are not errors.
 
+- A direct Linux `cmake --install` gracefully stops daemons running from the destination executable before replacing files. `DESTDIR` installs skip this step.
+
 ## Tests
 
 - Full suite is 68 tests and about 110 seconds locally; all C/Python/JS tests use loopback or mocks, no external network.
@@ -45,12 +47,12 @@ ctest --test-dir build --output-on-failure
 
 - Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora/Flatpak packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
 - CPack derives package versions from `.release.toml`. Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before building DEB/RPM, and build on the target distro for correct library deps.
-- Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`.
+- Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`. It generates GitHub release notes from the commit range between release tags. Version bumps continue to maintain the curated `CHANGELOG.md`.
 - The CI metadata job fails on a dirty working tree or stray `*.deb`, `*.rpm`, `SHA256SUMS*`, `*.orig`, `*.rej`, `*.tmp`, `*.swp`, or `cosign.key`. Clean these before finishing.
 
 ## Docs
 
-- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; release notes: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
+- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
 - Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec), `packaging/flatpak/`.
 - `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.

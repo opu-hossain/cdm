@@ -9,6 +9,8 @@ Pull requests to `main` and `dev` run the single `Verify` check. Run **Distribut
 
 When rolling out this workflow, let `Verify` pass on the migration PR. In the `main` ruleset, replace the five legacy required status checks with `Verify` from GitHub Actions before merging that PR.
 
+Preview the GitHub release notes with `python3 -B scripts/release-commits.py <tag>` from a full checkout. Confirm the commit range starts after the previous release tag, including RC tags, and ends at the new tag.
+
 To publish, push the matching annotated tag or dispatch **Release** from that tag or its exact commit on `main`. Stable tags require a verified signature. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel.
 
 ## Scope
@@ -23,6 +25,7 @@ To publish, push the matching annotated tag or dispatch **Release** from that ta
 - [ ] Run the full Debug CTest suite (51/51, 2026-12-03). The Rust client suite passes `cargo test --locked` (148 passed, 2 ignored). ASan and Criterion/TSan repeats remain a user-accepted tooling exception: 24 Criterion targets abort before assertions in this environment, also reproduced outside cdm.
 - [ ] Run `cdm daemon status`, `disable`, and `enable` in an isolated user environment; verify the output and exit codes in [daemon startup](daemon-autostart.md).
 - [ ] Start `cdm daemon` twice and verify one serving PID; restart after `SIGKILL` to check stale socket recovery.
+- [ ] Upgrade a direct CMake install while its daemon is running. Confirm it exits before replacement and that the next launch uses the new binary.
 - [ ] Verify the installed Rust GUI (`cdm-gui`), `cdm cli` commands, and native browser host from a clean prefix. The Rust GUI unit/interaction suite passes headlessly and `cdm-gui` builds in the Fedora and Ubuntu package containers; visual interaction is still unchecked.
 - [ ] On a release desktop, inspect queue schedules/actions, category editing, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
 - [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, and URL refresh against a local HTTP server.
