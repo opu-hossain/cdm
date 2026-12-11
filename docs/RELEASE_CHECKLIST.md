@@ -1,4 +1,4 @@
-# Release checklist: 0.4.1-rc2 draft
+# Release checklist: 0.4.2-rc1 draft
 
 This checklist is for the current Linux release candidate. A checked item must reflect a completed verification run; package configuration alone is not release validation.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
@@ -15,14 +15,14 @@ To publish, push the matching annotated tag or dispatch **Release** from that ta
 
 ## Scope
 
-- [x] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees (2026-12-12).
+- [ ] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees (2026-12-12).
 - [ ] Confirm the README and release notes describe shipped Linux features and mark Windows/macOS as unsupported (2026-12-03 source review).
 - [ ] Confirm browser integration is described as manual unpacked/temporary extension installation with per-user native-host registration (2026-12-03 source review).
 
 ## Build and runtime checks
 
-- [x] Configure and build the Release core tree with `BUILD_TESTING=ON` (74/74 CTest targets, 2026-12-12, local Arch host).
-- [x] Run the full Debug CTest suite (74/74, 2026-12-12). The Rust client passed formatting, Clippy, and `cargo test --locked --offline` (209 passed, 2 ignored).
+- [ ] Configure and build the Release core tree with `BUILD_TESTING=ON` (74/74 CTest targets, 2026-12-12, local Arch host).
+- [ ] Run the full Debug CTest suite (74/74, 2026-12-12). The Rust client passed formatting, Clippy, and `cargo test --locked --offline` (209 passed, 2 ignored).
 - [ ] Repeat the sanitizer checks. On 2026-12-03, 24 Criterion targets aborted before assertions in this environment, also reproduced outside cdm.
 - [ ] Run `cdm daemon status`, `disable`, and `enable` in an isolated user environment; verify the output and exit codes in [daemon startup](daemon-autostart.md).
 - [ ] Start `cdm daemon` twice and verify one serving PID; restart after `SIGKILL` to check stale socket recovery.
@@ -37,9 +37,9 @@ To publish, push the matching annotated tag or dispatch **Release** from that ta
 ## Package checks
 
 - [ ] Build a DEB and inspect/install it on Debian or Ubuntu. A Ubuntu 24.04 container dry run built the DEB with `cdm-gui` and ran 51/51 CTest targets (2026-12-03); installation and runtime checks remain pending. Arch-host CPack generation and file-list inspection also pass.
-- [x] Build an RPM and inspect/install it on Fedora 45 x86_64 (2026-12-12). A fresh container resolved the required dependencies, installed the package, and reported matching CLI and GUI versions. The package includes the native host, browser bundles, and autostart entry.
+- [ ] Build an RPM and inspect/install it on Fedora 45 x86_64 (2026-12-12). A fresh container resolved the required dependencies, installed the package, and reported matching CLI and GUI versions. The package includes the native host, browser bundles, and autostart entry.
 - [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core and `cdm-gui`; the published Arch asset is also consumed by the `cdm-bin` AUR package.
-- [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.4.1-rc2-Linux.deb` / `.rpm`, internal version `0.4.1~rc2`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
+- [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.4.2-rc1-Linux.deb` / `.rpm`, internal version `0.4.2~rc1`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
 - [ ] Verify the Arch PKGBUILD source checksum before publication; it currently uses `sha256sums=('SKIP')`.
 - [ ] Check each package's dependencies, file list, autostart entry, and remove/upgrade behavior.
 
@@ -62,13 +62,13 @@ To publish, push the matching annotated tag or dispatch **Release** from that ta
 - [ ] Confirm the release tag is annotated and, for a stable release, signed by a key in `docs/key-rotation.md`; run `python3 scripts/verify-release-tag.py <tag> --require-signed`.
 - [ ] Generate `cdm-sbom.cdx.json` with `scripts/gen-sbom.py` and confirm it lists every published asset with a matching SHA-256.
 - [ ] Confirm GitHub provenance was created for the release assets and `gh attestation verify <file> --repo opu-hossain/cdm` succeeds.
-- [x] Run `scripts/check-reproducible-build.sh` with a fixed `SOURCE_DATE_EPOCH` (matching `cdm` and `cdm_native_host` binaries, 2026-12-12).
+- [ ] Run `scripts/check-reproducible-build.sh` with a fixed `SOURCE_DATE_EPOCH` (matching `cdm` and `cdm_native_host` binaries, 2026-12-12).
 - [ ] Confirm the manifest `min_supported` follows `docs/deprecation-policy.md`, and set `rollout`/`kill_switch` deliberately for the release.
 - [ ] Review open Dependabot pull requests and confirm no unpatched security advisory affects the release.
 
 ## Publish only after acceptance
 
-- [ ] Create the matching `v0.4.1-rc2` tag from the intended commit and verify its signature.
+- [ ] Create the matching `v0.4.2-rc1` tag from the intended commit and verify its signature.
 - [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `sha256sum -c SHA256SUMS.txt` in that directory.
 - [ ] Upload artifacts, checksums, SBOM, provenance, and release notes to the matching release.
 - [ ] Check each public download URL and installation command on a clean target.
