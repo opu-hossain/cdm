@@ -178,27 +178,50 @@ footer { border-top: 1px solid var(--border); }
 .footer-inner { color: var(--muted); font-size: .83rem; }
 .footer-inner .brand { color: var(--text); }
 
-@media (max-width: 1020px) {
+@media (max-width: 1100px) {
   .feature-grid, .roadmap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   h1 { text-wrap: balance; }
 }
-@media (max-width: 790px) {
+@media (max-width: 920px) {
   .wrap { width: calc(100% - 48px); }
   .hero-grid { grid-template-columns: 1fr; min-height: auto; padding-block: 57px 35px; }
   .hero-copy { max-width: 560px; }
   .preview { width: min(100%, 600px); margin-top: 8px; }
   .section { padding-block: 55px; }
 }
+@media (min-width: 600px) and (max-width: 920px) {
+  .hero-grid { justify-items: center; gap: 30px; padding-block: 44px; }
+  .hero-copy { text-align: center; }
+  .hero-copy .eyebrow, .hero-actions, .hero-meta { justify-content: center; }
+  .lede { max-width: 52ch; margin-inline: auto; }
+  .preview { width: min(100%, 680px); margin-top: 0; }
+}
+@media (pointer: coarse) {
+  .topbar a, .package-row a, .preview-modes label {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}
+@media (max-width: 680px) {
+  .download-layout { grid-template-columns: 1fr; }
+}
 @media (max-width: 520px) {
   .wrap { width: calc(100% - 32px); }
-  .topbar { flex-wrap: wrap; justify-content: space-between; gap: 9px; min-height: auto; padding-block: 12px; }
-  .topbar nav { order: 1; justify-content: space-between; width: 100%; margin: 0; padding-top: 6px; }
-  .feature-grid, .roadmap-grid, .download-layout { grid-template-columns: 1fr; }
+  .topbar { min-height: 56px; gap: 12px; }
+  .topbar .github { display: none; }
+  .topbar nav { gap: clamp(8px, 2.4vw, 13px); }
+  .topbar nav a, .topbar .brand { display: inline-flex; align-items: center; min-height: 44px; }
+  .hero-grid { padding-block: 36px 28px; }
+  h1 { font-size: clamp(2.55rem, 10.5vw, 3rem); }
+  .feature-grid, .roadmap-grid { grid-template-columns: 1fr; }
   .package-heading, .package-row { padding-inline: 13px; }
   .footer-inner { flex-wrap: wrap; gap: 10px; padding-block: 16px; }
   .footer-inner nav { width: 100%; margin: 0; }
 }
 @media (max-width: 390px) {
+  .topbar .brand strong { display: none; }
+  .topbar .brand { min-width: 44px; }
   .preview { padding: 8px; gap: 8px; }
   .preview-modes label { padding-inline: 6px; }
 }
