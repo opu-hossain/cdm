@@ -22,8 +22,9 @@ daemon restart. Captured context is not forwarded through redirects; re-offer
 the final URL. The GPUI offer window reports header presence without exposing
 values and provides filename/folder editing, media selection, duplicate state,
 progress/speed/ETA, refresh, cancel, and open actions. The native host requires
-a matching `cdm-gui` for browser offer windows. See
-[browser-context.md](browser-context.md).
+a matching `cdm-gui` for browser offer windows. See the
+[browser context IPC contract](ipc.md#browser-context-extension-protocol-v8)
+for field validation and ownership.
 
 ## Install Chrome or Chromium
 
