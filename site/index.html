@@ -32,8 +32,8 @@
       <div class="wrap hero-grid">
         <div class="hero-copy">
           <p class="eyebrow"><span class="signal"></span> OPEN SOURCE DOWNLOAD MANAGER</p>
-          <h1 id="title">Take control of<br class="hero-break"> your <em>downloads.</em></h1>
-          <p class="lede">Core Download Manager handles large files, browser media, and everything in your queue. Pause, resume, and organize your transfers from the Linux desktop or terminal.</p>
+          <h1 id="title">Your downloads,<br> <em>in one place.</em></h1>
+          <p class="lede">Queue large files, capture browser media, and pick up interrupted transfers. Manage them all from the Linux desktop or your terminal.</p>
           <div class="hero-actions">
             <a class="button primary" id="primary-download" href="#downloads"><span class="download-icon" aria-hidden="true">↓</span><span id="primary-label">Download for Linux</span></a>
             <a class="button secondary" href="#downloads">All packages <span aria-hidden="true">↘</span></a>
@@ -45,47 +45,28 @@
         </div>
 
         <figure class="preview">
-          <div class="app-window" aria-hidden="true">
-            <div class="app-chrome"><span class="window-dots"><i></i><i></i><i></i></span><span>Core Download Manager</span><span class="window-menu">···</span></div>
-            <div class="app-layout">
-              <aside class="app-sidebar">
-                <div class="app-brand"><img src="assets/cdm.svg" alt="" width="22" height="22"> CDM</div>
-                <div class="app-menu-label">Library</div>
-                <div class="app-nav selected"><span>▤</span> All downloads</div>
-                <div class="app-nav"><span>↓</span> Active</div>
-                <div class="app-nav"><span>✓</span> Completed</div>
-                <div class="app-menu-label">Categories</div>
-                <div class="app-nav"><span>▱</span> Documents</div>
-                <div class="app-nav"><span>▷</span> Video</div>
-                <div class="app-nav"><span>◇</span> Archives</div>
-              </aside>
-              <div class="app-content">
-                <div class="app-toolbar"><strong>All downloads</strong><span>＋ Add URL</span></div>
-                <div class="app-table-head"><span>Name</span><span>Progress</span><span>Speed</span></div>
-                <div class="app-row active">
-                  <div class="app-file"><span class="file-icon blue">↓</span><div><strong>linux-workstation.iso</strong><small>2.6 GB of 3.8 GB</small></div></div>
-                  <div class="app-progress"><span class="track"><i style="--value:68%"></i></span><small>68%</small></div><span class="app-speed">24.8 MB/s</span>
-                </div>
-                <div class="app-row">
-                  <div class="app-file"><span class="file-icon purple">▷</span><div><strong>field-notes.mp4</strong><small>184 MB of 450 MB</small></div></div>
-                  <div class="app-progress"><span class="track"><i style="--value:41%"></i></span><small>41%</small></div><span class="app-speed">8.2 MB/s</span>
-                </div>
-                <div class="app-row">
-                  <div class="app-file"><span class="file-icon green">✓</span><div><strong>source-archive.tar.gz</strong><small>96 MB</small></div></div>
-                  <div class="app-progress complete"><span class="track"><i style="--value:100%"></i></span><small>100%</small></div><span class="app-speed">Done</span>
-                </div>
-              </div>
-            </div>
-            <div class="app-status"><span><i></i> Daemon connected</span><span>↓ 33.0 MB/s</span></div>
-          </div>
-          <figcaption>Desktop interface preview</figcaption>
+          <figcaption><span class="signal"></span> Linux desktop</figcaption>
+          <fieldset class="preview-modes">
+            <legend>Preview theme</legend>
+            <label><input type="radio" name="preview-theme" value="system" checked>System</label>
+            <label><input type="radio" name="preview-theme" value="light">Light</label>
+            <label><input type="radio" name="preview-theme" value="dark">Dark</label>
+          </fieldset>
+          <a class="screen light-screen" href="screens/cdm-light.png" aria-label="Open full-size light desktop screenshot">
+            <img src="screens/cdm-light.png" width="1047" height="1038" alt="CDM in light mode with the downloads sidebar, searchable history, and file status.">
+            <span>View full size ↗</span>
+          </a>
+          <a class="screen dark-screen" href="screens/cdm-dark.png" aria-label="Open full-size dark desktop screenshot">
+            <img src="screens/cdm-dark.png" width="1052" height="1046" alt="CDM in dark mode showing the download library, file types, and completion status.">
+            <span>View full size ↗</span>
+          </a>
         </figure>
       </div>
     </section>
 
     <section class="section wrap" id="features" aria-labelledby="features-title">
       <p class="eyebrow">FEATURES</p>
-      <h2 id="features-title">More than a download button.</h2>
+      <h2 id="features-title">Inside the download manager.</h2>
       <div class="feature-grid">
         <article><span class="feature-icon" aria-hidden="true">⇩</span><h3>Resumable transfers</h3><p>Download over HTTP(S) in parallel segments when supported. Resume interrupted transfers with server validation and automatic retries.</p></article>
         <article><span class="feature-icon" aria-hidden="true">▤</span><h3>Queues on your schedule</h3><p>Name and schedule queues, set completion actions, and route files into category folders. Search your download history later.</p></article>

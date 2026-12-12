@@ -32,7 +32,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/configure-pages@v5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: latest
+          check-latest: true
+          package-manager-cache: false
+      - name: Check landing page JavaScript
+        run: node --check site/downloads.js
+      - uses: actions/configure-pages@v6
       - name: Stage static site and shared CDM assets
         run: sh site/stage.sh "$RUNNER_TEMP/cdm-pages"
       - name: Save release metadata for API outages
@@ -46,8 +53,8 @@ jobs:
           else
             echo '::warning::Could not save the GitHub release snapshot.'
           fi
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/cdm-pages
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         id: deployment

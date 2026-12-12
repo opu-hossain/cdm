@@ -9,6 +9,8 @@ fi
 mkdir -p "$1/assets"
 output=$(cd "$1" && pwd)
 cd "$(dirname "$0")"
+mkdir -p "$output/screens"
+cp screens/cdm-light.png screens/cdm-dark.png "$output/screens/"
 cp index.html styles.css downloads.js "$output/"
 cp ../resources/cdm.svg ../assets/fonts/Inter-Regular.ttf \
     ../assets/fonts/Inter-SemiBold.ttf ../assets/fonts/JetBrainsMono-Regular.ttf \
