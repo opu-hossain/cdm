@@ -1,5 +1,7 @@
 # Core Download Manager (cdm)
 
+[Project website](https://opu-hossain.github.io/cdm/) · [Downloads on GitHub](https://github.com/opu-hossain/cdm/releases)
+
 cdm is a Linux download manager with a C11 core (download engine, SQLite persistence, daemon, CLI, and browser native host) and a Rust/GPUI desktop client. It offers optional Chromium and Firefox browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.4.2-rc1` release is Linux-only (DEB, RPM, Arch, AppImage, and portable tarball assets plus an update feed that is Ed25519-signed when signing is configured), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
 
 ## Status
